@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Setup for LastDrive product gates (app-lastdb-gates setup-command).
-# M1-1: fetch People. The command starts a disposable node with lastdb dev.
+# M1-2: fetch People. The command starts a disposable node with lastdb dev.
 # Expects LASTDB_BIN and LASTDB_REVISION from the shared workflow.
 set -euo pipefail
 

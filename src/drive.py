@@ -1,13 +1,13 @@
 """Create a drive database and write or read one DriveAction.
 
 The personal drive is the database `setting on` creates. `drive show` opens
-that same database again after a node restart. Replaying actions into a
-folder tree is M1-2.
+that same database again after a node restart. Folder commands replay those
+actions into the current tree.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import secrets
@@ -51,10 +51,84 @@ def require_name(value, label):
     return value
 
 
-def action_id():
-    """A time-ordered action id: UTC timestamp, then a random suffix."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return stamp + "-" + secrets.token_hex(4)
+_STAMP = "%Y%m%dT%H%M%S%fZ"
+_STAMP_LEN = 22
+
+
+def _stamp_text(value):
+    if not isinstance(value, str) or len(value) < _STAMP_LEN:
+        return ""
+    stamp = value[:_STAMP_LEN]
+    try:
+        datetime.strptime(stamp, _STAMP)
+    except ValueError:
+        return ""
+    return stamp
+
+
+def _next_stamp(stamp):
+    moment = datetime.strptime(stamp, _STAMP).replace(tzinfo=timezone.utc)
+    try:
+        return (moment + timedelta(microseconds=1)).strftime(_STAMP)
+    except OverflowError:
+        return ""
+
+
+def _successor(after):
+    """A printable id that sorts after `after` and stays within 128 characters.
+
+    The tail is random so two devices that observed the same id do not mint
+    the same successor.
+    """
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    chars = list(after)
+    for index in range(len(chars) - 1, -1, -1):
+        position = alphabet.find(chars[index])
+        if position >= 0 and position + 1 < len(alphabet):
+            chars[index] = alphabet[position + 1]
+            for tail in range(index + 1, len(chars)):
+                chars[tail] = alphabet[secrets.randbelow(len(alphabet))]
+            return "".join(chars)
+    extra = "-" + secrets.token_hex(4)
+    if len(after) + len(extra) <= 128:
+        return after + extra
+    if len(after) < 128:
+        return after + alphabet[secrets.randbelow(len(alphabet))]
+    raise AppError("action id is too long")
+
+
+def action_id(after=""):
+    """A time-ordered action id: UTC timestamp, then a random suffix.
+
+    `after` is the latest action id this device has already seen. A clock that
+    is behind still produces an id that sorts after that action. The id stays
+    within 128 characters across later writes.
+    """
+    stamp = datetime.now(timezone.utc).strftime(_STAMP)
+    candidate = stamp + "-" + secrets.token_hex(4)
+    if not isinstance(after, str) or not after or candidate > after:
+        return candidate
+    observed = _stamp_text(after)
+    logical = observed if observed > stamp else stamp
+    bumped = _next_stamp(logical) if logical else ""
+    if bumped:
+        candidate = bumped + "-" + secrets.token_hex(4)
+        if candidate > after and len(candidate) <= 128:
+            return candidate
+    candidate = _successor(after)
+    if len(candidate) > 128:
+        raise AppError("action id is too long")
+    return candidate
+
+
+def latest_action_id(client, database, drive):
+    latest = ""
+    for row in client.read_range(database, DRIVE_SCHEMA, drive):
+        key = row.get("key") if isinstance(row, dict) and isinstance(row.get("key"), dict) else {}
+        action_key = key.get("range")
+        if isinstance(action_key, str) and action_key > latest:
+            latest = action_key
+    return latest
 
 
 def declare_drive_schemas(client, database):
@@ -105,7 +179,7 @@ def write_action(client, database, *, drive, action, item_id, item_kind, parent_
         raise AppError("parent id is a string")
     name = name if isinstance(name, str) else ""
     new_parent_id = new_parent_id if isinstance(new_parent_id, str) else ""
-    key = action_key or action_id()
+    key = action_key or action_id(latest_action_id(client, database, drive))
     key = require_name(key, "action id with --id")
     record = {
         "action": action,

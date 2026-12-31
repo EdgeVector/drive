@@ -28,6 +28,6 @@ jobs:
       setup-command: bash ci/gates_prepare.sh
       command: bash ci/gates_command.sh
       python-version: "3.12"
-      # Prebuilt lastdb/lastdbd on macos-15. M1-1 fetches People, then the drive proof.
+      # Prebuilt lastdb/lastdbd on macos-15. M1-2 fetches People, then the drive proof.
       timeout-minutes: 9
       required-job-name: lastdrive-lastdb-gates-required

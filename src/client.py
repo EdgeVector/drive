@@ -89,8 +89,11 @@ class Client:
         names.sort()
         return names
 
-    def database_create(self, name):
-        return self.call("databases", {"action": "create", "name": name})
+    def database_create(self, name, database=None):
+        request = {"action": "create", "name": name}
+        if database:
+            request["database"] = database
+        return self.call("databases", request)
 
     def declare_schema(self, database, schema):
         return self.call("databases", {
@@ -117,6 +120,36 @@ class Client:
         if len(results) != len(reads):
             raise AppError("LastDB returned an incomplete read batch")
         return results
+
+    def read_range(self, database, schema, hash_key, *, limit=100):
+        """Every record under one hash, in range order, following next_cursor."""
+        found = []
+        cursor = None
+        while True:
+            item = {
+                "kind": "range",
+                "database": database,
+                "schema": schema,
+                "range": {"kind": "all", "hash": hash_key},
+                "limit": limit,
+            }
+            if cursor is not None:
+                item["cursor"] = cursor
+            result = self.read([item])[0]
+            if not isinstance(result, dict):
+                raise AppError("LastDB returned an invalid range result")
+            if result.get("kind") == "error":
+                error = result.get("error") if isinstance(result.get("error"), dict) else {}
+                raise AppError(error.get("message") or error.get("code") or "range read failed")
+            rows = result.get("records")
+            if result.get("kind") != "records" or not isinstance(rows, list):
+                raise AppError("LastDB returned an invalid range page")
+            found.extend(rows)
+            cursor = result.get("next_cursor")
+            if cursor is None:
+                return found
+            if not isinstance(cursor, str) or not cursor:
+                raise AppError("LastDB returned an invalid range cursor")
 
     def write(self, database, mutations):
         reply = self.call("write", {"database": database, "mutations": mutations})

@@ -23,6 +23,8 @@ lastdb dev exec owner -- lastdb app run lastdrive lastdrive check
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive setting show
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive setting on
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive drive show
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive folder create --db lastdrive --name Notes
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive folder list --db lastdrive
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive --help
 ```
 
@@ -33,9 +35,11 @@ install People from a checkout before LastDrive. LastDrive stays off until
 `lastdrive setting on`. Installing it creates no drive database. Turn it on
 from an unbound app socket, with no `--db` on `lastdb app run`.
 `lastdrive drive show` opens that same personal drive again after a restart.
+`lastdrive folder list` rebuilds the current tree from the DriveAction
+records. A move that would nest two folders inside each other is undone.
 `lastdrive --help` lists the commands. The schemas are DriveAction,
-FileVersion and FolderLink. Folders, files, versions and trash commands land
-in later milestones.
+FileVersion and FolderLink. Files, versions and trash commands land in later
+milestones.
 
 ## Layout
 
@@ -44,5 +48,5 @@ in later milestones.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, open the same drive, stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

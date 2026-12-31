@@ -3,6 +3,7 @@
 from drive import create_drive, show_action, write_action
 from errors import AppError
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
+from tree import create_folder, list_activity, list_folder
 
 
 REQUIRED_EXTENSIONS = ("databases", "changes")
@@ -63,8 +64,17 @@ def dispatch(client, args):
             return show_action(client, args.db, drive=args.drive, action_key=args.id)
         raise AppError("unknown command")
     require_on(client)
+    if args.noun == "activity":
+        database_name(args.db)
+        if args.verb == "list":
+            return list_activity(client, args.db)
+        raise AppError("unknown command")
     database_name(args.db)
     if args.noun == "folder":
+        if args.verb == "create":
+            return create_folder(client, args.db, name=args.name, parent_id=args.parent or "")
+        if args.verb == "list":
+            return list_folder(client, args.db, parent_id=args.parent or "")
         return not_built("folder " + args.verb)
     if args.noun == "file":
         return not_built("file " + args.verb)

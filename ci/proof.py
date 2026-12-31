@@ -6,24 +6,36 @@ client pin, and that the command grammar compiles. With no flag, the proof
 runs `lastdb dev check`, installs the app from this checkout on a disposable
 local node, shows that LastDrive is off and no drive database exists, turns
 LastDrive on, writes one DriveAction, reads it back, restarts the node
-without deleting it, opens the same personal drive again, and stops the
-node. `--manifest` stops after the checkout install. Nothing in this file
-sleeps. A command runs once. `lastdb dev up` returns when the node is ready.
+without deleting it, opens the same personal drive again, rebuilds the
+folder tree from actions, pairs a second local device of the same person,
+replays the same actions including crossed moves, and checks that both
+devices show the same tree. It also replays one fixed set of conflicting
+actions in several arrival orders and requires the same tree every time.
+`--manifest` stops after the checkout install. Nothing in this file sleeps.
+A command runs once. `lastdb dev up` returns when the node is ready. Sync
+and the second node are polled until ready.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+from drive import action_id as mint_action_id  # noqa: E402
+from tree import replay  # noqa: E402
 
 
 class ProofError(Exception):
@@ -198,9 +210,9 @@ def compile_sources():
             "the client does not use the generated appVersion operation")
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
-    for noun in ("check", "setting", "drive", "action", "folder", "file", "version", "trash"):
+    for noun in ("check", "setting", "drive", "action", "folder", "activity", "file", "version", "trash"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
-    for noun in ("setting", "drive", "action", "folder", "file", "version", "trash"):
+    for noun in ("setting", "drive", "action", "folder", "activity", "file", "version", "trash"):
         run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"], timeout=15)
 
     allowed = {".py", ".json", ".yml", ".yaml", ".md", ".gitignore", ".sh", ".toml"}
@@ -316,6 +328,376 @@ def require_ready_owner(up_result):
     return session
 
 
+def daemon_bin(binary):
+    daemon = Path(binary).resolve().with_name("lastdbd")
+    require(daemon.is_file(), f"lastdbd is missing beside {binary}")
+    return str(daemon)
+
+
+def device_env(home, relay, *, pairing=False, mailbox=""):
+    env = os.environ.copy()
+    home = Path(home)
+    env["LASTDB_HOME"] = str(home)
+    env["LASTDB_SOCKET_PATH"] = str(home / "owner.sock")
+    env["LASTDB_APPS_ROOT"] = str(home.parent / "b-apps")
+    env["LASTDB_DEV_ACTIVE"] = "1"
+    env["LASTDB_RELAY_URL"] = relay
+    env["LASTDB_DEV_LOCAL_RELAY"] = "1"
+    if pairing:
+        env["LASTDB_PAIRING"] = "1"
+        env["LASTDB_DEV_LOCAL_MAILBOX"] = mailbox
+    else:
+        env.pop("LASTDB_PAIRING", None)
+        env.pop("LASTDB_DEV_LOCAL_MAILBOX", None)
+    return env
+
+
+def poll_until(deadline, probe, message):
+    """Retry probe until it returns a value. No sleep: each probe waits on the node."""
+    while True:
+        value = probe()
+        if value is not None:
+            return value
+        if time.monotonic() >= deadline:
+            raise ProofError(message)
+
+
+class _Mailbox(BaseHTTPRequestHandler):
+    """Loopback mailbox used only to pair the second local device."""
+
+    def do_POST(self):
+        body = json.loads(self._read() or b"{}")
+        address = body.get("address")
+        if self.path != "/mailbox/v5/upload" or not isinstance(address, str) or not address:
+            self._send(404, b"")
+            return
+        key = "m/" + address
+        port = self.server.server_address[1]
+        payload = json.dumps({
+            "url": f"http://127.0.0.1:{port}/{key}",
+            "expires_in_seconds": 300,
+            "key": key,
+        }).encode()
+        self._send(200, payload)
+
+    def do_PUT(self):
+        key = self.path.lstrip("/")
+        data = self._read()
+        if key in self.server.objects:
+            self._send(412, b"")
+            return
+        self.server.objects[key] = data
+        self._send(200, b"")
+
+    def do_GET(self):
+        data = self.server.objects.get(self.path.lstrip("/"))
+        if data is None:
+            self._send(404, b"")
+            return
+        self._send(200, data)
+
+    def do_DELETE(self):
+        self.server.objects.pop(self.path.lstrip("/"), None)
+        self._send(204, b"")
+
+    def log_message(self, fmt, *args):
+        return
+
+    def _read(self):
+        return self.rfile.read(int(self.headers.get("Content-Length", "0")))
+
+    def _send(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+
+def start_mailbox():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Mailbox)
+    server.objects = {}
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    return server, origin
+
+
+def run_device(binary, home, relay, args, *, timeout, pairing=False, mailbox="", expect=0):
+    argv = [binary, "--data-dir", str(home), *args]
+    shown = " ".join(shlex.quote(part) for part in argv)
+    print("+ " + shown, flush=True)
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout,
+            env=device_env(home, relay, pairing=pairing, mailbox=mailbox))
+    except subprocess.TimeoutExpired as error:
+        raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
+    if expect is not None and result.returncode != expect:
+        show(result.stdout)
+        show(result.stderr)
+        raise ProofError(f"command failed ({result.returncode}): lastdb {' '.join(args)}")
+    show(result.stdout)
+    return result
+
+
+def device_json(binary, home, relay, args, *, timeout, pairing=False, mailbox=""):
+    result = run_device(binary, home, relay, args, timeout=timeout, pairing=pairing, mailbox=mailbox)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("device command did not print JSON") from error
+    require(isinstance(body, dict), "device command did not print a JSON object")
+    return body
+
+
+def app_on(binary, home, relay, args, *, timeout=60):
+    return device_json(
+        binary, home, relay,
+        ["app", "run", "lastdrive", "lastdrive", "--json", *args],
+        timeout=timeout)
+
+
+def wait_ready(binary, home, relay, timeout):
+    deadline = time.monotonic() + timeout
+
+    def probe():
+        result = subprocess.run(
+            [binary, "--data-dir", str(home), "status", "--json", "--timeout", "2"],
+            capture_output=True, text=True, timeout=10,
+            env=device_env(home, relay))
+        if result.returncode == 0:
+            return True
+        return None
+
+    poll_until(deadline, probe, "the second device did not become ready")
+
+
+def start_node(daemon, binary, home, relay, log_path):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    log = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [daemon, "--data-dir", str(home)],
+        stdout=log, stderr=log, env=device_env(home, relay))
+    try:
+        wait_ready(binary, home, relay, 30)
+    except Exception:
+        stop_node(proc)
+        log.close()
+        raise
+    return proc, log
+
+
+def stop_node(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def pair_device(binary, owner_home, device_home, relay, mailbox):
+    code = run_device(
+        binary, device_home, relay, ["pair", "show-code"],
+        timeout=30, pairing=True, mailbox=mailbox).stdout.strip()
+    require(code.startswith("LASTDB:JOIN1/"), "the second device did not show a pairing code")
+    run_device(
+        binary, owner_home, relay, ["pair", "export", code, "--json"],
+        timeout=60, pairing=True, mailbox=mailbox)
+    preview = device_json(
+        binary, device_home, relay, ["pair", "import", "--preview", code, "--json"],
+        timeout=60, pairing=True, mailbox=mailbox)
+    fingerprint = preview.get("fingerprint")
+    require(isinstance(fingerprint, str) and fingerprint, "pairing preview returned no fingerprint")
+    names = preview.get("database_names")
+    require(isinstance(names, list) and "lastdrive" in names,
+            "pairing did not copy the personal drive onto the second device")
+    return fingerprint, code
+
+
+def _action(action_id, **record):
+    return {"action_id": action_id, "record": record}
+
+
+def _tree_fingerprint(items, activity):
+    tree = tuple(sorted(
+        (node["id"], node["kind"], node["name"], node["parent_id"], node["trashed"])
+        for node in items.values()
+    ))
+    log = tuple(sorted(
+        (row["action_id"], row["action"], row["item_id"], row["applied"], row["reason"])
+        for row in activity
+    ))
+    return tree, log
+
+
+def prove_replay_order_independence():
+    """Same conflicting actions, many arrival orders, one tree."""
+    actions = [
+        _action("20260101T000000000001Z-a", action="create_folder", item_id="A",
+                parent_id="", name="A"),
+        _action("20260101T000000000002Z-b", action="create_folder", item_id="B",
+                parent_id="", name="B"),
+        _action("20260101T000000000003Z-movea", action="move", item_id="A",
+                parent_id="", new_parent_id="B"),
+        _action("20260101T000000000004Z-moveb", action="move", item_id="B",
+                parent_id="", new_parent_id="A"),
+        _action("99991231T235959000009Z-early", action="create_folder", item_id="early-child",
+                parent_id="late-parent", name="Early"),
+        _action("99991231T235959000010Z-lateparent", action="create_folder", item_id="late-parent",
+                parent_id="", name="Late"),
+        _action("99991231T235959000020Z-stay", action="create_folder", item_id="stay-root",
+                parent_id="", name="Stay"),
+        _action("99991231T235959000021Z-intobox", action="move", item_id="stay-root",
+                parent_id="", new_parent_id="later-box"),
+        _action("99991231T235959000022Z-toroot", action="move", item_id="stay-root",
+                parent_id="", new_parent_id=""),
+        _action("99991231T235959000023Z-box", action="create_folder", item_id="later-box",
+                parent_id="", name="Box"),
+        _action("99991231T235959000040Z-crossa", action="create_folder", item_id="cross-a",
+                parent_id="", name="CrossA"),
+        _action("99991231T235959000041Z-aintob", action="move", item_id="cross-a",
+                parent_id="", new_parent_id="cross-b"),
+        _action("99991231T235959000042Z-crossb", action="create_folder", item_id="cross-b",
+                parent_id="", name="CrossB"),
+        _action("99991231T235959000043Z-bintoa", action="move", item_id="cross-b",
+                parent_id="", new_parent_id="cross-a"),
+        _action("99991231T235959000050Z-nameda", action="create_folder", item_id="named-a",
+                parent_id="", name="NamedA"),
+        _action("99991231T235959000051Z-into-namedb", action="move", item_id="named-a",
+                parent_id="", new_parent_id="named-b"),
+        _action("99991231T235959000052Z-renamea", action="rename", item_id="named-a",
+                name="RenamedA"),
+        _action("99991231T235959000053Z-namedb", action="create_folder", item_id="named-b",
+                parent_id="", name="NamedB"),
+        _action("99991231T235959000060Z-skew0", action="create_folder", item_id="skew-0",
+                parent_id="", name="Skew0"),
+        _action("99991231T235959000061Z-skew1", action="create_folder", item_id="skew-1",
+                parent_id="", name="Skew1"),
+        _action("99991231T235959000070Z-loopc", action="create_folder", item_id="loop-c",
+                parent_id="", name="LoopC"),
+        _action("99991231T235959000071Z-loopa", action="create_folder", item_id="loop-a",
+                parent_id="loop-c", name="LoopA"),
+        _action("99991231T235959000072Z-aintob", action="move", item_id="loop-a",
+                parent_id="loop-c", new_parent_id="loop-b"),
+        _action("99991231T235959000073Z-cintoa", action="move", item_id="loop-c",
+                parent_id="", new_parent_id="loop-a"),
+        _action("99991231T235959000074Z-loopb", action="create_folder", item_id="loop-b",
+                parent_id="", name="LoopB"),
+        _action("99991231T235959000080Z-nesta", action="move", item_id="nest-a",
+                parent_id="", new_parent_id="nest-b"),
+        _action("99991231T235959000081Z-nestb", action="create_folder", item_id="nest-b",
+                parent_id="nest-c", name="NestB"),
+        _action("99991231T235959000082Z-bintoa", action="move", item_id="nest-b",
+                parent_id="nest-c", new_parent_id="nest-a"),
+        _action("99991231T235959000083Z-createa", action="create_folder", item_id="nest-a",
+                parent_id="", name="NestA"),
+        _action("99991231T235959000084Z-createc", action="create_folder", item_id="nest-c",
+                parent_id="", name="NestC"),
+    ]
+    expected_items = {
+        "A": {"parent_id": "B", "name": "A"},
+        "B": {"parent_id": "", "name": "B"},
+        "early-child": {"parent_id": "late-parent", "name": "Early"},
+        "late-parent": {"parent_id": "", "name": "Late"},
+        "stay-root": {"parent_id": "", "name": "Stay"},
+        "later-box": {"parent_id": "", "name": "Box"},
+        "cross-a": {"parent_id": "cross-b", "name": "CrossA"},
+        "cross-b": {"parent_id": "", "name": "CrossB"},
+        "named-a": {"parent_id": "named-b", "name": "RenamedA"},
+        "named-b": {"parent_id": "", "name": "NamedB"},
+        "skew-0": {"parent_id": "", "name": "Skew0"},
+        "skew-1": {"parent_id": "", "name": "Skew1"},
+        "loop-a": {"parent_id": "loop-b", "name": "LoopA"},
+        "loop-b": {"parent_id": "", "name": "LoopB"},
+        "loop-c": {"parent_id": "loop-a", "name": "LoopC"},
+        "nest-a": {"parent_id": "", "name": "NestA"},
+        "nest-b": {"parent_id": "nest-a", "name": "NestB"},
+        "nest-c": {"parent_id": "", "name": "NestC"},
+    }
+    expected_activity = {
+        "20260101T000000000003Z-movea": (True, ""),
+        "20260101T000000000004Z-moveb": (False, "loop"),
+        "99991231T235959000021Z-intobox": (False, "superseded"),
+        "99991231T235959000022Z-toroot": (True, ""),
+        "99991231T235959000041Z-aintob": (True, ""),
+        "99991231T235959000043Z-bintoa": (False, "loop"),
+        "99991231T235959000051Z-into-namedb": (True, ""),
+        "99991231T235959000052Z-renamea": (True, ""),
+        "99991231T235959000072Z-aintob": (True, ""),
+        "99991231T235959000073Z-cintoa": (True, ""),
+        "99991231T235959000080Z-nesta": (False, "superseded"),
+        "99991231T235959000082Z-bintoa": (True, ""),
+    }
+    baseline = None
+    orders = [list(actions)]
+    orders.append(list(reversed(actions)))
+    # Distinct shuffles of the full set without exploding CI: rotate and interleave.
+    rotated = actions[7:] + actions[:7]
+    orders.append(rotated)
+    odds = actions[1::2]
+    evens = actions[::2]
+    orders.append(odds + evens)
+    orders.append(evens + odds)
+    for index, sample in enumerate(itertools.islice(
+            itertools.permutations(actions[:6]), 24)):
+        orders.append(list(sample) + actions[6:])
+        if index >= 11:
+            break
+    for order in orders:
+        items, activity = replay(order)
+        fingerprint = _tree_fingerprint(items, activity)
+        if baseline is None:
+            baseline = fingerprint
+            for item_id, want in expected_items.items():
+                node = items.get(item_id)
+                require(isinstance(node, dict), f"replay dropped {item_id}")
+                require(node["parent_id"] == want["parent_id"] and node["name"] == want["name"],
+                        f"replay misplaced {item_id}: {node}")
+            events = {row["action_id"]: row for row in activity}
+            for action_id, (applied, reason) in expected_activity.items():
+                row = events.get(action_id) or {}
+                require(row.get("applied") is applied and row.get("reason") == reason,
+                        f"replay outcome for {action_id} was {row}")
+        else:
+            require(fingerprint == baseline,
+                    "replay produced a different tree for another arrival order")
+    minted = {mint_action_id("z") for _ in range(8)}
+    require(len(minted) == 8 and all(item > "z" and len(item) <= 128 for item in minted),
+            "action ids after a shared high id were not unique and bounded")
+    print(f"replay order independence held across {len(orders)} arrival orders", flush=True)
+
+
+def folder_tree(list_folder, database):
+    def walk(parent):
+        args = ["folder", "list", "--db", database]
+        if parent:
+            args.extend(["--parent", parent])
+        body = list_folder(args)
+        items = body.get("items")
+        require(isinstance(items, list), "folder list did not return items")
+        rows = []
+        for item in items:
+            require(isinstance(item, dict) and isinstance(item.get("id"), str),
+                    "folder list returned an item with no id")
+            row = {
+                "id": item["id"],
+                "kind": item.get("kind"),
+                "name": item.get("name"),
+                "parent_id": item.get("parent_id"),
+            }
+            if item.get("kind") == "folder":
+                row["children"] = walk(item["id"])
+            rows.append(row)
+        return rows
+    return walk("")
+
+
 def check_manifest(*, stop=True, exercise=False):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
     binary = lastdb_bin()
@@ -346,6 +728,7 @@ def check_manifest(*, stop=True, exercise=False):
         return result
 
     started = False
+    second = {}
     try:
         checked = lastdb_env(["dev", "check", "--json"], timeout=180)
         payload = json.loads(checked.stdout)
@@ -490,7 +873,163 @@ def check_manifest(*, stop=True, exercise=False):
             require(shown_again.get("revision") == written.get("revision"),
                     "action show after restart returned a different revision")
             print("personal drive found again after restart", flush=True)
+            alpha = app_json(lastdb_env, ["folder", "create", "--db", database, "--name", "Alpha"])
+            beta = app_json(lastdb_env, ["folder", "create", "--db", database, "--name", "Beta"])
+            alpha_id = (alpha.get("folder") or {}).get("id")
+            beta_id = (beta.get("folder") or {}).get("id")
+            require(isinstance(alpha_id, str) and alpha_id and isinstance(beta_id, str) and beta_id,
+                    "folder create did not return folder ids")
+            listed = app_json(lastdb_env, ["folder", "list", "--db", database])
+            names = sorted(item.get("name") for item in listed.get("items") or [] if isinstance(item, dict))
+            require(names == ["Alpha", "Beta", "Proof"],
+                    "folder list did not rebuild the root folders from the actions")
+            lastdb_env(["dev", "down"], timeout=60)
+            rebuilt = lastdb_env(["dev", "up", "--json"], timeout=120)
+            require_ready_owner(rebuilt)
+            listed_again = app_json(lastdb_env, ["folder", "list", "--db", database])
+            require(listed_again.get("items") == listed.get("items"),
+                    "folder list after restart did not rebuild the same tree")
+            print("folder tree rebuilt from actions after restart", flush=True)
+
+            session = json.loads(lastdb_env(["dev", "status", "--json"], timeout=30).stdout)
+            nodes = session.get("nodes") if isinstance(session, dict) else None
+            relay = (session.get("relay") or {}).get("url") if isinstance(session, dict) else None
+            require(isinstance(nodes, list) and nodes and isinstance(nodes[0].get("home"), str),
+                    "lastdb dev status did not name the owner home")
+            require(isinstance(relay, str) and relay.startswith("http://127.0.0.1:"),
+                    "lastdb dev status did not name the loopback relay")
+            owner_home = nodes[0]["home"]
+            daemon = daemon_bin(binary)
+            second_home = work / "b"
+            mailbox, mailbox_url = start_mailbox()
+            second["mailbox"] = mailbox
+            second["proc"], second["log"] = start_node(
+                daemon, binary, second_home, relay, work / "device-b.log")
+            fingerprint, code = pair_device(binary, owner_home, second_home, relay, mailbox_url)
+            stop_node(second["proc"])
+            second["proc"] = None
+            if second.get("log") is not None:
+                second["log"].close()
+                second["log"] = None
+            run_device(
+                binary, second_home, relay,
+                ["pair", "import", "--commit", code, "--confirm", fingerprint, "--json"],
+                timeout=60, pairing=True, mailbox=mailbox_url)
+            second["proc"], second["log"] = start_node(
+                daemon, binary, second_home, relay, work / "device-b.log")
+            run_device(binary, second_home, relay, [
+                "app", "install", "--from-checkout", str(people), "--accept-install"], timeout=240)
+            run_device(binary, second_home, relay, [
+                "app", "install", "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
+
+            def second_has_drive():
+                body = device_json(binary, second_home, relay, ["db", "list", "--json"], timeout=30)
+                rows = body.get("databases") if isinstance(body, dict) else None
+                if isinstance(rows, list) and any(
+                        isinstance(row, dict) and row.get("id") == database for row in rows):
+                    return True
+                return None
+
+            poll_until(time.monotonic() + 60, second_has_drive,
+                       "the second device did not receive the personal drive")
+            turned_b = app_on(binary, second_home, relay, ["setting", "on"])
+            require(turned_b.get("database") == database and turned_b.get("drive") == drive,
+                    "the second device did not open the same personal drive")
+            print("second device opened the same personal drive", flush=True)
+
+            def trees():
+                try:
+                    left = folder_tree(lambda args: app_json(lastdb_env, args), database)
+                    right = folder_tree(lambda args: app_on(binary, second_home, relay, args), database)
+                except ProofError:
+                    return None
+                if left == right:
+                    return left
+                return None
+
+            before = poll_until(time.monotonic() + 60, trees,
+                                "the two devices did not show the same tree before the crossed moves")
+            require(sorted(row["name"] for row in before) == ["Alpha", "Beta", "Proof"],
+                    "the shared tree did not list Alpha, Beta, and Proof")
+
+            move_a = "99991231T235959000001Z-movea"
+            move_b = "99991231T235959000002Z-moveb"
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", alpha_id, "--kind", "folder",
+                "--parent", "", "--new-parent", beta_id, "--id", move_a,
+            ])
+            app_on(binary, second_home, relay, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", beta_id, "--kind", "folder",
+                "--parent", "", "--new-parent", alpha_id, "--id", move_b,
+            ])
+
+            def crossed():
+                try:
+                    left = folder_tree(lambda args: app_json(lastdb_env, args), database)
+                    right = folder_tree(lambda args: app_on(binary, second_home, relay, args), database)
+                except ProofError:
+                    return None
+                if left != right:
+                    return None
+                roots = {row["name"]: row for row in left}
+                beta_row = roots.get("Beta")
+                if set(roots) != {"Beta", "Proof"} or not isinstance(beta_row, dict):
+                    return None
+                children = beta_row.get("children") or []
+                if [row.get("name") for row in children] != ["Alpha"]:
+                    return None
+                if children[0].get("children"):
+                    return None
+                return left
+
+            def crossed_activity(activity):
+                events = {row.get("action_id"): row for row in activity.get("activity") or []
+                          if isinstance(row, dict)}
+                kept = events.get(move_a) or {}
+                undone = events.get(move_b) or {}
+                return (kept.get("applied") is True and undone.get("applied") is False
+                        and undone.get("reason") == "loop")
+
+            def crossed_ready():
+                tree = crossed()
+                if tree is None:
+                    return None
+                try:
+                    first = app_json(lastdb_env, ["activity", "list", "--db", database])
+                    second_activity = app_on(
+                        binary, second_home, relay, ["activity", "list", "--db", database])
+                except ProofError:
+                    return None
+                if crossed_activity(first) and crossed_activity(second_activity):
+                    return tree
+                return None
+
+            shared = poll_until(time.monotonic() + 60, crossed_ready,
+                                "crossed moves did not leave both devices with the same tree")
+            print("two devices replayed crossed moves and showed the same tree", flush=True)
+            print("shared tree: " + json.dumps(shared, sort_keys=True), flush=True)
+            skewed = []
+            for index in range(12):
+                created = app_json(lastdb_env, [
+                    "folder", "create", "--db", database, "--name", f"Skew{index}",
+                ])
+                action_key = created.get("action_id")
+                require(isinstance(action_key, str) and 0 < len(action_key) <= 128,
+                        "a folder create after a future action id wrote an unbounded action id")
+                skewed.append(action_key)
+            require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
+                    "folder creates after a future action id did not stay ordered")
+            print("folder creates stayed writable after a future action id", flush=True)
     finally:
+        stop_node(second.get("proc"))
+        log = second.get("log")
+        if log is not None:
+            log.close()
+        mailbox = second.get("mailbox")
+        if mailbox is not None:
+            mailbox.shutdown()
         if started and stop:
             lastdb_env(["dev", "down", "--delete"], timeout=60)
             status = lastdb_env(["dev", "status", "--json"], timeout=30, expect=None)
@@ -514,6 +1053,7 @@ def main():
     if args:
         raise ProofError("run --static, --manifest, or no flag for the drive proof")
     compile_sources()
+    prove_replay_order_independence()
     check_manifest(exercise=True)
     return 0
 
