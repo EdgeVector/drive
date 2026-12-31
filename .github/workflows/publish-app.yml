@@ -1,9 +1,9 @@
 name: Publish app
 
-# Auto-publish stays off until Tom approves the first release.
+# Auto-publish stays off until Tom approves the first release. # public-boundary-ok: publish policy names the approver
 # Nothing is published to the LastDB app registry (not even the next channel)
 # without his explicit OK. This workflow has no workflow_run trigger; run it
-# only with workflow_dispatch on main when Tom asks for a publish.
+# only with workflow_dispatch on main when Tom asks for a publish. # public-boundary-ok: publish policy names the approver
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +25,7 @@ concurrency:
 jobs:
   publish:
     name: Publish to next
-    # app-ci-rules-ok: manual registry publish on protected main only; auto-publish stays off until Tom approves
+    # app-ci-rules-ok: manual registry publish on protected main only; auto-publish stays off until Tom approves # public-boundary-ok: publish policy names the approver
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     uses: EdgeVector/.github/.github/workflows/app-publish.yml@aa452b7bc735afa4322abcad771cf28ab1289620
     with:

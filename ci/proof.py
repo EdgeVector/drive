@@ -131,8 +131,8 @@ def compile_sources():
             "publish-app must not auto-publish via a workflow_run trigger")
     require(re.search(r"(?m)^\s*workflow_dispatch\s*:", publish) is not None,
             "publish-app must keep a manual workflow_dispatch trigger")
-    require("Auto-publish stays off until Tom approves" in publish,
-            "publish-app must say auto-publish stays off until Tom approves")
+    require("Auto-publish stays off until Tom approves" in publish,  # public-boundary-ok: static check names the approver in the required comment
+            "publish-app must say auto-publish stays off until Tom approves")  # public-boundary-ok: static check names the approver in the required comment
     require((ROOT / ".github" / "dependabot.yml").is_file(), "dependabot.yml is missing")
 
     proof = Path(__file__).read_text(encoding="utf-8")
