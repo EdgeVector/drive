@@ -28,6 +28,6 @@ jobs:
       setup-command: bash ci/gates_prepare.sh
       command: bash ci/gates_command.sh
       python-version: "3.12"
-      # Prebuilt lastdb/lastdbd on macos-15. M0-1 command is static-only.
-      timeout-minutes: 8
+      # Prebuilt lastdb/lastdbd on macos-15. M0-2 fetches People, then lastdb dev check and install.
+      timeout-minutes: 9
       required-job-name: lastdrive-lastdb-gates-required

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Prove LastDrive on disposable local nodes.
 
-M0-1 ships `--static` only: manifest shape, dual-gate workflow pins, generated
-client pin, and that the command grammar compiles. The node proof that creates
-a drive database and writes one action lands in M0-3 (`ci/proof.py` without
-`--static`). Nothing in this file sleeps. A command runs once.
+`--static` checks the manifest shape, dual-gate workflow pins, generated
+client pin, and that the command grammar compiles. `--manifest` runs
+`lastdb dev check` and installs the app from this checkout on a disposable
+local node. The proof that creates a drive database and writes one action
+lands in M0-3. Nothing in this file sleeps. A command runs once.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -76,9 +78,47 @@ def compile_sources():
             "dependencies are not people ^5.0.0")
     require(manifest["access"]["extensions"] == ["databases", "changes"],
             "extensions are not databases and changes")
-    require(manifest["schemas"] == [], "M0-1 schemas must be empty; DriveAction lands in #2")
-    require(manifest["access"]["read"] == [], "M0-1 access.read must be empty")
-    require(manifest["access"]["write"] == [], "M0-1 access.write must be empty")
+    from schemas import ACTIONS, HASH_RANGE, QUALIFIED, SCHEMAS
+
+    require([item.get("name") for item in manifest.get("schemas") or []] == list(SCHEMAS),
+            "schemas must list DriveAction, FileVersion and FolderLink")
+    require(manifest["access"]["read"] == list(QUALIFIED),
+            "access.read is not the three lastdrive schemas")
+    require(manifest["access"]["write"] == list(QUALIFIED),
+            "access.write is not the three lastdrive schemas")
+    by_name = {item["name"]: item for item in manifest["schemas"]}
+    for name in SCHEMAS:
+        schema = by_name[name]
+        keys = schema.get("record_keys")
+        require(isinstance(keys, dict) and set(keys) == {"primary"},
+                f"{name} record_keys must name only primary")
+        primary = keys["primary"]
+        if name in HASH_RANGE:
+            require(primary == {"kind": "hash_range", "range_type": "string"},
+                    f"{name} primary key is not hash_range string")
+        else:
+            require(primary == {"kind": "hash"}, f"{name} primary key is not hash")
+    require(by_name["FileVersion"].get("file_required") is True,
+            "FileVersion must set file_required so contents are the attached file")
+    require("file_required" not in by_name["DriveAction"]
+            and "file_required" not in by_name["FolderLink"],
+            "only FileVersion carries an attached file")
+    action_fields = by_name["DriveAction"]["fields"]
+    for field in ("action", "item_id", "item_kind", "parent_id", "actor_id"):
+        require(field in action_fields, f"DriveAction is missing {field}")
+    for kind in ACTIONS:
+        require(kind in action_fields["action"]["description"],
+                f"DriveAction.action does not name {kind}")
+    version_fields = by_name["FileVersion"]["fields"]
+    for field, kind in (("file_size_bytes", "integer"),
+                        ("file_media_type", "string"),
+                        ("file_sha256", "string")):
+        require(version_fields.get(field, {}).get("type") == kind,
+                f"FileVersion.{field} is not {kind}")
+    require("inline_file" in by_name["FileVersion"]["purpose_statement"],
+            "FileVersion must say the thumbnail goes in inline_file")
+    require(by_name["FolderLink"]["fields"].get("database_id", {}).get("type") == "string",
+            "FolderLink must name the shared database id")
     require(manifest["run"]["entrypoint"] == "src/lastdrive", "entrypoint is not src/lastdrive")
     require(manifest["install"]["links"] == [{"source": "src/lastdrive", "command": "lastdrive"}],
             "install link is not lastdrive")
@@ -134,6 +174,12 @@ def compile_sources():
     require("Auto-publish stays off until the maintainer approves" in publish,
             "publish-app must say auto-publish stays off until the maintainer approves")
     require((ROOT / ".github" / "dependabot.yml").is_file(), "dependabot.yml is missing")
+    require((ROOT / "ci" / "fetch_people.sh").is_file(), "ci/fetch_people.sh is missing")
+    prepare = (ROOT / "ci" / "gates_prepare.sh").read_text(encoding="utf-8")
+    command = (ROOT / "ci" / "gates_command.sh").read_text(encoding="utf-8")
+    require("fetch_people.sh" in prepare, "gates_prepare must fetch People")
+    require("PEOPLE_SOURCE" in command, "gates_command must require PEOPLE_SOURCE")
+    require("ci/proof.py --manifest" in command, "gates_command must run the manifest proof")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -165,11 +211,124 @@ def compile_sources():
     print("static checks passed", flush=True)
 
 
+def lastdb_bin():
+    path = os.environ.get("LASTDB_BIN")
+    if path:
+        binary = Path(path) / "lastdb"
+        require(binary.is_file(), f"LASTDB_BIN has no lastdb: {binary}")
+        return str(binary)
+    found = shutil_which("lastdb")
+    require(found, "lastdb is not on PATH")
+    return found
+
+
+def shutil_which(name):
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(folder) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
+def people_source():
+    """The People release the workflow fetched from the App Registry."""
+    value = os.environ.get("PEOPLE_SOURCE")
+    require(bool(value), "PEOPLE_SOURCE is not set; fetch People with ci/fetch_people.sh")
+    source = Path(value).resolve()
+    manifest = source / "lastdb-app.json"
+    require(manifest.is_file(), "the People release has no manifest")
+    body = json.loads(manifest.read_text(encoding="utf-8"))
+    require(body.get("app_id") == "people", "the People release is a different app")
+    version = body.get("version") or ""
+    require(isinstance(version, str) and version.startswith("5."),
+            "People is not a 5.x release matching lastdrive's dependency")
+    require((source / "src" / "people").is_file(), "the People release has no src/people")
+    print(f"People release: {version}", flush=True)
+    return source
+
+
+def ensure_launcher(binary):
+    """Restricted installs need the lastdb launcher at ~/.local/bin/lastdb."""
+    destination = Path.home() / ".local" / "bin" / "lastdb"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() or destination.is_symlink():
+        require(destination.is_file() and os.access(destination, os.X_OK),
+                f"the lastdb launcher at {destination} is not an executable file")
+        return destination
+    destination.symlink_to(Path(binary).resolve())
+    print(f"+ ln -s {Path(binary).resolve()} {destination}", flush=True)
+    return destination
+
+
+def check_manifest():
+    """Acceptance for M0-2: lastdb dev check, then install from this checkout."""
+    binary = lastdb_bin()
+    people = people_source()
+    work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
+    state = Path(os.environ.get("XDG_STATE_HOME") or (work / "lastdb-state"))
+    state.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["XDG_STATE_HOME"] = str(state)
+    env["TMPDIR"] = str(work)
+    launcher = ensure_launcher(binary)
+    env["PATH"] = str(launcher.parent) + os.pathsep + env.get("PATH", os.defpath)
+
+    def lastdb_env(args, timeout):
+        shown = " ".join(shlex.quote(part) for part in [binary, *args])
+        print("+ " + shown, flush=True)
+        try:
+            result = subprocess.run(
+                [binary, *args], capture_output=True, text=True,
+                timeout=timeout, cwd=ROOT, env=env)
+        except subprocess.TimeoutExpired as error:
+            raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
+        if result.returncode != 0:
+            show(result.stdout)
+            show(result.stderr)
+            raise ProofError(f"command failed ({result.returncode}): lastdb {' '.join(args)}")
+        show(result.stdout)
+        return result
+
+    started = False
+    try:
+        checked = lastdb_env(["dev", "check", "--json"], timeout=180)
+        payload = json.loads(checked.stdout)
+        require(isinstance(payload, dict), "lastdb dev check --json did not print an object")
+        require(payload.get("ok") is True, "lastdb dev check did not accept the manifest")
+        require(payload.get("app") == "lastdrive", "lastdb dev check did not name lastdrive")
+        stages = {row.get("stage"): row.get("status") for row in payload.get("checks") or []
+                  if isinstance(row, dict)}
+        for stage in ("prepare", "install", "probe"):
+            require(stages.get(stage) == "passed", f"lastdb dev check did not pass {stage}")
+        lastdb_env(["dev", "up", "--json"], timeout=120)
+        started = True
+        lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
+                    "--from-checkout", str(people), "--accept-install"], timeout=240)
+        lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
+                    "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
+        probe = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                            "lastdrive", "lastdrive", "check", "--json"], timeout=60)
+        ready = json.loads(probe.stdout)
+        require(ready.get("ready") is True and ready.get("app") == "lastdrive",
+                "installed lastdrive check did not report ready")
+    finally:
+        if started:
+            subprocess.run(
+                [binary, "dev", "down", "--delete"],
+                capture_output=True, text=True, timeout=60, cwd=ROOT, env=env)
+    print("manifest check and checkout install passed", flush=True)
+
+
 def main():
-    if "--static" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--static" in args:
         compile_sources()
         return 0
-    raise ProofError("node proof lands in M0-3; run with --static for this milestone")
+    if "--manifest" in args:
+        compile_sources()
+        check_manifest()
+        return 0
+    raise ProofError("drive database proof lands in M0-3; run --static or --manifest")
 
 
 if __name__ == "__main__":
