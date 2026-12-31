@@ -45,11 +45,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from drive import action_id as mint_action_id  # noqa: E402
 from files import (  # noqa: E402
-    annotate_conflict_activity,
     conflict_file_name,
     conflict_item_id,
     conflict_losers,
-    materialize_conflict_copies,
+    conflict_marker,
     published_versions,
     versions_from_rows,
 )
@@ -994,17 +993,25 @@ def prove_conflict_order_independence():
     bare = conflict_file_name("README", low)
     require(bare == "README (conflict 2026-01-01 0000 lowx)",
             f"a name without an extension was {bare}")
+    long_ext = "x." + ("e" * 100)
+    long_named = conflict_file_name(long_ext, low)
+    require(len(long_named) <= 128 and conflict_marker_ok(long_named, low),
+            "a long extension made the conflict name unusable")
+    rename_id = "20260101T000000000030Z-renm"
+    rename_actions = actions + [
+        _action(rename_id, action="rename", item_id=want_conflict_id,
+                item_kind="file", parent_id="", name="kept-conflict.txt"),
+    ]
     baseline = None
     orders = [list(actions), list(reversed(actions)), actions[1:] + actions[:1]]
     for sample in itertools.permutations(actions):
         orders.append(list(sample))
         if len(orders) >= 12:
             break
+    rename_orders = [list(rename_actions), list(reversed(rename_actions))]
     row_orders = [list(rows), list(reversed(rows)), rows[1:] + rows[:1]]
     for action_order in orders:
         items, activity = replay(action_order)
-        materialize_conflict_copies(items, action_order)
-        annotate_conflict_activity(activity, action_order)
         losers = conflict_losers(action_order)
         require(losers == {low}, f"conflict losers were {losers}")
         original = items.get(file_id)
@@ -1041,6 +1048,14 @@ def prove_conflict_order_independence():
             else:
                 require(fingerprint == baseline,
                         "conflict resolution changed for another arrival order")
+    for action_order in rename_orders:
+        items, activity = replay(action_order)
+        conflict = items.get(want_conflict_id)
+        require(isinstance(conflict, dict) and conflict.get("name") == "kept-conflict.txt",
+                f"renaming a conflict copy left {conflict}")
+        events = {row["action_id"]: row for row in activity}
+        require(events.get(rename_id, {}).get("applied") is True,
+                "renaming a conflict copy was ignored")
     # Legacy replace_contents without expected_version stay last-writer-wins.
     legacy_actions = [
         _action(base, action="add_file", item_id=file_id, item_kind="file",
@@ -1053,16 +1068,14 @@ def prove_conflict_order_independence():
     require(conflict_losers(legacy_actions) == set(),
             "legacy replaces without expected_version created conflict copies")
     legacy_items, _legacy_activity = replay(legacy_actions)
-    materialize_conflict_copies(legacy_items, legacy_actions)
     require(want_conflict_id not in legacy_items,
             "legacy replaces materialized a conflict copy")
-    print(f"conflict copy order independence held across {len(orders)} arrival orders",
+    print(f"conflict copy order independence held across {len(orders) + len(rename_orders)} arrival orders",
           flush=True)
 
 
 def conflict_marker_ok(name, action_id):
-    from files import conflict_marker
-    return " " + conflict_marker(action_id) in name
+    return " " + conflict_marker(action_id) in name or name.endswith(conflict_marker(action_id))
 
 
 def prove_file_conflicts(lastdb_env, database, *, second_replace):
@@ -1135,17 +1148,17 @@ def prove_file_conflicts(lastdb_env, database, *, second_replace):
         if first.get("items") != second.get("items"):
             return None
         rows = first.get("items") if isinstance(first.get("items"), list) else []
-        by_name = {
-            row.get("name"): row for row in rows
-            if isinstance(row, dict) and isinstance(row.get("name"), str)
+        by_id = {
+            row.get("id"): row for row in rows
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
         }
-        if set(by_name) != {"notes.txt", want_name}:
+        original = by_id.get(file_id)
+        conflict = by_id.get(want_id)
+        if not isinstance(original, dict) or original.get("name") != "notes.txt":
             return None
-        if by_name["notes.txt"].get("id") != file_id:
+        if not isinstance(conflict, dict) or conflict.get("name") != want_name:
             return None
-        if by_name[want_name].get("id") != want_id:
-            return None
-        return by_name
+        return {"notes.txt": original, want_name: conflict}
 
     listing = poll_until(time.monotonic() + 60, synced,
                          "both devices did not show the same original and conflict copy")

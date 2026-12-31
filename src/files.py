@@ -67,7 +67,12 @@ def conflict_marker(action_id_value):
 
 
 def conflict_file_name(original_name, action_id_value):
-    """Name a conflict copy: marker before the extension, stem shortened if needed."""
+    """Name a conflict copy: marker before the extension, stem shortened if needed.
+
+    The marker is never shortened. If the extension leaves no room for a stem,
+    the marker goes at the end and the rest of the name is shortened so the
+    result stays within 128 characters and tree load never fails.
+    """
     name = original_name if isinstance(original_name, str) and original_name else "file"
     marker = " " + conflict_marker(action_id_value)
     if "." in name and not name.startswith("."):
@@ -78,11 +83,14 @@ def conflict_file_name(original_name, action_id_value):
         stem = name
         suffix = ""
     budget = _NAME_LIMIT - len(marker) - len(suffix)
-    if budget < 1:
-        raise AppError("a conflict copy name does not fit in 128 characters")
-    if len(stem) > budget:
-        stem = stem[:budget]
-    return stem + marker + suffix
+    if budget >= 1:
+        if len(stem) > budget:
+            stem = stem[:budget]
+        return stem + marker + suffix
+    room = _NAME_LIMIT - len(marker)
+    if room < 1:
+        return conflict_marker(action_id_value)[:_NAME_LIMIT]
+    return name[:room] + marker
 
 
 def conflict_losers(actions):
@@ -119,8 +127,28 @@ def conflict_losers(actions):
     return losers
 
 
+def birth_conflict_copy(items, source, action_id_value):
+    """Create the conflict-copy file for a losing replace, using the name now."""
+    if not isinstance(source, dict) or source.get("kind") != "file":
+        return None
+    item = conflict_item_id(action_id_value)
+    if item in items:
+        return items[item]
+    node = {
+        "id": item,
+        "kind": "file",
+        "name": conflict_file_name(source.get("name") or "file", action_id_value),
+        "parent_id": source.get("parent_id") or "",
+        "trashed": bool(source.get("trashed")),
+        "conflict_source_id": source.get("id"),
+        "conflict_version_id": action_id_value,
+    }
+    items[item] = node
+    return node
+
+
 def materialize_conflict_copies(items, actions):
-    """Add conflict-copy file nodes for losing replaces. Same actions, same copies."""
+    """Fill any conflict copy replay did not yet create. Same actions, same copies."""
     losers = conflict_losers(actions)
     if not losers:
         return []
@@ -137,22 +165,9 @@ def materialize_conflict_copies(items, actions):
         record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
         source_id = record.get("item_id")
         source = items.get(source_id) if isinstance(source_id, str) else None
-        if not isinstance(source, dict) or source.get("kind") != "file":
-            continue
-        item = conflict_item_id(action_key)
-        if item in items:
-            continue
-        node = {
-            "id": item,
-            "kind": "file",
-            "name": conflict_file_name(source.get("name") or "file", action_key),
-            "parent_id": source.get("parent_id") or "",
-            "trashed": bool(source.get("trashed")),
-            "conflict_source_id": source_id,
-            "conflict_version_id": action_key,
-        }
-        items[item] = node
-        created.append(node)
+        node = birth_conflict_copy(items, source, action_key)
+        if node is not None:
+            created.append(node)
     return created
 
 
