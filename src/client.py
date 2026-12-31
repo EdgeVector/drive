@@ -71,5 +71,43 @@ class Client:
     def databases_list(self):
         return self.call("databases", {"action": "list"})
 
+    def database_create(self, name):
+        return self.call("databases", {"action": "create", "name": name})
+
+    def declare_schema(self, database, schema):
+        return self.call("databases", {
+            "action": "declare_schema",
+            "database": database,
+            "schema": schema,
+        })
+
+    def database_id(self, selector):
+        rows = self.databases_list()["databases"]
+        named = None
+        for row in rows:
+            ident = row["id"]
+            if ident == selector:
+                return ident
+            if row.get("name") == selector:
+                named = ident
+        if named:
+            return named
+        raise AppError(f"no database named {selector}")
+
+    def read(self, reads):
+        results = self.call("read", {"reads": reads})["results"]
+        if len(results) != len(reads):
+            raise AppError("LastDB returned an incomplete read batch")
+        return results
+
+    def write(self, database, mutations):
+        reply = self.call("write", {"database": database, "mutations": mutations})
+        if reply.get("status") != "applied":
+            raise AppError("LastDB queued this write; LastDrive requires an applied write")
+        revisions = reply.get("revisions")
+        if not isinstance(revisions, list) or len(revisions) != len(mutations):
+            raise AppError("LastDB returned a write reply with no revision for each mutation")
+        return revisions
+
     def node_public_key(self):
         return self.version()["signer"]

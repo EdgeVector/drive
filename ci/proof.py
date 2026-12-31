@@ -2,10 +2,12 @@
 """Prove LastDrive on disposable local nodes.
 
 `--static` checks the manifest shape, dual-gate workflow pins, generated
-client pin, and that the command grammar compiles. `--manifest` runs
-`lastdb dev check` and installs the app from this checkout on a disposable
-local node. The proof that creates a drive database and writes one action
-lands in M0-3. Nothing in this file sleeps. A command runs once.
+client pin, and that the command grammar compiles. With no flag, the proof
+runs `lastdb dev check`, installs the app from this checkout on a disposable
+local node, creates a drive database, writes one DriveAction, reads it back,
+and stops the node. `--manifest` stops after the checkout install. Nothing in
+this file sleeps. A command runs once. `lastdb dev up` returns when the node
+is ready.
 """
 
 from __future__ import annotations
@@ -179,7 +181,8 @@ def compile_sources():
     command = (ROOT / "ci" / "gates_command.sh").read_text(encoding="utf-8")
     require("fetch_people.sh" in prepare, "gates_prepare must fetch People")
     require("PEOPLE_SOURCE" in command, "gates_command must require PEOPLE_SOURCE")
-    require("ci/proof.py --manifest" in command, "gates_command must run the manifest proof")
+    require("ci/proof.py --static" in command, "gates_command must run the static proof")
+    require("python3 -B ci/proof.py" in command, "gates_command must run the drive proof")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -194,9 +197,9 @@ def compile_sources():
             "the client does not use the generated appVersion operation")
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
-    for noun in ("check", "folder", "file", "version", "trash"):
+    for noun in ("check", "drive", "action", "folder", "file", "version", "trash"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
-    for noun in ("folder", "file", "version", "trash"):
+    for noun in ("drive", "action", "folder", "file", "version", "trash"):
         run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"], timeout=15)
 
     allowed = {".py", ".json", ".yml", ".yaml", ".md", ".gitignore", ".sh", ".toml"}
@@ -260,8 +263,19 @@ def ensure_launcher(binary):
     return destination
 
 
-def check_manifest():
-    """Acceptance for M0-2: lastdb dev check, then install from this checkout."""
+def app_json(lastdb_env, args):
+    result = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                         "lastdrive", "lastdrive", "--json", *args], timeout=60)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("lastdrive did not print JSON") from error
+    require(isinstance(body, dict), "lastdrive did not print a JSON object")
+    return body
+
+
+def check_manifest(*, stop=True, exercise=False):
+    """Acceptance for M0-3: disposable node, checkout install, one DriveAction."""
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -273,7 +287,7 @@ def check_manifest():
     launcher = ensure_launcher(binary)
     env["PATH"] = str(launcher.parent) + os.pathsep + env.get("PATH", os.defpath)
 
-    def lastdb_env(args, timeout):
+    def lastdb_env(args, timeout, *, expect=0):
         shown = " ".join(shlex.quote(part) for part in [binary, *args])
         print("+ " + shown, flush=True)
         try:
@@ -282,7 +296,7 @@ def check_manifest():
                 timeout=timeout, cwd=ROOT, env=env)
         except subprocess.TimeoutExpired as error:
             raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
-        if result.returncode != 0:
+        if expect is not None and result.returncode != expect:
             show(result.stdout)
             show(result.stderr)
             raise ProofError(f"command failed ({result.returncode}): lastdb {' '.join(args)}")
@@ -300,23 +314,57 @@ def check_manifest():
                   if isinstance(row, dict)}
         for stage in ("prepare", "install", "probe"):
             require(stages.get(stage) == "passed", f"lastdb dev check did not pass {stage}")
-        lastdb_env(["dev", "up", "--json"], timeout=120)
+        up = lastdb_env(["dev", "up", "--json"], timeout=120)
         started = True
+        session = json.loads(up.stdout)
+        nodes = session.get("nodes") if isinstance(session, dict) else None
+        require(isinstance(nodes, list) and nodes and nodes[0].get("ready") is True,
+                "lastdb dev up did not report a ready owner node")
         lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
                     "--from-checkout", str(people), "--accept-install"], timeout=240)
         lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
                     "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
-        probe = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
-                            "lastdrive", "lastdrive", "check", "--json"], timeout=60)
-        ready = json.loads(probe.stdout)
+        ready = app_json(lastdb_env, ["check"])
         require(ready.get("ready") is True and ready.get("app") == "lastdrive",
                 "installed lastdrive check did not report ready")
+        if exercise:
+            created = app_json(lastdb_env, ["drive", "create", "--name", "proof-drive"])
+            database = created.get("database")
+            drive = created.get("drive")
+            require(isinstance(database, str) and database and drive == database,
+                    "drive create did not return the new database id")
+            require(created.get("schemas") == [
+                "lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"],
+                    "drive create did not place the three LastDrive schemas")
+            item = "proof-folder"
+            written = app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", item, "--kind", "folder",
+                "--parent", "", "--name", "Proof",
+            ])
+            action_key = written.get("action_id")
+            record = written.get("record")
+            require(isinstance(action_key, str) and action_key, "action write returned no action id")
+            require(isinstance(record, dict) and record.get("action") == "create_folder"
+                    and record.get("item_id") == item and record.get("name") == "Proof",
+                    "action write did not store the create_folder action")
+            shown = app_json(lastdb_env, [
+                "action", "show", "--db", database, "--drive", drive, "--id", action_key,
+            ])
+            require(shown.get("record") == record, "action show did not read back the written action")
+            require(shown.get("revision") == written.get("revision"),
+                    "action show returned a different revision")
+            print("drive database created, one action written and read back", flush=True)
     finally:
-        if started:
-            subprocess.run(
-                [binary, "dev", "down", "--delete"],
-                capture_output=True, text=True, timeout=60, cwd=ROOT, env=env)
-    print("manifest check and checkout install passed", flush=True)
+        if started and stop:
+            lastdb_env(["dev", "down", "--delete"], timeout=60)
+            status = lastdb_env(["dev", "status", "--json"], timeout=30, expect=None)
+            require(status.returncode != 0, "lastdb dev status still found the deleted session")
+            print("disposable node stopped and deleted", flush=True)
+    if exercise:
+        print("drive proof passed", flush=True)
+    else:
+        print("manifest check and checkout install passed", flush=True)
 
 
 def main():
@@ -328,7 +376,11 @@ def main():
         compile_sources()
         check_manifest()
         return 0
-    raise ProofError("drive database proof lands in M0-3; run --static or --manifest")
+    if args:
+        raise ProofError("run --static, --manifest, or no flag for the drive proof")
+    compile_sources()
+    check_manifest(exercise=True)
+    return 0
 
 
 if __name__ == "__main__":

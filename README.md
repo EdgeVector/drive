@@ -20,15 +20,17 @@ lastdb dev up
 lastdb dev exec owner -- lastdb app install --from-checkout /path/to/people --accept-install
 lastdb dev exec owner -- lastdb app install --from-checkout . --accept-install
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive check
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive drive create --name personal
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive --help
 ```
 
 `lastdb dev check` validates the manifest on a temporary local node and
 installs this checkout there. `lastdb dev up` starts a loopback relay and an
 owner node. No cloud account is required. LastDrive depends on People, so
-install People from a checkout before LastDrive. `lastdrive --help` lists the
-commands. The schemas are DriveAction, FileVersion and FolderLink. Folders,
-files, versions and trash commands land in later milestones.
+install People from a checkout before LastDrive. Create the drive database on
+an unbound app socket, with no `--db` on `lastdb app run`. `lastdrive --help`
+lists the commands. The schemas are DriveAction, FileVersion and FolderLink.
+Folders, files, versions and trash commands land in later milestones.
 
 ## Layout
 
@@ -37,5 +39,5 @@ files, versions and trash commands land in later milestones.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus `--manifest` for `lastdb dev check` and checkout install. |
+| `ci/proof.py` | Static checks, plus the disposable-node proof: create a drive database, write one action, read it back, stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

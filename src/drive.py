@@ -1,0 +1,151 @@
+"""Create a drive database and write or read one DriveAction.
+
+M0-3 proves this path on a disposable local node. Finding the same personal
+drive again after a restart is M1-1. Replaying actions into a folder tree is
+M1-2.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import secrets
+
+from errors import AppError
+from schemas import ACTIONS, DRIVE_ACTION, QUALIFIED
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVE_SCHEMA = "lastdrive/" + DRIVE_ACTION
+
+
+def manifest_schemas():
+    manifest = json.loads((ROOT / "lastdb-app.json").read_text(encoding="utf-8"))
+    declared = []
+    for item in manifest.get("schemas") or []:
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise AppError("the manifest names a schema with no name")
+        schema = {
+            "name": "lastdrive/" + name,
+            "descriptive_name": item.get("descriptive_name") or name,
+            "purpose_statement": item.get("purpose_statement") or "",
+            "record_keys": item["record_keys"],
+            "fields": item.get("fields") or {},
+        }
+        if item.get("file_required") is True:
+            schema["file_required"] = True
+        declared.append(schema)
+    if [item["name"] for item in declared] != list(QUALIFIED):
+        raise AppError("the manifest schemas are not DriveAction, FileVersion and FolderLink")
+    return declared
+
+
+def require_name(value, label):
+    if not isinstance(value, str) or not value or len(value) > 128:
+        raise AppError(f"name the {label}")
+    if any(ord(ch) < 32 for ch in value):
+        raise AppError(f"the {label} has a control character")
+    return value
+
+
+def action_id():
+    """A time-ordered action id: UTC timestamp, then a random suffix."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    return stamp + "-" + secrets.token_hex(4)
+
+
+def create_drive(client, name):
+    name = require_name(name, "drive database with --name")
+    created = client.database_create(name)
+    row = created.get("database") if isinstance(created, dict) else None
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+        raise AppError("LastDB created a database with no id")
+    database = row["id"]
+    placed = []
+    for schema in manifest_schemas():
+        reply = client.declare_schema(database, schema)
+        schema_name = reply.get("schema_name") if isinstance(reply, dict) else None
+        if schema_name != schema["name"]:
+            raise AppError(f"LastDB did not place {schema['name']}")
+        placed.append(schema_name)
+    return {
+        "database": database,
+        "name": row.get("name") or name,
+        "drive": database,
+        "schemas": placed,
+    }
+
+
+def write_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
+                 new_parent_id="", action_key=None):
+    database = client.database_id(require_name(database, "database with --db"))
+    drive = require_name(drive, "drive with --drive")
+    if action not in ACTIONS:
+        raise AppError("unknown DriveAction kind")
+    item_id = require_name(item_id, "item with --item")
+    if item_kind not in ("folder", "file"):
+        raise AppError("item kind is folder or file")
+    if not isinstance(parent_id, str) or len(parent_id) > 128:
+        raise AppError("parent id is a string")
+    name = name if isinstance(name, str) else ""
+    new_parent_id = new_parent_id if isinstance(new_parent_id, str) else ""
+    key = action_key or action_id()
+    key = require_name(key, "action id with --id")
+    record = {
+        "action": action,
+        "item_id": item_id,
+        "item_kind": item_kind,
+        "parent_id": parent_id,
+        "actor_id": client.node_public_key(),
+        "name": name,
+        "new_parent_id": new_parent_id,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    revision = client.write(database, [{
+        "schema": DRIVE_SCHEMA,
+        "op": "create",
+        "key": {"hash": drive, "range": key},
+        "record": record,
+    }])[0]
+    return {
+        "database": database,
+        "drive": drive,
+        "action_id": key,
+        "revision": revision,
+        "record": record,
+    }
+
+
+def show_action(client, database, *, drive, action_key):
+    database = client.database_id(require_name(database, "database with --db"))
+    drive = require_name(drive, "drive with --drive")
+    action_key = require_name(action_key, "action id with --id")
+    results = client.read([{
+        "kind": "key",
+        "database": database,
+        "schema": DRIVE_SCHEMA,
+        "key": {"hash": drive, "range": action_key},
+    }])
+    result = results[0]
+    if not isinstance(result, dict):
+        raise AppError("LastDB returned an invalid read result")
+    if result.get("kind") == "error":
+        error = result.get("error") if isinstance(result.get("error"), dict) else {}
+        raise AppError(error.get("message") or error.get("code") or "read failed")
+    rows = result.get("records")
+    if not isinstance(rows, list) or not rows:
+        raise AppError("no DriveAction at that key")
+    row = rows[0]
+    fields = row.get("record") if isinstance(row, dict) else None
+    revision = row.get("revision") if isinstance(row, dict) else None
+    if not isinstance(fields, dict) or not isinstance(revision, str) or not revision:
+        raise AppError("LastDB returned an invalid DriveAction")
+    return {
+        "database": database,
+        "drive": drive,
+        "action_id": action_key,
+        "revision": revision,
+        "record": fields,
+    }

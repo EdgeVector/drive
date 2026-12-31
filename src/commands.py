@@ -1,5 +1,6 @@
 """Run one LastDrive command."""
 
+from drive import create_drive, show_action, write_action
 from errors import AppError
 
 
@@ -35,6 +36,19 @@ def not_built(feature):
 def dispatch(client, args):
     if args.noun == "check":
         return check(client)
+    if args.noun == "drive":
+        if args.verb == "create":
+            return create_drive(client, args.name)
+        raise AppError("unknown command")
+    if args.noun == "action":
+        if args.verb == "write":
+            return write_action(
+                client, args.db, drive=args.drive, action=args.drive_action,
+                item_id=args.item, item_kind=args.kind, parent_id=args.parent,
+                name=args.name, new_parent_id=args.new_parent, action_key=args.id)
+        if args.verb == "show":
+            return show_action(client, args.db, drive=args.drive, action_key=args.id)
+        raise AppError("unknown command")
     database_name(args.db)
     if args.noun == "folder":
         return not_built("folder " + args.verb)
