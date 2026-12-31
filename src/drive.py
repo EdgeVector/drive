@@ -167,8 +167,9 @@ def create_drive(client, name):
     }
 
 
-def write_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
-                 new_parent_id="", action_key=None):
+def prepare_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
+                   new_parent_id="", action_key=None):
+    """Build one DriveAction mutation. Does not write it."""
     database = client.database_id(require_name(database, "database with --db"))
     drive = require_name(drive, "drive with --drive")
     if action not in ACTIONS:
@@ -192,12 +193,21 @@ def write_action(client, database, *, drive, action, item_id, item_kind, parent_
         "new_parent_id": new_parent_id,
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    revision = client.write(database, [{
+    mutation = {
         "schema": DRIVE_SCHEMA,
         "op": "create",
         "key": {"hash": drive, "range": key},
         "record": record,
-    }])[0]
+    }
+    return database, drive, key, record, mutation
+
+
+def write_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
+                 new_parent_id="", action_key=None):
+    database, drive, key, record, mutation = prepare_action(
+        client, database, drive=drive, action=action, item_id=item_id, item_kind=item_kind,
+        parent_id=parent_id, name=name, new_parent_id=new_parent_id, action_key=action_key)
+    revision = client.write(database, [mutation])[0]
     return {
         "database": database,
         "drive": drive,

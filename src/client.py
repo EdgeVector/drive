@@ -128,6 +128,29 @@ class Client:
             raise AppError("LastDB returned an incomplete read batch")
         return results
 
+    def read_key(self, database, schema, hash_key, range_key, *, file=False):
+        """One HashRange record. file=True places only that attached file."""
+        item = {
+            "kind": "key",
+            "database": database,
+            "schema": schema,
+            "key": {"hash": hash_key, "range": range_key},
+        }
+        if file:
+            item["file"] = True
+        result = self.read([item])[0]
+        if not isinstance(result, dict):
+            raise AppError("LastDB returned an invalid key result")
+        if result.get("kind") == "error":
+            error = result.get("error") if isinstance(result.get("error"), dict) else {}
+            raise AppError(error.get("message") or error.get("code") or "key read failed")
+        rows = result.get("records")
+        if result.get("kind") != "records" or not isinstance(rows, list):
+            raise AppError("LastDB returned an invalid key page")
+        if not rows:
+            return None
+        return rows[0]
+
     def read_range(self, database, schema, hash_key, *, limit=100, file=False):
         """Every record under one hash, in range order, following next_cursor."""
         found = []
