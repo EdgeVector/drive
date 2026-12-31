@@ -127,8 +127,10 @@ def compile_sources():
             "ci-required must run on pull_request")
     require("generated-evidence" in evidence, "generated-evidence workflow is missing its job")
     require("app-publish.yml@" in publish, "publish-app must call the shared app-publish workflow")
-    require("workflow_run" not in publish, "publish-app must not auto-publish via workflow_run")
-    require("workflow_dispatch" in publish, "publish-app must keep a manual workflow_dispatch trigger")
+    require(re.search(r"(?m)^\s*workflow_run\s*:", publish) is None,
+            "publish-app must not auto-publish via a workflow_run trigger")
+    require(re.search(r"(?m)^\s*workflow_dispatch\s*:", publish) is not None,
+            "publish-app must keep a manual workflow_dispatch trigger")
     require("Auto-publish stays off until Tom approves" in publish,
             "publish-app must say auto-publish stays off until Tom approves")
     require((ROOT / ".github" / "dependabot.yml").is_file(), "dependabot.yml is missing")
