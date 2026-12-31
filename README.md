@@ -60,7 +60,8 @@ first root folder there, and places a FolderLink folder of that name at the
 personal drive root. `lastdrive share create --folder ID` copies a live personal
 folder and its published versions into a new shared database, leaves the private
 copy and trash in place, and writes the FolderLink only after every hash
-matches. When the folder name is already at the personal root, the link is
+matches. A conflict copy is copied even when its original file has moved out of
+that folder. When the folder name is already at the personal root, the link is
 named `NAME (shared)`. `folder list` on the personal drive shows the link, and
 listing it follows into the shared database. A create, add, or move into that
 link folder is refused; write in the shared database with `--db NAME`. It grants

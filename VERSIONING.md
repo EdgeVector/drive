@@ -56,7 +56,10 @@ is named `NAME (shared)` within the 128-character name limit; if that name is
 taken too the command refuses. A retry resumes the same unfinished shared
 database from local progress, including the personal-root link folder. Before
 the FolderLink is written, the unfinished shared tree is matched to the current
-live private source. `lastdrive folder list` on the personal drive shows that folder,
+live private source. An older add whose FileVersion id differs from the
+`add_file` action is copied under that FileVersion id. A conflict copy stays in
+the shared folder when its original file has moved out; the original's other
+private versions are not copied. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.

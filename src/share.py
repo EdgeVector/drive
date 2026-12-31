@@ -20,6 +20,7 @@ from errors import AppError
 from files import (
     FILE_SCHEMA_NAME,
     _commit_version,
+    _contents_action_ids,
     _digest,
     _load_version,
     _placed_path,
@@ -27,6 +28,7 @@ from files import (
     _published_for_file,
     _require_attach,
     _version_fields,
+    published_versions,
 )
 from links import folder_link, write_folder_link
 from people import create_app_database
@@ -269,6 +271,61 @@ def _contents_history(actions, file_id):
     return rows
 
 
+def _published_add_version(client, database, file_id, add_id, actions):
+    """FileVersion id for an add. Older adds stored a different initial version id."""
+    if _shared_version_row(client, database, file_id, add_id) is not None:
+        return add_id
+    rows = client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False)
+    published = published_versions(rows, actions, file_id)
+    action_ids, _add_id = _contents_action_ids(actions, file_id)
+    for item in published:
+        version_id = item.get("version_id")
+        if isinstance(version_id, str) and version_id and version_id not in action_ids:
+            return version_id
+    raise AppError("a personal file version is missing")
+
+
+def _resolved_contents_history(client, database, file_id, actions):
+    history = _contents_history(actions, file_id)
+    if history and history[0]["action"] == "add_file":
+        history[0] = dict(history[0])
+        history[0]["version_id"] = _published_add_version(
+            client, database, file_id, history[0]["version_id"], actions)
+    return history
+
+
+def _conflict_source_in_folder(items, source_id, folder_id):
+    """True when the conflict original is still a live file under the shared folder."""
+    node = items.get(source_id) if isinstance(source_id, str) else None
+    if not isinstance(node, dict) or node.get("kind") != "file":
+        return False
+    if not _visible(items, node):
+        return False
+    return _is_descendant(items, source_id, folder_id)
+
+
+def _ensure_shared_ancestors(client, shared_database, personal_items, parent_id, root_id):
+    """Create the personal folder chain for a file copied ahead of its parent walk."""
+    if not parent_id or parent_id == root_id:
+        return
+    chain = []
+    current = parent_id
+    seen = set()
+    while current and current != root_id and current not in seen:
+        seen.add(current)
+        node = personal_items.get(current)
+        if not isinstance(node, dict) or node.get("kind") != "folder" or not _visible(personal_items, node):
+            raise AppError("a folder under the shared source is missing")
+        chain.append(node)
+        current = shown_parent(node)
+    if current != root_id:
+        raise AppError("a folder under the shared source is missing")
+    for node in reversed(chain):
+        _ensure_folder(
+            client, shared_database, item_id=node["id"], name=node["name"],
+            parent_id=shown_parent(node) or "")
+
+
 def _load_stored_version(client, database, *, file_id, version_id):
     """Download one stored FileVersion, including a replace that lost a conflict."""
     row = client.read_key(
@@ -303,9 +360,10 @@ def _refuse_nested_links(client, personal_database, items, source_id):
 
 def _write_copied_version(client, personal_database, shared_database, *, file_id, name,
                           parent_id, version_id, action, expected_version, storage_id,
-                          existing):
+                          existing, source_storage_id=None):
+    read_id = source_storage_id or storage_id
     present = _shared_version_row(client, shared_database, storage_id, version_id)
-    meta = _shared_version_row(client, personal_database, storage_id, version_id)
+    meta = _shared_version_row(client, personal_database, read_id, version_id)
     if meta is None:
         raise AppError("a personal file version is missing")
     if present is not None:
@@ -313,7 +371,7 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
             raise AppError("a shared file version no longer matches the personal copy")
         return
     loaded = _load_stored_version(
-        client, personal_database, file_id=storage_id, version_id=version_id)
+        client, personal_database, file_id=read_id, version_id=version_id)
     if loaded["sha256"] != meta["sha256"] or loaded["size"] != meta["size"]:
         raise AppError("download failed the size or SHA-256 check")
     staging = data_dir(client) / "share-copy" / file_id
@@ -348,33 +406,58 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
 
 
 def _ensure_file_versions(client, personal_database, shared_database, *, file_node, parent_id,
-                          personal_items, personal_actions):
+                          personal_items, personal_actions, source_id):
     """Copy one file's contents history so shared conflict copies can replay."""
     _require_attach(client, shared_database)
     file_id = file_node["id"]
     name = file_node["name"]
     conflict_source = file_node.get("conflict_source_id")
     if isinstance(conflict_source, str) and conflict_source:
-        source_node = personal_items.get(conflict_source)
-        if isinstance(source_node, dict) and source_node.get("kind") == "file":
+        if _conflict_source_in_folder(personal_items, conflict_source, source_id):
+            source_node = personal_items.get(conflict_source)
+            source_parent = shown_parent(source_node) or parent_id
+            _ensure_shared_ancestors(
+                client, shared_database, personal_items, source_parent, source_id)
             _ensure_file_versions(
                 client, personal_database, shared_database, file_node=source_node,
-                parent_id=shown_parent(source_node) or parent_id,
-                personal_items=personal_items, personal_actions=personal_actions)
+                parent_id=source_parent, personal_items=personal_items,
+                personal_actions=personal_actions, source_id=source_id)
+            shared_database, _drive, shared_items, _activity, _actions = load_tree(
+                client, shared_database)
+            if shared_items.get(file_id) is None:
+                raise AppError("a conflict copy could not be reproduced in the shared database")
+            history = _contents_history(personal_actions, file_id)
+            for row in history:
+                _write_copied_version(
+                    client, personal_database, shared_database, file_id=file_id, name=name,
+                    parent_id=parent_id, version_id=row["version_id"], action=row["action"],
+                    expected_version=row["expected_version"], storage_id=file_id,
+                    existing=shared_items.get(file_id))
+            return
+        birth_id = file_node.get("conflict_version_id")
+        if not isinstance(birth_id, str) or not birth_id:
+            raise AppError("a conflict copy is missing its birth version")
         shared_database, _drive, shared_items, _activity, _actions = load_tree(
             client, shared_database)
-        if shared_items.get(file_id) is None:
-            raise AppError("a conflict copy could not be reproduced in the shared database")
+        existing = shared_items.get(file_id)
+        if existing is not None and existing.get("kind") != "file":
+            raise AppError("the shared database already has a non-file at that id")
+        _write_copied_version(
+            client, personal_database, shared_database, file_id=file_id, name=name,
+            parent_id=parent_id, version_id=birth_id, action="add_file",
+            expected_version="", storage_id=file_id, existing=existing,
+            source_storage_id=conflict_source)
         history = _contents_history(personal_actions, file_id)
         for row in history:
             _write_copied_version(
                 client, personal_database, shared_database, file_id=file_id, name=name,
                 parent_id=parent_id, version_id=row["version_id"], action=row["action"],
                 expected_version=row["expected_version"], storage_id=file_id,
-                existing=shared_items.get(file_id))
+                existing={"id": file_id, "kind": "file"})
         return
 
-    history = _contents_history(personal_actions, file_id)
+    history = _resolved_contents_history(
+        client, personal_database, file_id, personal_actions)
     if not history:
         versions = _published_for_file(
             client, personal_database, personal_database, file_id,
@@ -441,13 +524,13 @@ def _copy_tree(client, personal_database, shared_database, *, source_id, source_
                 _ensure_file_versions(
                     client, personal_database, shared_database, file_node=child,
                     parent_id=shared_parent, personal_items=personal_items,
-                    personal_actions=personal_actions)
+                    personal_actions=personal_actions, source_id=source_id)
                 copied_files += 1
         for child in deferred:
             _ensure_file_versions(
                 client, personal_database, shared_database, file_node=child,
                 parent_id=shared_parent, personal_items=personal_items,
-                personal_actions=personal_actions)
+                personal_actions=personal_actions, source_id=source_id)
             copied_files += 1
     return root, copied_files
 
@@ -616,6 +699,9 @@ def _verify_copied_hashes(client, personal_database, shared_database, *, source_
                 storage_id = version.get("storage_id") or child["id"]
                 present = _shared_version_row(
                     client, shared_database, storage_id, version["version_id"])
+                if present is None and storage_id != child["id"]:
+                    present = _shared_version_row(
+                        client, shared_database, child["id"], version["version_id"])
                 if present is None:
                     raise AppError("a shared file version is missing after the copy")
                 if present["sha256"] != version["sha256"] or present["size"] != version["size"]:

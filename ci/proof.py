@@ -289,6 +289,10 @@ def compile_sources():
             "share create --folder must ignore a resumed link folder in both listings")
     require("_contents_history" in share_src and "conflict_source_id" in share_src,
             "share create --folder must copy conflict history with the same action ids")
+    require("_published_add_version" in share_src and "_resolved_contents_history" in share_src,
+            "share create --folder must copy a legacy initial FileVersion")
+    require("source_storage_id" in share_src and "_conflict_source_in_folder" in share_src,
+            "share create --folder must copy a conflict file whose original left the folder")
     require("_refuse_nested_links" in share_src,
             "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
@@ -2415,6 +2419,128 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     require(inner_id in _ids(nest_after),
             "sharing a nested folder removed the private Inner folder")
     print("share create --folder copied a nested personal folder", flush=True)
+
+    import hashlib
+    kept = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "Kept",
+    ]).get("folder") or {}
+    kept_id = kept.get("id")
+    require(isinstance(kept_id, str) and kept_id,
+            "conflict share folder create returned no id")
+    base_path = folder / "kept-base.txt"
+    left_path = folder / "kept-left.txt"
+    right_path = folder / "kept-right.txt"
+    base_bytes = b"kept-base\n"
+    left_bytes = b"kept-left-edit\n"
+    right_bytes = b"kept-right-edit\n"
+    base_path.write_bytes(base_bytes)
+    left_path.write_bytes(left_bytes)
+    right_path.write_bytes(right_bytes)
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(base_path),
+        "--parent", kept_id, "--name", "notes.txt",
+    ]).get("file") or {}
+    notes_id = added.get("id")
+    base_version = added.get("version_id")
+    require(isinstance(notes_id, str) and notes_id and isinstance(base_version, str) and base_version,
+            "conflict share file add returned no id")
+
+    def second_sees_base():
+        try:
+            listed = second(["version", "list", notes_id, "--db", personal_database])
+        except ProofError:
+            return None
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("version_id") == base_version for row in rows):
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, second_sees_base,
+               "the second device did not see the Kept base version")
+    left = app_json(lastdb_env, [
+        "file", "replace", notes_id, "--db", personal_database,
+        "--path", str(left_path), "--version", base_version,
+    ])
+    right = second([
+        "file", "replace", notes_id, "--db", personal_database,
+        "--path", str(right_path), "--version", base_version,
+    ])
+    left_id = (left.get("file") or {}).get("version_id") or left.get("action_id")
+    right_id = (right.get("file") or {}).get("version_id") or right.get("action_id")
+    require(isinstance(left_id, str) and isinstance(right_id, str) and left_id != right_id,
+            "Kept conflict replaces did not return two version ids")
+    winner = max(left_id, right_id)
+    loser = min(left_id, right_id)
+    winner_bytes = left_bytes if winner == left_id else right_bytes
+    loser_bytes = right_bytes if winner == left_id else left_bytes
+    conflict_id = conflict_item_id(loser)
+
+    def kept_conflict_ready():
+        try:
+            listed = app_json(lastdb_env, [
+                "folder", "list", "--db", personal_database, "--parent", kept_id,
+            ])
+            other = second(["folder", "list", "--db", personal_database, "--parent", kept_id])
+        except ProofError:
+            return None
+        if listed.get("items") != other.get("items"):
+            return None
+        ids = _ids(listed)
+        if notes_id in ids and conflict_id in ids:
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, kept_conflict_ready,
+               "both devices did not show the Kept conflict copy")
+    app_json(lastdb_env, [
+        "action", "write", "--db", personal_database, "--drive", personal_database,
+        "--action", "move", "--item", notes_id, "--kind", "file",
+        "--parent", kept_id, "--name", "notes.txt", "--new-parent", "",
+    ])
+    kept_after_move = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", kept_id,
+    ])
+    require(conflict_id in _ids(kept_after_move) and notes_id not in _ids(kept_after_move),
+            "moving the original out of Kept did not leave the conflict copy")
+    kept_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", kept_id],
+        timeout=240)
+    try:
+        kept_shared = json.loads(kept_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create --folder for Kept did not print JSON") from error
+    require(isinstance(kept_shared, dict),
+            "share create --folder for Kept did not print a JSON object")
+    kept_shared_id = kept_shared.get("database")
+    require(isinstance(kept_shared_id, str) and len(kept_shared_id) == 64,
+            "share create --folder for Kept did not return a shared database id")
+    shared_kept = app_json(lastdb_env, [
+        "folder", "list", "--db", kept_shared_id, "--parent", kept_id,
+    ])
+    require(conflict_id in _ids(shared_kept) and notes_id not in _ids(shared_kept),
+            "sharing Kept did not keep the conflict copy without the moved original")
+    shared_conflict_out = folder / "shared-kept-conflict.txt"
+    shared_got = app_json(lastdb_env, [
+        "file", "get", conflict_id, "--db", kept_shared_id, "--out", str(shared_conflict_out),
+    ])
+    require(shared_conflict_out.read_bytes() == loser_bytes
+            and shared_got.get("sha256") == hashlib.sha256(loser_bytes).hexdigest(),
+            "the shared conflict copy did not keep the losing edit")
+    personal_original_out = folder / "personal-kept-original.txt"
+    personal_got = app_json(lastdb_env, [
+        "file", "get", notes_id, "--db", personal_database, "--out", str(personal_original_out),
+    ])
+    require(personal_original_out.read_bytes() == winner_bytes
+            and personal_got.get("sha256") == hashlib.sha256(winner_bytes).hexdigest(),
+            "sharing Kept changed the moved personal original")
+    personal_kept_after = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", kept_id,
+    ])
+    require(conflict_id in _ids(personal_kept_after) and notes_id not in _ids(personal_kept_after),
+            "sharing Kept changed the private conflict folder")
+    print("share create --folder copied a conflict copy whose original had moved out",
+          flush=True)
 
 
 def folder_tree(list_folder, database):
