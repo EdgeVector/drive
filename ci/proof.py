@@ -5,9 +5,10 @@
 client pin, and that the command grammar compiles. With no flag, the proof
 runs `lastdb dev check`, installs the app from this checkout on a disposable
 local node, shows that LastDrive is off and no drive database exists, turns
-LastDrive on, writes one DriveAction, reads it back, and stops the node.
-`--manifest` stops after the checkout install. Nothing in this file sleeps.
-A command runs once. `lastdb dev up` returns when the node is ready.
+LastDrive on, writes one DriveAction, reads it back, restarts the node
+without deleting it, opens the same personal drive again, and stops the
+node. `--manifest` stops after the checkout install. Nothing in this file
+sleeps. A command runs once. `lastdb dev up` returns when the node is ready.
 """
 
 from __future__ import annotations
@@ -307,8 +308,16 @@ def schemas_by_id(rows):
     return found
 
 
+def require_ready_owner(up_result):
+    session = json.loads(up_result.stdout)
+    nodes = session.get("nodes") if isinstance(session, dict) else None
+    require(isinstance(nodes, list) and nodes and nodes[0].get("ready") is True,
+            "lastdb dev up did not report a ready owner node")
+    return session
+
+
 def check_manifest(*, stop=True, exercise=False):
-    """Acceptance for M0-4: off creates no drive database; on creates one."""
+    """Acceptance for M1-1: create once, find the same personal drive after restart."""
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -349,10 +358,7 @@ def check_manifest(*, stop=True, exercise=False):
             require(stages.get(stage) == "passed", f"lastdb dev check did not pass {stage}")
         up = lastdb_env(["dev", "up", "--json"], timeout=120)
         started = True
-        session = json.loads(up.stdout)
-        nodes = session.get("nodes") if isinstance(session, dict) else None
-        require(isinstance(nodes, list) and nodes and nodes[0].get("ready") is True,
-                "lastdb dev up did not report a ready owner node")
+        require_ready_owner(up)
         lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
                     "--from-checkout", str(people), "--accept-install"], timeout=240)
         if exercise:
@@ -423,6 +429,13 @@ def check_manifest(*, stop=True, exercise=False):
             require(on_schemas.get(database) == [
                 "lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"],
                     "the drive database does not hold the three LastDrive schemas")
+            opened = app_json(lastdb_env, ["drive", "show"])
+            require(opened.get("database") == database and opened.get("drive") == drive,
+                    "drive show did not open the personal drive created by setting on")
+            require(opened.get("name") == "lastdrive", "drive show did not name the personal drive lastdrive")
+            require(opened.get("schemas") == [
+                "lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"],
+                    "drive show did not list the three LastDrive schemas")
             item = "proof-folder"
             written = app_json(lastdb_env, [
                 "action", "write", "--db", database, "--drive", drive,
@@ -443,6 +456,40 @@ def check_manifest(*, stop=True, exercise=False):
                     "action show returned a different revision")
             print("LastDrive stayed off, then on created one drive database", flush=True)
             print("one action written and read back", flush=True)
+            # Keep the session. Restart must find the same personal drive.
+            lastdb_env(["dev", "down"], timeout=60)
+            restarted = lastdb_env(["dev", "up", "--json"], timeout=120)
+            require_ready_owner(restarted)
+            after_restart = database_snapshot(
+                owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+            require(after_restart == after_on,
+                    "restarting the node changed the database list")
+            require(any(row["id"] == database and row.get("name") == "lastdrive" for row in after_restart),
+                    "the personal drive was missing after restart")
+            setting_after = app_json(lastdb_env, ["setting", "show"])
+            require(setting_after.get("enabled") is True and setting_after.get("drive") == database,
+                    "setting show did not find the personal drive after restart")
+            opened_again = app_json(lastdb_env, ["drive", "show"])
+            require(opened_again.get("database") == database and opened_again.get("drive") == drive,
+                    "drive show did not open the same personal drive after restart")
+            require(opened_again.get("schemas") == [
+                "lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"],
+                    "drive show lost LastDrive schemas after restart")
+            again = app_json(lastdb_env, ["setting", "on"])
+            require(again.get("database") == database and again.get("drive") == drive,
+                    "setting on after restart created a different drive database")
+            after_again = database_snapshot(
+                owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+            require(after_again == after_on,
+                    "setting on after restart changed the database list")
+            shown_again = app_json(lastdb_env, [
+                "action", "show", "--db", database, "--drive", drive, "--id", action_key,
+            ])
+            require(shown_again.get("record") == record,
+                    "action show after restart did not read back the written action")
+            require(shown_again.get("revision") == written.get("revision"),
+                    "action show after restart returned a different revision")
+            print("personal drive found again after restart", flush=True)
     finally:
         if started and stop:
             lastdb_env(["dev", "down", "--delete"], timeout=60)

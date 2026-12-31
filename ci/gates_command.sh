@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Product gate command for app-lastdb-gates (LastDB already on PATH).
-# M0-4: static checks, then the disposable-node proof that LastDrive stays off
-# until it is turned on, then writes one action, reads it back, and stops.
+# M1-1: static checks, then the disposable-node proof that LastDrive stays off
+# until it is turned on, creates one personal drive, writes one action, finds
+# that same drive after a restart, and stops.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

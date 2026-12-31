@@ -2,7 +2,7 @@
 
 from drive import create_drive, show_action, write_action
 from errors import AppError
-from setting import require_on, show_setting, turn_off, turn_on
+from setting import require_on, show_drive, show_setting, turn_off, turn_on
 
 
 REQUIRED_EXTENSIONS = ("databases", "changes")
@@ -47,6 +47,8 @@ def dispatch(client, args):
         raise AppError("unknown command")
     if args.noun == "drive":
         require_on(client)
+        if args.verb == "show":
+            return show_drive(client)
         if args.verb == "create":
             return create_drive(client, args.name)
         raise AppError("unknown command")

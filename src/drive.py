@@ -1,8 +1,8 @@
 """Create a drive database and write or read one DriveAction.
 
-M0-4 turns LastDrive on before this path runs. Finding the same personal
-drive again after a restart is M1-1. Replaying actions into a folder tree is
-M1-2.
+The personal drive is the database `setting on` creates. `drive show` opens
+that same database again after a node restart. Replaying actions into a
+folder tree is M1-2.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from schemas import ACTIONS, DRIVE_ACTION, QUALIFIED
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVE_SCHEMA = "lastdrive/" + DRIVE_ACTION
+DRIVE_SCHEMAS = list(QUALIFIED)
 
 
 def manifest_schemas():
