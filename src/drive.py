@@ -67,17 +67,25 @@ def declare_drive_schemas(client, database):
     return placed
 
 
-def create_drive(client, name):
+def create_drive_database(client, name):
     name = require_name(name, "drive database with --name")
     created = client.database_create(name)
     row = created.get("database") if isinstance(created, dict) else None
     if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
         raise AppError("LastDB created a database with no id")
-    database = row["id"]
+    return {
+        "database": row["id"],
+        "name": row.get("name") or name,
+    }
+
+
+def create_drive(client, name):
+    created = create_drive_database(client, name)
+    database = created["database"]
     placed = declare_drive_schemas(client, database)
     return {
         "database": database,
-        "name": row.get("name") or name,
+        "name": created["name"],
         "drive": database,
         "schemas": placed,
     }

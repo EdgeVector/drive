@@ -2,15 +2,17 @@
 
 The setting lives in the launcher data directory. A missing file means off, so
 installing LastDrive creates no drive database and writes no record. Turning it
-on creates one drive database named lastdrive. Turning it off leaves that
-database in place and refuses drive commands.
+on creates one drive database named lastdrive, records that id while LastDrive
+is still off, then places the schemas and turns LastDrive on. A later
+`setting on` reuses only that saved id. Turning it off leaves that database
+in place and refuses drive commands.
 """
 
 from __future__ import annotations
 
 import json
 
-from drive import create_drive, declare_drive_schemas
+from drive import create_drive_database, declare_drive_schemas
 from errors import AppError
 
 
@@ -108,18 +110,21 @@ def show_setting(client):
 
 def turn_on(client):
     name = DRIVE_NAME
-    saved = read_setting(client).get("drive")
+    setting = read_setting(client)
+    saved = setting.get("drive")
     if isinstance(saved, str) and saved:
         if not database_exists(client, saved):
             raise AppError("the saved LastDrive database is missing")
         database = saved
-        schemas = declare_drive_schemas(client, database)
+        name = setting.get("name") or name
     else:
         if find_drive(client, name) is not None:
             raise AppError("a database named lastdrive already exists")
-        created = create_drive(client, name)
+        created = create_drive_database(client, name)
         database = created["database"]
-        schemas = created["schemas"]
+        name = created["name"] or name
+        write_setting(client, enabled=False, drive=database, name=name)
+    schemas = declare_drive_schemas(client, database)
     write_setting(client, enabled=True, drive=database, name=name)
     return {
         "enabled": True,
