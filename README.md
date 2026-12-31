@@ -37,7 +37,7 @@ from an unbound app socket, with no `--db` on `lastdb app run`.
 `lastdrive drive show` opens that same personal drive again after a restart.
 `lastdrive folder list` rebuilds the current tree from the DriveAction
 records. A move that would nest two folders inside each other is undone.
-`lastdrive file add` stores a file of at most 33554403 bytes. `lastdrive file get`
+`lastdrive file add` snapshots a local file of at most 33554403 bytes. `lastdrive file get`
 downloads it and checks size and SHA-256. `lastdrive --help` lists the
 commands. The schemas are DriveAction, FileVersion and FolderLink. Version
 and trash commands land in later milestones.
