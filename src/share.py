@@ -1,18 +1,41 @@
 """Shared folders: one People database per shared folder.
 
-share create asks People for the shared database, writes the first root
-create_folder there, then places a FolderLink folder at the personal drive
-root so My Drive shows the shared folder.
+share create --name asks People for an empty shared database, writes the first
+root create_folder there, then places a FolderLink at the personal drive root.
+
+share create --folder copies a live personal folder and its published file
+versions into a new shared database. The private folder stays until the owner
+removes it. The FolderLink is written only after every copied hash matches, so
+an interrupted run never shows two copies in My Drive. A retry resumes the same
+unfinished shared database from a local progress file.
 """
 
 from __future__ import annotations
 
-from drive import DRIVE_SCHEMAS
+import json
+import shutil
+
+from drive import DRIVE_SCHEMAS, prepare_action, require_name, write_action
 from errors import AppError
-from links import write_folder_link
+from files import (
+    FILE_SCHEMA_NAME,
+    _commit_version,
+    _load_version,
+    _prepare_version,
+    _published_for_file,
+    _require_attach,
+    _version_fields,
+)
+from links import folder_link, write_folder_link
 from people import create_app_database
-from setting import require_on, show_drive
-from tree import create_folder, list_actions, list_folder
+from setting import data_dir, require_on, show_drive
+from trash import list_trash
+from tree import _visible, create_folder, list_actions, list_folder, load_tree, shown_parent
+
+
+_NAME_LIMIT = 128
+_SHARED_MARKER = " (shared)"
+_PROGRESS_DIR = "share-existing"
 
 
 def _personal_unchanged(client, before):
@@ -29,16 +52,275 @@ def _already_started(client, database):
     return len(actions) > 0
 
 
-def _personal_root_name_taken(client, personal_database, name):
+def _personal_root_names(client, personal_database):
     listed = list_folder(client, personal_database)
+    names = set()
     for item in listed.get("items") or []:
-        if isinstance(item, dict) and item.get("name") == name:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            names.add(item["name"])
+    return names
+
+
+def _personal_root_name_taken(client, personal_database, name):
+    return name in _personal_root_names(client, personal_database)
+
+
+def shared_link_name(name):
+    """Build NAME (shared), shortening the stem so the result stays within 128."""
+    name = name if isinstance(name, str) and name else "folder"
+    marker = _SHARED_MARKER
+    budget = _NAME_LIMIT - len(marker)
+    if budget < 1:
+        return marker.strip()[:_NAME_LIMIT]
+    if len(name) > budget:
+        name = name[:budget]
+    return name + marker
+
+
+def link_folder_name(preferred, taken):
+    """Choose a personal-root name for the FolderLink."""
+    if preferred not in taken:
+        return preferred
+    alternate = shared_link_name(preferred)
+    if alternate not in taken:
+        return alternate
+    raise AppError(
+        "a folder named that and the shared link name are already at the personal drive root")
+
+
+def _progress_path(client, folder_id):
+    folder = data_dir(client) / _PROGRESS_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / (folder_id + ".json")
+
+
+def _read_progress(client, folder_id):
+    path = _progress_path(client, folder_id)
+    if not path.is_file():
+        return None
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    database = body.get("database_id")
+    name = body.get("name")
+    if not isinstance(database, str) or len(database) != 64:
+        return None
+    if not isinstance(name, str) or not name:
+        return None
+    return {"database_id": database, "name": name, "path": path}
+
+
+def _write_progress(client, folder_id, *, database_id, name):
+    path = _progress_path(client, folder_id)
+    path.write_text(
+        json.dumps({
+            "database_id": database_id,
+            "name": name,
+            "source_folder_id": folder_id,
+        }, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _clear_progress(client, folder_id):
+    path = _progress_path(client, folder_id)
+    path.unlink(missing_ok=True)
+
+
+def _database_present(client, database_id):
+    for row in client.databases_list().get("databases") or []:
+        if isinstance(row, dict) and row.get("id") == database_id:
             return True
     return False
 
 
+def _live_children(items, parent_id):
+    rows = []
+    for node in items.values():
+        if not isinstance(node, dict):
+            continue
+        if shown_parent(node) != parent_id:
+            continue
+        if not _visible(items, node):
+            continue
+        rows.append(node)
+    rows.sort(key=lambda node: (node.get("name") or "", node.get("id") or ""))
+    return rows
+
+
+def _ensure_folder(client, database, *, item_id, name, parent_id):
+    database, drive, items, _activity, _actions = load_tree(client, database)
+    existing = items.get(item_id)
+    if existing is not None:
+        if existing.get("kind") != "folder":
+            raise AppError("the shared database already has a non-folder at that id")
+        return {
+            "id": item_id,
+            "kind": "folder",
+            "name": existing.get("name") or name,
+            "parent_id": shown_parent(existing),
+        }
+    written = write_action(
+        client, database, drive=drive, action="create_folder", item_id=item_id,
+        item_kind="folder", parent_id=parent_id, name=name)
+    return {
+        "id": item_id,
+        "kind": "folder",
+        "name": name,
+        "parent_id": parent_id,
+        "action_id": written["action_id"],
+    }
+
+
+def _shared_version_row(client, database, file_id, version_id):
+    for row in client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False):
+        item = _version_fields(row)
+        if item["version_id"] == version_id:
+            return item
+    return None
+
+
+def _ensure_file_versions(client, personal_database, shared_database, *, file_node, parent_id,
+                          personal_items, personal_actions):
+    """Copy every published version of one live file into the shared database."""
+    _require_attach(client, shared_database)
+    file_id = file_node["id"]
+    name = file_node["name"]
+    versions = _published_for_file(
+        client, personal_database, personal_database, file_id,
+        node=file_node, actions=personal_actions)
+    if not versions:
+        raise AppError("a file under the shared folder has no published version")
+
+    shared_database, drive, shared_items, _activity, _actions = load_tree(
+        client, shared_database)
+    existing = shared_items.get(file_id)
+    if existing is not None and existing.get("kind") != "file":
+        raise AppError("the shared database already has a non-file at that id")
+
+    previous = None
+    staging = data_dir(client) / "share-copy" / file_id
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        for index, version in enumerate(versions):
+            version_id = version["version_id"]
+            present = _shared_version_row(client, shared_database, file_id, version_id)
+            if present is not None:
+                if present["sha256"] != version["sha256"] or present["size"] != version["size"]:
+                    raise AppError(
+                        "a shared file version no longer matches the personal copy")
+                previous = version_id
+                continue
+            loaded = _load_version(
+                client, personal_database, file_id=file_id, version_id=version_id)
+            if loaded["sha256"] != version["sha256"] or loaded["size"] != version["size"]:
+                raise AppError("download failed the size or SHA-256 check")
+            source = staging / (version_id + ".bytes")
+            source.write_bytes(loaded["payload"])
+            prepared = _prepare_version(
+                source, item=file_id, version=version_id, stored_name=name)
+            if index == 0 and existing is None and previous is None:
+                _database, _drive, _key, _record, action_mutation = prepare_action(
+                    client, shared_database, drive=drive, action="add_file",
+                    item_id=file_id, item_kind="file", parent_id=parent_id,
+                    name=name, action_key=version_id)
+            else:
+                if previous is None:
+                    raise AppError("a later file version arrived before the first copy")
+                _database, _drive, _key, _record, action_mutation = prepare_action(
+                    client, shared_database, drive=drive, action="replace_contents",
+                    item_id=file_id, item_kind="file", parent_id=parent_id,
+                    name="", action_key=version_id, expected_version=previous)
+            stored = _commit_version(
+                client, shared_database, item=file_id, version=version_id,
+                prepared=prepared, action_mutation=action_mutation)
+            if stored["sha256"] != version["sha256"] or stored["size"] != version["size"]:
+                raise AppError("the shared file version failed the size or SHA-256 check")
+            previous = version_id
+            existing = {"id": file_id, "kind": "file"}
+            shared_database, drive, shared_items, _activity, _actions = load_tree(
+                client, shared_database)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _copy_tree(client, personal_database, shared_database, *, source_id, source_name):
+    """Copy the live folder tree into the shared database. Trash is left private."""
+    personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
+        client, personal_database)
+    source = personal_items.get(source_id)
+    if source is None or source.get("kind") != "folder" or not _visible(personal_items, source):
+        raise AppError("no live folder at that id")
+    if source.get("name") != source_name:
+        raise AppError("that folder changed name while sharing")
+
+    root = _ensure_folder(
+        client, shared_database, item_id=source_id, name=source_name, parent_id="")
+    stack = [(source_id, source_id)]
+    copied_files = 0
+    while stack:
+        personal_parent, shared_parent = stack.pop()
+        personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
+            client, personal_database)
+        for child in _live_children(personal_items, personal_parent):
+            if child["kind"] == "folder":
+                _ensure_folder(
+                    client, shared_database, item_id=child["id"], name=child["name"],
+                    parent_id=shared_parent)
+                stack.append((child["id"], child["id"]))
+            elif child["kind"] == "file":
+                _ensure_file_versions(
+                    client, personal_database, shared_database, file_node=child,
+                    parent_id=shared_parent, personal_items=personal_items,
+                    personal_actions=personal_actions)
+                copied_files += 1
+    return root, copied_files
+
+
+def _verify_copied_hashes(client, personal_database, shared_database, *, source_id):
+    """Require every published personal version under source to match the shared copy."""
+    personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
+        client, personal_database)
+    shared_database, _shared_drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    checked = []
+    stack = [source_id]
+    while stack:
+        parent_id = stack.pop()
+        for child in _live_children(personal_items, parent_id):
+            if child["kind"] == "folder":
+                shared = shared_items.get(child["id"])
+                if shared is None or shared.get("kind") != "folder":
+                    raise AppError("a shared subfolder is missing after the copy")
+                stack.append(child["id"])
+                continue
+            if child["kind"] != "file":
+                continue
+            versions = _published_for_file(
+                client, personal_database, personal_database, child["id"],
+                node=child, actions=personal_actions)
+            for version in versions:
+                present = _shared_version_row(
+                    client, shared_database, child["id"], version["version_id"])
+                if present is None:
+                    raise AppError("a shared file version is missing after the copy")
+                if present["sha256"] != version["sha256"] or present["size"] != version["size"]:
+                    raise AppError("a shared file version failed the size or SHA-256 check")
+                checked.append({
+                    "file_id": child["id"],
+                    "version_id": version["version_id"],
+                    "sha256": version["sha256"],
+                    "size": version["size"],
+                })
+    return checked
+
+
 def create_shared_folder(client, name):
-    """Create one shared folder database and link it from the personal drive."""
+    """Create one empty shared folder database and link it from the personal drive."""
     require_on(client)
     personal = show_drive(client)
     personal_database = personal["database"]
@@ -84,4 +366,115 @@ def create_shared_folder(client, name):
             "name": personal["name"],
             "items": personal_list.get("items"),
         },
+    }
+
+
+def share_existing_folder(client, folder_id):
+    """Copy one live personal folder into a shared database and link it when done."""
+    require_on(client)
+    personal = show_drive(client)
+    personal_database = personal["database"]
+    folder_id = require_name(folder_id, "folder id with --folder")
+    if folder_link(client, personal_database, folder_id) is not None:
+        raise AppError("that folder already links a shared folder")
+
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    source = items.get(folder_id)
+    if source is None or source.get("kind") != "folder" or not _visible(items, source):
+        raise AppError("no live folder at that id")
+    source_name = source["name"]
+    if not isinstance(source_name, str) or not source_name:
+        raise AppError("that folder has no name")
+
+    before_personal = list_folder(client, personal_database)
+    before_items = before_personal.get("items")
+    before_trash = list_trash(client, personal_database).get("items")
+
+    progress = _read_progress(client, folder_id)
+    created_meta = None
+    if progress is not None and _database_present(client, progress["database_id"]):
+        database = progress["database_id"]
+        shared_name = progress["name"]
+        if database == personal_database:
+            raise AppError("share progress points at the personal drive")
+    else:
+        created_meta = create_app_database(source_name)
+        database = created_meta["database"]
+        if database == personal_database:
+            raise AppError("People returned the personal drive as a shared folder")
+        for expected in DRIVE_SCHEMAS:
+            short = expected.split("/", 1)[-1]
+            if (expected not in created_meta["schemas"]
+                    and short not in created_meta["schemas"]):
+                raise AppError(f"People did not place {expected} in the shared database")
+        shared_name = created_meta["name"] or source_name
+        _write_progress(client, folder_id, database_id=database, name=shared_name)
+
+    root, _copied_files = _copy_tree(
+        client, personal_database, database,
+        source_id=folder_id, source_name=source_name)
+    checked = _verify_copied_hashes(
+        client, personal_database, database, source_id=folder_id)
+
+    taken = _personal_root_names(client, personal_database)
+    link_name = link_folder_name(source_name, taken)
+    personal_folder = create_folder(
+        client, personal_database, name=link_name, parent_id="")
+    link = write_folder_link(
+        client, personal_database,
+        folder_id=personal_folder["folder"]["id"],
+        linked_database=database)
+    _clear_progress(client, folder_id)
+    _personal_unchanged(client, personal)
+
+    after_personal = list_folder(client, personal_database)
+    after_items = after_personal.get("items") or []
+    private = next(
+        (item for item in after_items
+         if isinstance(item, dict) and item.get("id") == folder_id),
+        None)
+    if private is None:
+        raise AppError("sharing removed the private folder from My Drive")
+    after_trash = list_trash(client, personal_database).get("items")
+    if after_trash != before_trash:
+        raise AppError("sharing changed trash in the personal drive")
+    kept = [
+        item for item in after_items
+        if isinstance(item, dict) and item.get("id") != personal_folder["folder"]["id"]
+    ]
+    if kept != before_items:
+        raise AppError("sharing changed an existing personal folder")
+
+    shared_list = list_folder(client, database)
+    return {
+        "database": database,
+        "drive": database,
+        "name": shared_name,
+        "app_id": (created_meta or {}).get("app_id") or "lastdrive",
+        "schemas": (created_meta or {}).get("schemas"),
+        "folder": {
+            "id": root["id"],
+            "kind": "folder",
+            "name": source_name,
+            "parent_id": "",
+        },
+        "source": {
+            "id": folder_id,
+            "name": source_name,
+            "parent_id": shown_parent(source),
+        },
+        "copied": checked,
+        "link": {
+            "folder": personal_folder["folder"],
+            "action_id": personal_folder["action_id"],
+            "database_id": link["database_id"],
+            "revision": link["revision"],
+        },
+        "personal": {
+            "database": personal_database,
+            "name": personal["name"],
+            "items": after_items,
+        },
+        "shared_items": shared_list.get("items"),
     }

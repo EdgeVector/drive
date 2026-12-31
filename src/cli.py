@@ -121,7 +121,12 @@ def parser():
         dest="verb", required=True, metavar="VERB")
     share_create = share.add_parser(
         "create", parents=[shared],
-        help="Create one shared folder and place it in My Drive")
-    share_create.add_argument("--name", required=True, help="Shared folder and database name")
+        help="Create a shared folder, or share an existing personal folder")
+    share_create.add_argument(
+        "--name",
+        help="Create an empty shared folder and database with this name")
+    share_create.add_argument(
+        "--folder",
+        help="Copy this live personal folder into a new shared database")
 
     return command

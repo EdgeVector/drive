@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.19 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.20 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -47,12 +47,19 @@ files' version records. Trash keeps items until they are deleted forever.
 per shared folder (`people db create NAME --app lastdrive`), places LastDrive
 schemas there, writes one root `create_folder` named NAME in that database,
 and places a FolderLink folder of the same name at the personal drive root.
-`lastdrive folder list` on the personal drive shows that folder, and listing
-it follows the FolderLink and shows the shared database root. Creating,
-adding, or moving an item into that FolderLink folder is refused; open the
-shared database with `--db NAME` and write there. It grants nobody. Existing
-personal folders stay unchanged. The app is experimental. Increment the minor
-version on an incompatible change and the patch version on a compatible fix.
+`lastdrive share create --folder ID` copies a live personal folder and every
+published file version into a new shared database, keeps the private folder and
+its trash unchanged, and writes the FolderLink only after every copied hash
+matches. When NAME is already at the personal root, the link is named
+`NAME (shared)` within the 128-character name limit; if that name is taken too
+the command refuses. A retry resumes the same unfinished shared database from
+local progress. `lastdrive folder list` on the personal drive shows that folder,
+and listing it follows the FolderLink and shows the shared database root.
+Creating, adding, or moving an item into that FolderLink folder is refused;
+open the shared database with `--db NAME` and write there. It grants nobody.
+Existing personal folders stay unchanged. The app is experimental. Increment
+the minor version on an incompatible change and the patch version on a
+compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
 keys. DriveAction is HashRange: drive, then a time-ordered action id.

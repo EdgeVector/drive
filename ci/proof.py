@@ -33,7 +33,10 @@ reaches one tree. After that, `share create` asks People for one shared
 database, writes the first root folder there, places a FolderLink at the
 personal drive root, and shows that shared folder in My Drive on both devices.
 A move or create into that FolderLink is refused, so the personal item stays
-in My Drive.
+in My Drive. `share create --folder` then copies a live personal folder with
+subfolders and published versions into a new shared database, keeps the private
+copy and trash unchanged, writes the FolderLink only after every hash matches,
+and shows that link on both devices.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -272,6 +275,21 @@ def compile_sources():
             "share create must ask People, then write the first folder")
     require("write_folder_link" in share_src and "FolderLink" in links_src,
             "share create must write a FolderLink in the personal drive")
+    require("share_existing_folder" in share_src and "shared_link_name" in share_src,
+            "share create --folder must copy an existing personal folder")
+    require("_write_progress" in share_src and "_clear_progress" in share_src,
+            "share create --folder must resume from local progress")
+    require("def share_existing_folder" in share_src, "share create --folder handler is missing")
+    share_existing_src = share_src.split("def share_existing_folder", 1)[1]
+    require("_verify_copied_hashes" in share_existing_src
+            and "write_folder_link" in share_existing_src
+            and share_existing_src.index("_verify_copied_hashes")
+            < share_existing_src.index("write_folder_link"),
+            "share create --folder must write the FolderLink only after hashes match")
+    require("_clear_progress" in share_existing_src
+            and share_existing_src.index("write_folder_link")
+            < share_existing_src.index("_clear_progress"),
+            "share create --folder must clear progress only after the FolderLink")
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
     require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
@@ -2139,6 +2157,205 @@ def prove_shared_folder_create(lastdb_env, personal_database, *, second=None):
           flush=True)
 
 
+def _share_me_link(items, shared_id):
+    require(isinstance(items, list), "My Drive listing was not a list")
+    link = next(
+        (item for item in items
+         if isinstance(item, dict) and item.get("name") == "ShareMe (shared)"
+         and item.get("kind") == "folder" and item.get("shared") is True
+         and item.get("database_id") == shared_id),
+        None)
+    require(link is not None, "My Drive did not show ShareMe (shared) as a FolderLink")
+    require(isinstance(link.get("id"), str) and link.get("id"),
+            "ShareMe (shared) FolderLink has no folder id")
+    return link
+
+
+def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
+    """M2-3: copy a live personal folder with versions into a shared database."""
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-share-existing"
+    folder.mkdir(parents=True, exist_ok=True)
+    first = folder / "note-v1.txt"
+    second_bytes = folder / "note-v2.txt"
+    third = folder / "note-v3.txt"
+    first.write_bytes(b"share-existing-v1\n")
+    second_bytes.write_bytes(b"share-existing-v2\n")
+    third.write_bytes(b"share-existing-v3\n")
+    trash_source = folder / "gone.txt"
+    trash_source.write_bytes(b"stay-in-private-trash\n")
+
+    before_personal = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    before_root = before_personal.get("items")
+    require(isinstance(before_root, list),
+            "personal folder list before share --folder was not a list")
+    before_trash = app_json(lastdb_env, ["trash", "list", "--db", personal_database])
+    before_trash_ids = _ids(before_trash)
+
+    root = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "ShareMe",
+    ]).get("folder") or {}
+    root_id = root.get("id")
+    require(isinstance(root_id, str) and root_id,
+            "share-existing folder create returned no id")
+    child = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "Child",
+        "--parent", root_id,
+    ]).get("folder") or {}
+    child_id = child.get("id")
+    require(isinstance(child_id, str) and child_id,
+            "share-existing child folder create returned no id")
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(first),
+        "--parent", child_id, "--name", "note.txt",
+    ]).get("file") or {}
+    file_id = added.get("id")
+    require(isinstance(file_id, str) and file_id,
+            "share-existing file add returned no id")
+    app_json(lastdb_env, [
+        "file", "replace", file_id, "--db", personal_database,
+        "--path", str(second_bytes),
+    ])
+    app_json(lastdb_env, [
+        "file", "replace", file_id, "--db", personal_database,
+        "--path", str(third),
+    ])
+    versions = app_json(lastdb_env, ["version", "list", file_id, "--db", personal_database])
+    version_items = versions.get("items")
+    require(isinstance(version_items, list) and len(version_items) == 3,
+            "share-existing file did not keep three published versions")
+    trashed = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(trash_source),
+        "--parent", root_id, "--name", "gone.txt",
+    ]).get("file") or {}
+    trash_id = trashed.get("id")
+    require(isinstance(trash_id, str) and trash_id,
+            "share-existing trash file add returned no id")
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", trash_id])
+    private_before = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database, "--parent", root_id])
+    private_before_ids = _ids(private_before)
+    require(trash_id not in private_before_ids,
+            "trashed file stayed visible under ShareMe before sharing")
+    trash_after_put = app_json(lastdb_env, ["trash", "list", "--db", personal_database])
+    require(trash_id in _ids(trash_after_put),
+            "trash list did not show the file under ShareMe")
+
+    shared_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", root_id],
+        timeout=240)
+    try:
+        shared = json.loads(shared_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create --folder did not print JSON") from error
+    require(isinstance(shared, dict), "share create --folder did not print a JSON object")
+    shared_id = shared.get("database")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create --folder did not return a shared database id")
+    require(shared_id != personal_database,
+            "share create --folder reused the personal drive database")
+    require(shared.get("name") == "ShareMe",
+            "share create --folder did not keep the ShareMe database name")
+    require(shared.get("folder", {}).get("id") == root_id
+            and shared.get("folder", {}).get("name") == "ShareMe",
+            "share create --folder did not seed the shared root from ShareMe")
+    link = shared.get("link") if isinstance(shared.get("link"), dict) else {}
+    link_folder = link.get("folder") if isinstance(link.get("folder"), dict) else {}
+    require(link_folder.get("name") == "ShareMe (shared)"
+            and link_folder.get("parent_id") == "",
+            "share create --folder did not name the root link ShareMe (shared)")
+    require(link.get("database_id") == shared_id,
+            "share create --folder FolderLink did not name the shared database")
+    copied = shared.get("copied")
+    require(isinstance(copied, list) and len(copied) == 3,
+            "share create --folder did not report three copied versions")
+
+    private_root = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database, "--parent", root_id])
+    require(_ids(private_root) == private_before_ids,
+            "share create --folder changed the private ShareMe listing")
+    trash_after = app_json(lastdb_env, ["trash", "list", "--db", personal_database])
+    require(trash_id in _ids(trash_after),
+            "share create --folder removed the private trashed file")
+    require(set(_ids(trash_after)) >= set(before_trash_ids) | {trash_id},
+            "share create --folder changed unrelated trash")
+
+    shared_root = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+    shared_root_items = shared_root.get("items")
+    require(isinstance(shared_root_items, list) and len(shared_root_items) == 1,
+            "the shared ShareMe database root did not list exactly one folder")
+    require(shared_root_items[0].get("id") == root_id
+            and shared_root_items[0].get("name") == "ShareMe",
+            "the shared database root did not show the copied ShareMe folder")
+    shared_inside = app_json(lastdb_env, [
+        "folder", "list", "--db", shared_id, "--parent", root_id,
+    ])
+    require(child_id in _ids(shared_inside) and trash_id not in _ids(shared_inside),
+            "the shared ShareMe folder did not keep live children only")
+    shared_child = app_json(lastdb_env, [
+        "folder", "list", "--db", shared_id, "--parent", child_id,
+    ])
+    require(file_id in _ids(shared_child),
+            "the shared Child folder did not contain note.txt")
+    shared_versions = app_json(
+        lastdb_env, ["version", "list", file_id, "--db", shared_id]).get("items")
+    require(isinstance(shared_versions, list) and len(shared_versions) == 3,
+            "the shared note.txt did not keep three versions")
+    for expected, actual in zip(version_items, shared_versions):
+        require(expected.get("version_id") == actual.get("version_id")
+                and expected.get("sha256") == actual.get("sha256")
+                and expected.get("size") == actual.get("size"),
+                "a shared file version did not match the personal hash")
+        out = folder / ("shared-" + actual["version_id"] + ".txt")
+        got = app_json(lastdb_env, [
+            "version", "get", file_id, actual["version_id"],
+            "--db", shared_id, "--out", str(out),
+        ])
+        require(got.get("sha256") == actual.get("sha256"),
+                "downloading a shared version failed the hash check")
+
+    after_personal = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    owner_link = _share_me_link(after_personal.get("items"), shared_id)
+    require(owner_link.get("id") == link_folder.get("id"),
+            "My Drive FolderLink id did not match share create --folder")
+    require(any(isinstance(item, dict) and item.get("id") == root_id
+                for item in after_personal.get("items") or []),
+            "share create --folder removed the private ShareMe folder")
+    followed = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", owner_link["id"],
+    ])
+    require(followed.get("linked_database") == shared_id,
+            "listing ShareMe (shared) did not follow the FolderLink")
+    require(followed.get("items") == shared_root_items,
+            "listing ShareMe (shared) did not show the shared database root")
+    print("share create --folder copied ShareMe with matching version hashes",
+          flush=True)
+
+    if second is None:
+        return
+    deadline = time.monotonic() + 60
+
+    def second_ready():
+        try:
+            listed_second = second(["folder", "list", "--db", personal_database])
+        except ProofError:
+            return None
+        try:
+            return _share_me_link(listed_second.get("items"), shared_id)
+        except ProofError:
+            return None
+
+    second_link = poll_until(
+        deadline, second_ready,
+        "the second device did not show ShareMe (shared) in My Drive")
+    require(second_link.get("id") == owner_link.get("id"),
+            "the second device ShareMe FolderLink id did not match the owner's")
+    print("ShareMe (shared) appeared in My Drive on both devices",
+          flush=True)
+
+
 def folder_tree(list_folder, database):
     def walk(parent):
         args = ["folder", "list", "--db", database]
@@ -2524,6 +2741,7 @@ def check_manifest(*, stop=True, exercise=False):
             measure_attached_files(second_app, database)
             print("full M1 story passed on two devices", flush=True)
             prove_shared_folder_create(lastdb_env, database, second=second_app)
+            prove_share_existing_folder(lastdb_env, database, second=second_app)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
