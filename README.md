@@ -15,22 +15,27 @@ declares its own schemas and does not change how existing LastDB databases sync.
 From this checkout (with [LastDB](https://github.com/EdgeVector/lastdb) installed):
 
 ```sh
+lastdb dev check
 lastdb dev up
+lastdb dev exec owner -- lastdb app install --from-checkout /path/to/people --accept-install
 lastdb dev exec owner -- lastdb app install --from-checkout . --accept-install
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive check
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive --help
 ```
 
-`lastdb dev up` starts a loopback relay and an owner node. No cloud account is
-required. `lastdrive --help` lists the commands. Folders, files, versions and
-trash land in later milestones; this checkout is the M0 repo skeleton.
+`lastdb dev check` validates the manifest on a temporary local node and
+installs this checkout there. `lastdb dev up` starts a loopback relay and an
+owner node. No cloud account is required. LastDrive depends on People, so
+install People from a checkout before LastDrive. `lastdrive --help` lists the
+commands. The schemas are DriveAction, FileVersion and FolderLink. Folders,
+files, versions and trash commands land in later milestones.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6). |
+| `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | End-to-end proofs (`--static` for PR CI today). |
+| `ci/proof.py` | Static checks, plus `--manifest` for `lastdb dev check` and checkout install. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

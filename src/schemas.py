@@ -1,8 +1,28 @@
-"""Schemas LastDrive will declare in lastdb-app.json (M0-2).
+"""Schemas LastDrive declares in lastdb-app.json.
 
-M0-1 ships an empty manifest schema list. DriveAction, FileVersion and
-FolderLink land in the next milestone.
+Bare names are declared under app_id, so the live catalog names are
+lastdrive/DriveAction, lastdrive/FileVersion and lastdrive/FolderLink.
 """
 
-SCHEMAS = ()
-NAMESPACE = "drive/"
+DRIVE_ACTION = "DriveAction"
+FILE_VERSION = "FileVersion"
+FOLDER_LINK = "FolderLink"
+
+SCHEMAS = (
+    DRIVE_ACTION,
+    FILE_VERSION,
+    FOLDER_LINK,
+)
+QUALIFIED = tuple(f"lastdrive/{name}" for name in SCHEMAS)
+HASH_RANGE = frozenset({DRIVE_ACTION, FILE_VERSION})
+NAMESPACE = "lastdrive/"
+ACTIONS = (
+    "create_folder",
+    "add_file",
+    "rename",
+    "move",
+    "replace_contents",
+    "trash",
+    "restore",
+    "delete_forever",
+)

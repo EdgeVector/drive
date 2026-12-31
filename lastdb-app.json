@@ -1,7 +1,7 @@
 {
   "app_id": "lastdrive",
   "app_api_version": 6,
-  "version": "0.0.1",
+  "version": "0.0.2",
   "source": "https://github.com/EdgeVector/drive.git",
   "audience": "public",
   "metadata": {
@@ -26,10 +26,106 @@
   "dependencies": {
     "people": "^5.0.0"
   },
-  "schemas": [],
+  "schemas": [
+    {
+      "name": "DriveAction",
+      "descriptive_name": "Drive action",
+      "purpose_statement": "One action on a drive. The hash coordinate is the drive id. The range coordinate is a time-ordered action id.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "fields": {
+        "action": {
+          "type": "string",
+          "description": "Action kind: create_folder, add_file, rename, move, replace_contents, trash, restore, or delete_forever."
+        },
+        "item_id": {
+          "type": "string",
+          "description": "Id of the folder or file this action names."
+        },
+        "item_kind": {
+          "type": "string",
+          "description": "Whether the item is a folder or a file."
+        },
+        "parent_id": {
+          "type": "string",
+          "description": "Parent folder id. The drive root uses an empty string."
+        },
+        "actor_id": {
+          "type": "string",
+          "description": "Node key of who did the action."
+        },
+        "name": {
+          "type": "string",
+          "description": "Item name after create folder, add file, or rename."
+        },
+        "new_parent_id": {
+          "type": "string",
+          "description": "Destination parent folder id after a move."
+        },
+        "created_at": {
+          "type": "date_time",
+          "description": "When this action was written, RFC 3339."
+        }
+      }
+    },
+    {
+      "name": "FileVersion",
+      "descriptive_name": "File version",
+      "purpose_statement": "One saved version of a file's contents. The hash coordinate is the file id. The range coordinate is the version id. The bytes are the record's attached file. A small thumbnail goes in inline_file.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash_range",
+          "range_type": "string"
+        }
+      },
+      "file_required": true,
+      "fields": {
+        "file_size_bytes": {
+          "type": "integer",
+          "description": "Byte length of this version's contents."
+        },
+        "file_media_type": {
+          "type": "string",
+          "description": "Media type of this version's contents."
+        },
+        "file_sha256": {
+          "type": "string",
+          "description": "SHA-256 of this version's contents, lowercase hex."
+        }
+      }
+    },
+    {
+      "name": "FolderLink",
+      "descriptive_name": "Folder link",
+      "purpose_statement": "In the personal drive only: this folder is really the shared database with this id. The hash coordinate is the folder id.",
+      "record_keys": {
+        "primary": {
+          "kind": "hash"
+        }
+      },
+      "fields": {
+        "database_id": {
+          "type": "string",
+          "description": "Id of the shared database this folder opens."
+        }
+      }
+    }
+  ],
   "access": {
-    "read": [],
-    "write": [],
+    "read": [
+      "lastdrive/DriveAction",
+      "lastdrive/FileVersion",
+      "lastdrive/FolderLink"
+    ],
+    "write": [
+      "lastdrive/DriveAction",
+      "lastdrive/FileVersion",
+      "lastdrive/FolderLink"
+    ],
     "extensions": [
       "databases",
       "changes"

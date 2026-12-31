@@ -29,7 +29,7 @@ def check(client):
 
 
 def not_built(feature):
-    raise AppError(f"{feature} is not implemented in this milestone (M0-1 skeleton)")
+    raise AppError(f"{feature} is not implemented yet")
 
 
 def dispatch(client, args):
