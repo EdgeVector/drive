@@ -1,0 +1,68 @@
+"""The `lastdrive` command grammar."""
+
+import argparse
+
+
+def parser():
+    command = argparse.ArgumentParser(
+        prog="lastdrive",
+        description="Folders, files, versions and trash on a LastDB drive database.")
+    command.add_argument("--json", action="store_true", help="Print JSON. This is the default when piped")
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    nouns = command.add_subparsers(dest="noun", required=True, metavar="COMMAND")
+
+    nouns.add_parser("check", parents=[shared],
+                     help="Check that this app socket offers the databases and changes extensions")
+
+    folder = nouns.add_parser("folder", help="Folders").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    folder_create = folder.add_parser("create", parents=[shared], help="Create a folder")
+    folder_create.add_argument("--db", required=True, help="Drive database name or id")
+    folder_create.add_argument("--name", required=True, help="Folder name")
+    folder_create.add_argument("--parent", help="Parent folder id. Omit for the drive root")
+    folder_list = folder.add_parser("list", parents=[shared], help="List folders in a parent")
+    folder_list.add_argument("--db", required=True, help="Drive database name or id")
+    folder_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")
+
+    file_cmd = nouns.add_parser("file", help="Files").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    file_add = file_cmd.add_parser("add", parents=[shared], help="Add a file from a local path")
+    file_add.add_argument("--db", required=True, help="Drive database name or id")
+    file_add.add_argument("--path", required=True, help="Local file to add")
+    file_add.add_argument("--parent", help="Parent folder id. Omit for the drive root")
+    file_add.add_argument("--name", help="Name in the drive. Default: the local basename")
+    file_get = file_cmd.add_parser("get", parents=[shared], help="Copy a file's current version out")
+    file_get.add_argument("file_id", help="File id")
+    file_get.add_argument("--db", required=True, help="Drive database name or id")
+    file_get.add_argument("--out", required=True, help="Where to write the bytes")
+    file_list = file_cmd.add_parser("list", parents=[shared], help="List files in a parent")
+    file_list.add_argument("--db", required=True, help="Drive database name or id")
+    file_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")
+
+    version = nouns.add_parser("version", help="File versions").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    version_list = version.add_parser("list", parents=[shared], help="List versions of one file")
+    version_list.add_argument("file_id", help="File id")
+    version_list.add_argument("--db", required=True, help="Drive database name or id")
+    version_get = version.add_parser("get", parents=[shared], help="Copy one saved version out")
+    version_get.add_argument("file_id", help="File id")
+    version_get.add_argument("version_id", help="Version id")
+    version_get.add_argument("--db", required=True, help="Drive database name or id")
+    version_get.add_argument("--out", required=True, help="Where to write the bytes")
+
+    trash = nouns.add_parser("trash", help="Trash").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    trash_put = trash.add_parser("put", parents=[shared], help="Move a folder or file to trash")
+    trash_put.add_argument("--db", required=True, help="Drive database name or id")
+    trash_put.add_argument("--item", required=True, help="Folder or file id")
+    trash_restore = trash.add_parser("restore", parents=[shared], help="Restore one trashed item")
+    trash_restore.add_argument("--db", required=True, help="Drive database name or id")
+    trash_restore.add_argument("--item", required=True, help="Folder or file id")
+    trash_list = trash.add_parser("list", parents=[shared], help="List trashed items")
+    trash_list.add_argument("--db", required=True, help="Drive database name or id")
+    trash_purge = trash.add_parser("purge", parents=[shared], help="Delete a trashed item forever")
+    trash_purge.add_argument("--db", required=True, help="Drive database name or id")
+    trash_purge.add_argument("--item", required=True, help="Folder or file id")
+
+    return command
