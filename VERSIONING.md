@@ -48,8 +48,9 @@ per shared folder (`people db create NAME --app lastdrive`), places LastDrive
 schemas there, writes one root `create_folder` named NAME in that database,
 and places a FolderLink folder of the same name at the personal drive root.
 `lastdrive folder list` on the personal drive shows that folder, and listing
-it follows the FolderLink and shows the shared database root. It grants
-nobody; the owner can also open the shared database with `--db NAME`. Existing
+it follows the FolderLink and shows the shared database root. Creating,
+adding, or moving an item into that FolderLink folder is refused; open the
+shared database with `--db NAME` and write there. It grants nobody. Existing
 personal folders stay unchanged. The app is experimental. Increment the minor
 version on an incompatible change and the patch version on a compatible fix.
 

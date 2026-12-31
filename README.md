@@ -58,9 +58,9 @@ to the drive root when that parent is gone. `lastdrive share create --name
 NAME` asks People to create one shared database per shared folder, writes the
 first root folder there, and places a FolderLink folder of that name at the
 personal drive root. `folder list` on the personal drive shows it, and listing
-that folder follows the link into the shared database. It grants nobody; open
-that database with `--db NAME` as well. Existing personal folders stay
-unchanged. `lastdrive --help` lists the commands. The schemas are DriveAction,
+that folder follows the link into the shared database. A create, add, or move
+into that link folder is refused; write in the shared database with `--db NAME`.
+It grants nobody. Existing personal folders stay unchanged. `lastdrive --help` lists the commands. The schemas are DriveAction,
 FileVersion and FolderLink.
 
 ## Layout

@@ -32,6 +32,8 @@ the same tree. Offline replay of the same actions in any arrival order still
 reaches one tree. After that, `share create` asks People for one shared
 database, writes the first root folder there, places a FolderLink at the
 personal drive root, and shows that shared folder in My Drive on both devices.
+A move or create into that FolderLink is refused, so the personal item stays
+in My Drive.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -257,6 +259,7 @@ def compile_sources():
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
     files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
+    drive_src = (ROOT / "src" / "drive.py").read_text(encoding="utf-8")
     require("owner.sock" not in people_src and "owner.sock" not in share_src
             and "owner.sock" not in links_src,
             "shared-folder code must not name the owner socket path")
@@ -272,7 +275,8 @@ def compile_sources():
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
     require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
-            and "refuse_linked_parent" in files_src,
+            and "refuse_linked_parent" in files_src
+            and "refuse_linked_parent" in drive_src,
             "writes beneath a FolderLink must stay in the shared database")
     require('db", "create"' in people_src and "--app=" in people_src,
             "People invoke must run db create --app")
@@ -2079,6 +2083,35 @@ def prove_shared_folder_create(lastdb_env, personal_database, *, second=None):
             "listing SharedNotes did not follow the FolderLink")
     require(followed.get("items") == items,
             "listing SharedNotes did not show the shared database root")
+    mover = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "StayPersonal",
+    ]).get("folder") or {}
+    mover_id = mover.get("id")
+    require(isinstance(mover_id, str) and mover_id,
+            "personal folder create returned no id")
+    refused_move = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run", "lastdrive",
+        "lastdrive", "--json", "action", "write",
+        "--db", personal_database, "--drive", personal_database,
+        "--action", "move", "--item", mover_id, "--kind", "folder",
+        "--parent", "", "--new-parent", owner_link["id"],
+    ], timeout=60, expect=None)
+    require(refused_move.returncode != 0,
+            "a move into the SharedNotes FolderLink was not refused")
+    require("write inside a shared folder" in (refused_move.stderr or ""),
+            "a move into SharedNotes did not refuse the FolderLink parent")
+    refused_create = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run", "lastdrive",
+        "lastdrive", "--json", "folder", "create",
+        "--db", personal_database, "--name", "InsideLink",
+        "--parent", owner_link["id"],
+    ], timeout=60, expect=None)
+    require(refused_create.returncode != 0,
+            "folder create inside the SharedNotes FolderLink was not refused")
+    after_refuse = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    require(mover_id in _ids(after_refuse),
+            "the refused move removed StayPersonal from My Drive")
     print("People created one shared folder; My Drive shows the FolderLink",
           flush=True)
 

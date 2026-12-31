@@ -181,6 +181,11 @@ def prepare_action(client, database, *, drive, action, item_id, item_kind, paren
         raise AppError("parent id is a string")
     name = name if isinstance(name, str) else ""
     new_parent_id = new_parent_id if isinstance(new_parent_id, str) else ""
+    from links import refuse_linked_parent
+    if action in ("create_folder", "add_file"):
+        refuse_linked_parent(client, database, parent_id)
+    elif action == "move":
+        refuse_linked_parent(client, database, new_parent_id)
     key = action_key or action_id(latest_action_id(client, database, drive))
     key = require_name(key, "action id with --id")
     record = {
