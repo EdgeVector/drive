@@ -44,7 +44,7 @@ class Client:
         self.socket = Path(socket_path)
         self.app_id = os.environ.get("LASTDB_APP") or "lastdrive"
         self.data = Path(os.environ["LASTDB_APP_DATA"]) if os.environ.get("LASTDB_APP_DATA") else None
-        self._client = connect(socket_path=str(self.socket), app_id=self.app_id, timeout=30)
+        self._client = connect(socket_path=str(self.socket), app_id=self.app_id, timeout=120)
         self._version = None
 
     def call(self, operation_id, request=None):
@@ -70,6 +70,13 @@ class Client:
 
     def databases_list(self):
         return self.call("databases", {"action": "list"})
+
+    def may_attach_files(self, database):
+        for row in self.databases_list().get("databases") or []:
+            if isinstance(row, dict) and row.get("id") == database:
+                may = row.get("may") if isinstance(row.get("may"), dict) else {}
+                return may.get("attach_files") is True
+        return False
 
     def schema_names(self, database):
         reply = self.call("databases", {
@@ -121,7 +128,7 @@ class Client:
             raise AppError("LastDB returned an incomplete read batch")
         return results
 
-    def read_range(self, database, schema, hash_key, *, limit=100):
+    def read_range(self, database, schema, hash_key, *, limit=100, file=False):
         """Every record under one hash, in range order, following next_cursor."""
         found = []
         cursor = None
@@ -133,6 +140,8 @@ class Client:
                 "range": {"kind": "all", "hash": hash_key},
                 "limit": limit,
             }
+            if file:
+                item["file"] = True
             if cursor is not None:
                 item["cursor"] = cursor
             result = self.read([item])[0]

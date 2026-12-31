@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.10 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.11 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -9,8 +9,10 @@ database. A second device that already holds that database adopts the same id.
 records into the current tree. Name and parent are separate fields; each
 keeps the write with the highest action id. A move that would put a folder
 inside itself stays pending until it becomes valid, and is otherwise undone
-and shown by `lastdrive activity list`. The command line for files, versions and trash is
-still landing. The app is experimental. Increment the minor version on an
+and shown by `lastdrive activity list`. `lastdrive file add` stores a file of
+at most 33554403 bytes as a FileVersion with its attached file. `lastdrive file get`
+downloads that version and checks size and SHA-256. Only a write grant can
+attach files. Versions and trash commands are still landing. The app is experimental. Increment the minor version on an
 incompatible change and the patch version on a compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
