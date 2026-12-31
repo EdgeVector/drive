@@ -266,6 +266,11 @@ def compile_sources():
             "People invoke must run db create --app")
     require("LASTDB_SOCKET_PATH" in people_src and "pop" in people_src,
             "People invoke must drop LastDrive's app socket before launching People")
+    child_env = people_src.split("def _child_env", 1)[1].split("\ndef ", 1)[0]
+    require("LASTDB_BOUND_APP_SOCKETS" not in child_env,
+            "People invoke must keep the launcher's dependency sockets")
+    require("LASTDB_IN_APP_SANDBOX" not in child_env,
+            "People invoke must keep the app sandbox flag")
 
     allowed = {".py", ".json", ".yml", ".yaml", ".md", ".gitignore", ".sh", ".toml"}
     for path in ROOT.rglob("*"):

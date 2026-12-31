@@ -3,6 +3,11 @@
 People creates shared databases. This module only launches the People
 command with the same LastDB home the launcher gave LastDrive, matching
 `@lastdb/people-client` createAppDatabase, and never uses the owner socket.
+
+The LastDrive launcher already binds People and names that socket in
+LASTDB_BOUND_APP_SOCKETS. Inside the app sandbox People cannot bind again,
+so the child keeps that map and the sandbox flag, and drops only LastDrive's
+own app socket and identity.
 """
 
 from __future__ import annotations
@@ -34,16 +39,14 @@ def _people_command():
 
 
 def _child_env():
-    """Keep the node home and PATH; do not reuse LastDrive's app socket."""
+    """Keep the node home, PATH, and People's bound socket; drop LastDrive's."""
     env = os.environ.copy()
     for key in (
         "LASTDB_SOCKET_PATH",
         "LASTDB_APP",
         "LASTDB_APP_DATA",
-        "LASTDB_BOUND_APP_SOCKETS",
         "LASTDB_LAUNCHER_SOCKET_PATH",
         "LASTDB_LAUNCHER_DIR",
-        "LASTDB_IN_APP_SANDBOX",
     ):
         env.pop(key, None)
     env["LASTDB_HOME"] = _home()
