@@ -915,6 +915,47 @@ def check_manifest(*, stop=True, exercise=False):
             require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
                     "folder creates after a future action id did not stay ordered")
             print("folder creates stayed writable after a future action id", flush=True)
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "cross-a", "--kind", "folder",
+                "--parent", "", "--name", "CrossA", "--id", "99991231T235959000040Z-crossa",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", "cross-a", "--kind", "folder",
+                "--parent", "", "--new-parent", "cross-b",
+                "--id", "99991231T235959000041Z-aintob",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "cross-b", "--kind", "folder",
+                "--parent", "", "--name", "CrossB", "--id", "99991231T235959000042Z-crossb",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", "cross-b", "--kind", "folder",
+                "--parent", "", "--new-parent", "cross-a",
+                "--id", "99991231T235959000043Z-bintoa",
+            ])
+            under_b = app_json(lastdb_env, [
+                "folder", "list", "--db", database, "--parent", "cross-b",
+            ])
+            under_b_names = [item.get("name") for item in under_b.get("items") or []
+                             if isinstance(item, dict)]
+            roots_after = app_json(lastdb_env, ["folder", "list", "--db", database])
+            root_after = [item.get("name") for item in roots_after.get("items") or []
+                          if isinstance(item, dict)]
+            require(under_b_names == ["CrossA"] and "CrossB" in root_after and "CrossA" not in root_after,
+                    "a held move lost to a later crossed move")
+            activity = app_json(lastdb_env, ["activity", "list", "--db", database])
+            events = {row.get("action_id"): row for row in activity.get("activity") or []
+                      if isinstance(row, dict)}
+            later_cross = events.get("99991231T235959000043Z-bintoa") or {}
+            earlier_cross = events.get("99991231T235959000041Z-aintob") or {}
+            require(earlier_cross.get("applied") is True and later_cross.get("applied") is False
+                    and later_cross.get("reason") == "loop",
+                    "the later crossed move was not the move left undone")
+            print("held move kept ahead of a later crossed move", flush=True)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")

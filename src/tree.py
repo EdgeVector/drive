@@ -150,57 +150,72 @@ def replay(actions):
     """Apply actions in action-id order. Return items and the activity log.
 
     A create, rename, or move whose item or parent is created by a later
-    action id is held and applied once that prerequisite exists. A held
-    action is not applied when a later action on the same item already
-    applied, so action-id order still decides the result.
+    action id is held and applied as soon as that prerequisite exists, before
+    any later action id. A held action is not applied when a later action on
+    the same item already applied, so action-id order still decides the result.
     """
     items = {}
     outcomes = {}
     applied_for_item = {}
-    pending = list(actions)
-    while pending:
-        deferred = []
-        progressed = False
-        for entry in pending:
+    held = []
+
+    def superseded(entry):
+        item_id = _text(entry["record"], "item_id")
+        return any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
+
+    def superseded_event(entry):
+        return {
+            "action_id": entry["action_id"],
+            "action": _text(entry["record"], "action"),
+            "item_id": _text(entry["record"], "item_id"),
+            "applied": False,
+            "reason": "superseded",
+        }
+
+    def remember(entry, event):
+        outcomes[entry["action_id"]] = event
+        if event["applied"]:
             item_id = _text(entry["record"], "item_id")
-            later = any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
-            if later:
-                outcomes[entry["action_id"]] = {
-                    "action_id": entry["action_id"],
-                    "action": _text(entry["record"], "action"),
-                    "item_id": item_id,
-                    "applied": False,
-                    "reason": "superseded",
-                }
+            applied_for_item.setdefault(item_id, []).append(entry["action_id"])
+
+    def retry_held():
+        nonlocal held
+        progressed = True
+        while held and progressed:
+            progressed = False
+            waiting = []
+            for entry in held:
+                if superseded(entry):
+                    outcomes[entry["action_id"]] = superseded_event(entry)
+                    progressed = True
+                    continue
+                event = _apply(items, entry)
+                missing = (event["reason"] in ("missing parent", "missing item")
+                           and not event["applied"])
+                if missing:
+                    waiting.append(entry)
+                    continue
+                remember(entry, event)
                 progressed = True
-                continue
-            event = _apply(items, entry)
-            missing = event["reason"] in ("missing parent", "missing item") and not event["applied"]
-            if missing:
-                deferred.append(entry)
-                continue
-            outcomes[entry["action_id"]] = event
-            if event["applied"]:
-                applied_for_item.setdefault(item_id, []).append(entry["action_id"])
-            progressed = True
-        if not deferred:
-            break
-        if not progressed:
-            for entry in deferred:
-                item_id = _text(entry["record"], "item_id")
-                later = any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
-                if later:
-                    outcomes[entry["action_id"]] = {
-                        "action_id": entry["action_id"],
-                        "action": _text(entry["record"], "action"),
-                        "item_id": item_id,
-                        "applied": False,
-                        "reason": "superseded",
-                    }
-                else:
-                    outcomes[entry["action_id"]] = _apply(items, entry)
-            break
-        pending = deferred
+            held = waiting
+
+    for entry in actions:
+        retry_held()
+        if superseded(entry):
+            outcomes[entry["action_id"]] = superseded_event(entry)
+            continue
+        event = _apply(items, entry)
+        missing = event["reason"] in ("missing parent", "missing item") and not event["applied"]
+        if missing:
+            held.append(entry)
+            continue
+        remember(entry, event)
+    retry_held()
+    for entry in held:
+        if superseded(entry):
+            outcomes[entry["action_id"]] = superseded_event(entry)
+        else:
+            outcomes[entry["action_id"]] = _apply(items, entry)
     activity = [outcomes[entry["action_id"]] for entry in actions]
     return items, activity
 
