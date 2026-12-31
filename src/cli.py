@@ -23,6 +23,8 @@ def parser():
 
     drive = nouns.add_parser("drive", help="Drive databases").add_subparsers(
         dest="verb", required=True, metavar="VERB")
+    drive.add_parser("show", parents=[shared],
+                     help="Open the personal drive created by setting on")
     drive_create = drive.add_parser("create", parents=[shared], help="Create a drive database")
     drive_create.add_argument("--name", required=True, help="Drive database name")
 
