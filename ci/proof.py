@@ -656,7 +656,7 @@ def prove_file_round_trip(lastdb_env, database, *, second=None):
     # Same-length rewrite of the source after add must not change the stored bytes.
     mutable = folder / "mutable.bin"
     first = b"A" * 4096
-    second = b"B" * 4096
+    rewritten = b"B" * 4096
     mutable.write_bytes(first)
     muted = app_json(lastdb_env, [
         "file", "add", "--db", database, "--path", str(mutable), "--name", "mutable.bin",
@@ -665,7 +665,7 @@ def prove_file_round_trip(lastdb_env, database, *, second=None):
     first_digest = hashlib.sha256(first).hexdigest()
     require(muted_item.get("sha256") == first_digest,
             "file add did not store the SHA-256 of the snapshot")
-    mutable.write_bytes(second)
+    mutable.write_bytes(rewritten)
     muted_out = folder / "out-mutable.bin"
     muted_got = app_json(lastdb_env, [
         "file", "get", muted_item.get("id"), "--db", database, "--out", str(muted_out),
@@ -674,7 +674,7 @@ def prove_file_round_trip(lastdb_env, database, *, second=None):
             "download changed after the source was rewritten")
     require(muted_got.get("sha256") == first_digest == muted_item.get("sha256"),
             "stored SHA-256 did not match the downloaded bytes after the source changed")
-    require(muted_got.get("sha256") != hashlib.sha256(second).hexdigest(),
+    require(muted_got.get("sha256") != hashlib.sha256(rewritten).hexdigest(),
             "download followed the rewritten source instead of the snapshot")
     muted_thumb = muted_item.get("thumbnail") if isinstance(muted_item.get("thumbnail"), dict) else {}
     listed_after = app_json(lastdb_env, ["file", "list", "--db", database])
@@ -685,7 +685,7 @@ def prove_file_round_trip(lastdb_env, database, *, second=None):
     require(isinstance(muted_thumb.get("sha256"), str)
             and listed_mutable.get("thumbnail", {}).get("sha256") == muted_thumb.get("sha256"),
             "thumbnail changed after the source was rewritten")
-    require(listed_thumb != second, "thumbnail followed the rewritten source")
+    require(listed_thumb != rewritten, "thumbnail followed the rewritten source")
     added.append(muted_item.get("id"))
     total += len(first)
     print(f"file round trip checked {len(added)} files totaling {total} bytes", flush=True)
