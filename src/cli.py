@@ -56,6 +56,11 @@ def parser():
     folder_list.add_argument("--db", required=True, help="Drive database name or id")
     folder_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")
 
+    activity = nouns.add_parser("activity", help="Drive activity").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    activity_list = activity.add_parser("list", parents=[shared], help="List replayed actions, including undone moves")
+    activity_list.add_argument("--db", required=True, help="Drive database name or id")
+
     file_cmd = nouns.add_parser("file", help="Files").add_subparsers(
         dest="verb", required=True, metavar="VERB")
     file_add = file_cmd.add_parser("add", parents=[shared], help="Add a file from a local path")

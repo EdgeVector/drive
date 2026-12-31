@@ -1,8 +1,8 @@
 """Create a drive database and write or read one DriveAction.
 
 The personal drive is the database `setting on` creates. `drive show` opens
-that same database again after a node restart. Replaying actions into a
-folder tree is M1-2.
+that same database again after a node restart. Folder commands replay those
+actions into the current tree.
 """
 
 from __future__ import annotations

@@ -4,8 +4,9 @@ The setting lives in the launcher data directory. A missing file means off, so
 installing LastDrive creates no drive database and writes no record. Turning it
 on creates one drive database named lastdrive, records that id while LastDrive
 is still off, then places the schemas and turns LastDrive on. A later
-`setting on` reuses only that saved id. After a node restart, `drive show`
-opens that same saved database. Turning it off leaves that database in place
+`setting on` reuses only that saved id. A second device that already holds
+that database, after pairing, adopts the same id instead of creating another
+drive. After a node restart, `drive show` opens that same saved database. Turning it off leaves that database in place
 and refuses drive commands.
 """
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import json
 
+from client import LastDBError
 from drive import DRIVE_SCHEMAS, create_drive_database, declare_drive_schemas
 from errors import AppError
 
@@ -74,7 +76,13 @@ def database_rows(client):
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
             raise AppError("LastDB listed a database with no id")
-        schemas = client.schema_names(row["id"])
+        try:
+            schemas = client.schema_names(row["id"])
+        except LastDBError as error:
+            # A paired device can list a database before the relay opens it.
+            if error.status != 503:
+                raise
+            schemas = []
         listed.append({
             "id": row["id"],
             "name": row.get("name"),
@@ -119,12 +127,24 @@ def turn_on(client):
         database = saved
         name = setting.get("name") or name
     else:
-        if find_drive(client, name) is not None:
-            raise AppError("a database named lastdrive already exists")
-        created = create_drive_database(client, name)
-        database = created["database"]
-        name = created["name"] or name
-        write_setting(client, enabled=False, drive=database, name=name)
+        existing = find_drive(client, name)
+        if existing is not None:
+            # Pairing copies the personal drive onto a second device. Adopt that
+            # database. A second database with the same name is refused below
+            # only when the saved id is missing and the name is ambiguous.
+            matches = [
+                row["id"] for row in client.databases_list().get("databases") or []
+                if isinstance(row, dict) and row.get("name") == name and isinstance(row.get("id"), str)
+            ]
+            if len(matches) != 1:
+                raise AppError("a database named lastdrive already exists")
+            database = existing
+            write_setting(client, enabled=False, drive=database, name=name)
+        else:
+            created = create_drive_database(client, name)
+            database = created["database"]
+            name = created["name"] or name
+            write_setting(client, enabled=False, drive=database, name=name)
     schemas = declare_drive_schemas(client, database)
     write_setting(client, enabled=True, drive=database, name=name)
     return {
