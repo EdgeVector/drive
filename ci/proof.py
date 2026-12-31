@@ -4,10 +4,10 @@
 `--static` checks the manifest shape, dual-gate workflow pins, generated
 client pin, and that the command grammar compiles. With no flag, the proof
 runs `lastdb dev check`, installs the app from this checkout on a disposable
-local node, creates a drive database, writes one DriveAction, reads it back,
-and stops the node. `--manifest` stops after the checkout install. Nothing in
-this file sleeps. A command runs once. `lastdb dev up` returns when the node
-is ready.
+local node, shows that LastDrive is off and no drive database exists, turns
+LastDrive on, writes one DriveAction, reads it back, and stops the node.
+`--manifest` stops after the checkout install. Nothing in this file sleeps.
+A command runs once. `lastdb dev up` returns when the node is ready.
 """
 
 from __future__ import annotations
@@ -197,9 +197,9 @@ def compile_sources():
             "the client does not use the generated appVersion operation")
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
-    for noun in ("check", "drive", "action", "folder", "file", "version", "trash"):
+    for noun in ("check", "setting", "drive", "action", "folder", "file", "version", "trash"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
-    for noun in ("drive", "action", "folder", "file", "version", "trash"):
+    for noun in ("setting", "drive", "action", "folder", "file", "version", "trash"):
         run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"], timeout=15)
 
     allowed = {".py", ".json", ".yml", ".yaml", ".md", ".gitignore", ".sh", ".toml"}
@@ -274,8 +274,41 @@ def app_json(lastdb_env, args):
     return body
 
 
+def owner_json(lastdb_env, args):
+    result = lastdb_env(["dev", "exec", "owner", "--", "lastdb", *args], timeout=60)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("lastdb did not print JSON") from error
+    return body
+
+
+def database_snapshot(rows):
+    require(isinstance(rows, list), "database list is not an array")
+    snapshot = []
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"],
+                "database list has a row with no id")
+        snapshot.append({"id": row["id"], "name": row.get("name")})
+    snapshot.sort(key=lambda item: (item.get("name") or "", item["id"]))
+    return snapshot
+
+
+def schemas_by_id(rows):
+    require(isinstance(rows, list), "setting show did not list databases")
+    found = {}
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get("id"), str),
+                "setting show listed a database with no id")
+        schemas = row.get("schemas")
+        require(isinstance(schemas, list) and all(isinstance(name, str) for name in schemas),
+                "setting show listed schemas that are not names")
+        found[row["id"]] = list(schemas)
+    return found
+
+
 def check_manifest(*, stop=True, exercise=False):
-    """Acceptance for M0-3: disposable node, checkout install, one DriveAction."""
+    """Acceptance for M0-4: off creates no drive database; on creates one."""
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -322,20 +355,74 @@ def check_manifest(*, stop=True, exercise=False):
                 "lastdb dev up did not report a ready owner node")
         lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
                     "--from-checkout", str(people), "--accept-install"], timeout=240)
+        if exercise:
+            lastdb_env(["dev", "exec", "owner", "--", "lastdb", "db", "create", "notes", "--json"],
+                       timeout=60)
+        before_install = None
+        if exercise:
+            before_install = database_snapshot(
+                owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+            require(any(row.get("name") == "personal" for row in before_install),
+                    "the disposable node has no personal database")
+            require(any(row.get("name") == "notes" for row in before_install),
+                    "the proof did not create the notes database")
         lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
                     "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
         ready = app_json(lastdb_env, ["check"])
         require(ready.get("ready") is True and ready.get("app") == "lastdrive",
                 "installed lastdrive check did not report ready")
         if exercise:
-            created = app_json(lastdb_env, ["drive", "create", "--name", "proof-drive"])
-            database = created.get("database")
-            drive = created.get("drive")
+            before = before_install
+            shown = app_json(lastdb_env, ["setting", "show"])
+            require(shown.get("enabled") is False, "LastDrive is not off after install")
+            require(shown.get("drive") in (None, ""), "LastDrive named a drive while off")
+            after_install = database_snapshot(
+                owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+            require(after_install == before, "installing LastDrive changed the database list")
+            require(not any(row.get("name") == "lastdrive" for row in after_install),
+                    "installing LastDrive created a drive database")
+            installed_schemas = schemas_by_id(shown.get("databases"))
+            require(set(installed_schemas) == {row["id"] for row in before},
+                    "setting show did not list the databases that already existed")
+            notes = next(row["id"] for row in before if row.get("name") == "notes")
+            require(installed_schemas.get(notes) == [],
+                    "installing LastDrive placed schemas on the notes database")
+            refused = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                                  "lastdrive", "lastdrive", "drive", "create", "--name", "proof-drive"],
+                                 timeout=60, expect=1)
+            require("LastDrive is off" in (refused.stderr or ""),
+                    "drive create while off did not say LastDrive is off")
+            still_off = database_snapshot(
+                owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+            require(still_off == before, "a refused drive create changed the database list")
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
             require(isinstance(database, str) and database and drive == database,
-                    "drive create did not return the new database id")
-            require(created.get("schemas") == [
+                    "setting on did not return the new database id")
+            require(turned.get("name") == "lastdrive", "setting on did not name the drive database lastdrive")
+            require(turned.get("schemas") == [
                 "lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"],
-                    "drive create did not place the three LastDrive schemas")
+                    "setting on did not place the three LastDrive schemas")
+            after_on = database_snapshot(
+                owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+            require(database not in {row["id"] for row in before},
+                    "setting on reused an existing database")
+            require([row for row in after_on if row["id"] != database] == before,
+                    "turning LastDrive on changed another database")
+            require(any(row["id"] == database and row.get("name") == "lastdrive" for row in after_on),
+                    "turning LastDrive on did not create the drive database")
+            on_show = app_json(lastdb_env, ["setting", "show"])
+            require(on_show.get("enabled") is True and on_show.get("drive") == database,
+                    "setting show did not report the drive created by setting on")
+            on_schemas = schemas_by_id(on_show.get("databases"))
+            for row in before:
+                require(on_schemas.get(row["id"]) == installed_schemas.get(row["id"]),
+                        f"turning LastDrive on changed schemas on {row.get('name') or row['id']}")
+            require(on_schemas.get(database) == [
+                "lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"],
+                    "the drive database does not hold the three LastDrive schemas")
             item = "proof-folder"
             written = app_json(lastdb_env, [
                 "action", "write", "--db", database, "--drive", drive,
@@ -354,7 +441,8 @@ def check_manifest(*, stop=True, exercise=False):
             require(shown.get("record") == record, "action show did not read back the written action")
             require(shown.get("revision") == written.get("revision"),
                     "action show returned a different revision")
-            print("drive database created, one action written and read back", flush=True)
+            print("LastDrive stayed off, then on created one drive database", flush=True)
+            print("one action written and read back", flush=True)
     finally:
         if started and stop:
             lastdb_env(["dev", "down", "--delete"], timeout=60)

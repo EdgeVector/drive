@@ -71,6 +71,24 @@ class Client:
     def databases_list(self):
         return self.call("databases", {"action": "list"})
 
+    def schema_names(self, database):
+        reply = self.call("databases", {
+            "action": "schemas",
+            "database": database,
+            "include_definition_ids": True,
+        })
+        rows = reply.get("schemas") if isinstance(reply, dict) else None
+        if not isinstance(rows, list):
+            raise AppError("LastDB did not list schemas")
+        names = []
+        for row in rows:
+            name = row.get("name") if isinstance(row, dict) else None
+            if not isinstance(name, str) or not name:
+                raise AppError("LastDB listed a schema with no name")
+            names.append(name)
+        names.sort()
+        return names
+
     def database_create(self, name):
         return self.call("databases", {"action": "create", "name": name})
 

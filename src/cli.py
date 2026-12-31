@@ -15,6 +15,12 @@ def parser():
     nouns.add_parser("check", parents=[shared],
                      help="Check that this app socket offers the databases and changes extensions")
 
+    setting = nouns.add_parser("setting", help="LastDrive stays off until it is turned on").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    setting.add_parser("show", parents=[shared], help="Show whether LastDrive is on")
+    setting.add_parser("on", parents=[shared], help="Turn LastDrive on and create one drive database")
+    setting.add_parser("off", parents=[shared], help="Turn LastDrive off and leave the drive database")
+
     drive = nouns.add_parser("drive", help="Drive databases").add_subparsers(
         dest="verb", required=True, metavar="VERB")
     drive_create = drive.add_parser("create", parents=[shared], help="Create a drive database")
