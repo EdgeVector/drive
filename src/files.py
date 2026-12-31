@@ -1,18 +1,20 @@
 """Add a file and download its current version.
 
 A file is a FileVersion record whose attached file holds the bytes, plus an
-add_file DriveAction that places it in the tree. Until LastDB's native
-chunking lands, one file may be at most 33,554,403 bytes. Only a write grant
-can attach files. Add copies the source into a private snapshot under the app data directory,
-then hashes and attaches that snapshot so later edits of the source cannot
-change what was stored. LastDB links the attached path, so a successful add
-keeps the snapshot. A failed add removes the snapshot only after a read
-confirms that FileVersion was not written. Download checks the stored size
-and SHA-256 before writing the bytes.
+add_file DriveAction that places it in the tree. A preview of at most 64 KiB
+is stored in inline_file. Until LastDB's native chunking lands, one file may
+be at most 33,554,403 bytes. Only a write grant can attach files. Add copies
+the source into a private snapshot under the app data directory, then hashes
+and attaches that snapshot so later edits of the source cannot change what
+was stored. The thumbnail is built from that same snapshot. LastDB links the
+attached path, so a successful add keeps the snapshot. A failed add removes
+the snapshot only after a read confirms that FileVersion was not written.
+Download checks the stored size and SHA-256 before writing the bytes.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import mimetypes
 import os
@@ -22,6 +24,7 @@ from pathlib import Path
 
 from drive import FILE_SCHEMA, action_id, latest_action_id, require_name, write_action
 from errors import AppError
+from thumbnail import THUMB_LIMIT, make_thumbnail
 from tree import _visible, load_tree
 
 
@@ -93,6 +96,24 @@ def _private_snapshot(source, *, item, version):
     return folder, target
 
 
+def _thumbnail_path(item, version):
+    """A fixed local basename. The display name is metadata only."""
+    folder = _app_data() / "thumbnails" / item / version
+    if folder.exists():
+        raise AppError("a file thumbnail already exists")
+    folder.mkdir(parents=True, exist_ok=False)
+    return folder, folder / "bytes"
+
+
+def _version_row(client, database, item, version):
+    rows = client.read_range(database, FILE_SCHEMA_NAME, item, file=False)
+    for row in rows:
+        key = row.get("key") if isinstance(row, dict) else None
+        if isinstance(key, dict) and key.get("range") == version:
+            return row
+    return None
+
+
 def add_file(client, database, *, path, parent_id="", name=None):
     database, drive, items, _activity = load_tree(client, database)
     _require_attach(client, database)
@@ -111,11 +132,22 @@ def add_file(client, database, *, path, parent_id="", name=None):
     item = file_id()
     version = action_id(latest_action_id(client, database, drive))
     folder, snapshot = _private_snapshot(source, item=item, version=version)
+    thumb_folder = None
     try:
         size, digest = _digest(snapshot)
         if size > FILE_LIMIT:
             raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
         media = _media_type(stored_name)
+        try:
+            thumb_bytes, thumb_media, thumb_name = make_thumbnail(
+                snapshot, name=stored_name, digest=digest)
+        except ValueError as error:
+            raise AppError(str(error)) from error
+        if not thumb_bytes or len(thumb_bytes) > THUMB_LIMIT:
+            raise AppError("a thumbnail may be at most 65536 bytes")
+        thumb_folder, thumb_path = _thumbnail_path(item, version)
+        thumb_path.write_bytes(thumb_bytes)
+        thumb_hash = hashlib.sha256(thumb_bytes).hexdigest()
         client.write(database, [{
             "schema": FILE_SCHEMA_NAME,
             "op": "create",
@@ -130,17 +162,29 @@ def add_file(client, database, *, path, parent_id="", name=None):
                 "name": stored_name,
                 "media_type": media,
             },
+            "inline_file": {
+                "path": str(thumb_path.resolve()),
+                "name": thumb_name,
+                "media_type": thumb_media,
+            },
         }])
     except Exception:
         # LastDB links the attach path. A write error does not prove the
         # FileVersion never landed, so keep the snapshot unless a read shows
-        # that version is absent.
+        # that version is absent. The thumbnail path is only the write source.
         if _version_absent(client, database, item, version):
             shutil.rmtree(folder, ignore_errors=True)
+            if thumb_folder is not None:
+                shutil.rmtree(thumb_folder, ignore_errors=True)
         raise
+    stored = _version_row(client, database, item, version)
+    inline = stored.get("inline_file") if isinstance(stored, dict) else None
+    if isinstance(inline, dict) and inline.get("blob_id") == thumb_hash and thumb_folder is not None:
+        shutil.rmtree(thumb_folder, ignore_errors=True)
     written = write_action(
         client, database, drive=drive, action="add_file", item_id=item,
         item_kind="file", parent_id=parent_id, name=stored_name)
+    thumbnail = thumbnail_view(inline) if isinstance(inline, dict) else None
     return {
         "database": database,
         "drive": drive,
@@ -153,6 +197,7 @@ def add_file(client, database, *, path, parent_id="", name=None):
             "size": size,
             "sha256": digest,
             "media_type": media,
+            "thumbnail": thumbnail,
         },
         "action_id": written["action_id"],
     }
@@ -174,6 +219,7 @@ def list_files(client, database, *, parent_id=""):
                 "name": node["name"],
                 "parent_id": node["parent_id"],
             })
+    attach_thumbnails(client, database, children)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
@@ -181,6 +227,65 @@ def list_files(client, database, *, parent_id=""):
         "parent_id": parent_id,
         "items": children,
     }
+
+
+def thumbnail_view(marker):
+    """The inline preview a listing can show without the attached file."""
+    if marker is None:
+        return None
+    if not isinstance(marker, dict):
+        raise AppError("LastDB returned an invalid thumbnail")
+    size = marker.get("size")
+    blob = marker.get("blob_id")
+    data = marker.get("data")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0 or size > THUMB_LIMIT:
+        raise AppError("a thumbnail is larger than 65536 bytes")
+    if not isinstance(blob, str) or len(blob) != 64:
+        raise AppError("a thumbnail has no SHA-256")
+    if not isinstance(data, str):
+        raise AppError("LastDB returned a thumbnail with no bytes")
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except Exception as error:
+        raise AppError("LastDB returned a thumbnail with invalid bytes") from error
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != blob:
+        raise AppError("a thumbnail failed the size or SHA-256 check")
+    media = marker.get("media_type")
+    name = marker.get("name")
+    return {
+        "name": name if isinstance(name, str) else "",
+        "media_type": media if isinstance(media, str) else "",
+        "size": size,
+        "sha256": blob,
+        "data": data,
+    }
+
+
+def _latest_inline(client, database, item_id):
+    """Latest FileVersion without placing the attached file."""
+    rows = client.read_range(database, FILE_SCHEMA_NAME, item_id, file=False)
+    latest = None
+    for row in rows:
+        if not isinstance(row, dict):
+            raise AppError("LastDB returned an invalid FileVersion")
+        key = row.get("key") if isinstance(row.get("key"), dict) else {}
+        version = key.get("range")
+        if not isinstance(version, str) or not version:
+            raise AppError("a FileVersion has no version id")
+        if latest is None or version > latest[0]:
+            latest = (version, row)
+    if latest is None:
+        return None
+    return latest[1]
+
+
+def attach_thumbnails(client, database, children):
+    """Add each file's inline thumbnail. Does not read the attached file."""
+    for child in children:
+        if child.get("kind") != "file":
+            continue
+        row = _latest_inline(client, database, child["id"])
+        child["thumbnail"] = thumbnail_view(row.get("inline_file") if isinstance(row, dict) else None)
 
 
 def _latest_version(client, database, item_id):

@@ -327,6 +327,8 @@ def list_folder(client, database, *, parent_id=""):
                 "name": node["name"],
                 "parent_id": node["parent_id"],
             })
+    from files import attach_thumbnails
+    attach_thumbnails(client, database, children)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
