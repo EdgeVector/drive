@@ -29,7 +29,9 @@ binary with a message to use file get. The same live run is the M1 story on
 two devices: setting on, folders, add and get, thumbnails, versions, conflict
 copies, trash, restore, delete forever, and open, with both devices ending on
 the same tree. Offline replay of the same actions in any arrival order still
-reaches one tree.
+reaches one tree. After that, `share create` asks People for one shared
+database, writes the first root folder there, and leaves the personal drive
+unchanged.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -237,14 +239,38 @@ def compile_sources():
             "the client does not use the generated appVersion operation")
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
-    for noun in ("check", "setting", "drive", "action", "folder", "activity", "file", "version", "trash"):
+    for noun in ("check", "setting", "drive", "action", "folder", "activity", "file",
+                 "version", "trash", "share"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
-    for noun in ("setting", "drive", "action", "folder", "activity", "file", "version", "trash"):
+    for noun in ("setting", "drive", "action", "folder", "activity", "file",
+                 "version", "trash", "share"):
         help_text = run(
             [sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"],
             timeout=15).stdout
         if noun == "file":
             require("open" in help_text, "lastdrive file --help does not list open")
+        if noun == "share":
+            require("create" in help_text, "lastdrive share --help does not list create")
+
+    people_src = (ROOT / "src" / "people.py").read_text(encoding="utf-8")
+    share_src = (ROOT / "src" / "share.py").read_text(encoding="utf-8")
+    require("owner.sock" not in people_src and "owner.sock" not in share_src,
+            "shared-folder code must not name the owner socket path")
+    require("/api/v2/" not in people_src and "/api/v2/" not in share_src,
+            "shared-folder code must stay on the app public boundary")
+    require("database_create" not in share_src,
+            "share create must not create the database itself")
+    require("create_app_database" in share_src and "create_folder" in share_src,
+            "share create must ask People, then write the first folder")
+    require('db", "create"' in people_src and "--app=" in people_src,
+            "People invoke must run db create --app")
+    require("LASTDB_SOCKET_PATH" in people_src and "pop" in people_src,
+            "People invoke must drop LastDrive's app socket before launching People")
+    child_env = people_src.split("def _child_env", 1)[1].split("\ndef ", 1)[0]
+    require("LASTDB_BOUND_APP_SOCKETS" not in child_env,
+            "People invoke must keep the launcher's dependency sockets")
+    require("LASTDB_IN_APP_SANDBOX" not in child_env,
+            "People invoke must keep the app sandbox flag")
 
     allowed = {".py", ".json", ".yml", ".yaml", ".md", ".gitignore", ".sh", ".toml"}
     for path in ROOT.rglob("*"):
@@ -1924,6 +1950,80 @@ def prove_preview_second_device(lastdb_env, database, *, second_open, second_run
     print("second device opened text, image, and PDF with matching hashes", flush=True)
 
 
+def prove_shared_folder_create(lastdb_env, personal_database):
+    """M2-1: People creates one shared database; LastDrive writes the first folder."""
+    before = database_snapshot(
+        owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+    personal = next(
+        (row for row in before if row["id"] == personal_database), None)
+    require(personal is not None and personal.get("name") == "lastdrive",
+            "the personal drive is missing before share create")
+    personal_show = app_json(lastdb_env, ["drive", "show"])
+    require(personal_show.get("database") == personal_database,
+            "drive show did not open the personal drive before share create")
+    before_personal_list = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    before_items = before_personal_list.get("items")
+    require(isinstance(before_items, list),
+            "personal folder list before share create was not a list")
+
+    created_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--name", "SharedNotes"],
+        timeout=240)
+    try:
+        created = json.loads(created_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create did not print JSON") from error
+    require(isinstance(created, dict), "share create did not print a JSON object")
+    shared_id = created.get("database")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create did not return a shared database id")
+    require(shared_id != personal_database,
+            "share create reused the personal drive database")
+    require(created.get("drive") == shared_id and created.get("name") == "SharedNotes",
+            "share create did not name the shared folder SharedNotes")
+    require(created.get("app_id") == "lastdrive",
+            "share create did not report the lastdrive app id")
+    folder = created.get("folder")
+    require(isinstance(folder, dict) and folder.get("kind") == "folder"
+            and folder.get("name") == "SharedNotes"
+            and folder.get("parent_id") == "",
+            "share create did not write a root create_folder named SharedNotes")
+    require(isinstance(created.get("action_id"), str) and created.get("action_id"),
+            "share create returned no action id")
+    require(created.get("personal", {}).get("database") == personal_database,
+            "share create did not leave the personal drive id unchanged")
+
+    after = database_snapshot(
+        owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
+    require(any(row["id"] == shared_id and row.get("name") == "SharedNotes"
+                for row in after),
+            "People did not create a database named SharedNotes")
+    require([row for row in after if row["id"] != shared_id] == before,
+            "share create changed a database other than the new shared folder")
+
+    listed = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+    items = listed.get("items")
+    require(isinstance(items, list) and len(items) == 1,
+            "the shared folder root did not list exactly one item")
+    require(items[0].get("id") == folder["id"]
+            and items[0].get("name") == "SharedNotes"
+            and items[0].get("kind") == "folder",
+            "the shared folder root did not show the seeded folder")
+
+    after_personal = app_json(lastdb_env, ["drive", "show"])
+    require(after_personal.get("database") == personal_database
+            and after_personal.get("name") == "lastdrive",
+            "share create changed the personal drive")
+    after_personal_list = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    require(after_personal_list.get("items") == before_items,
+            "share create changed the personal drive folder tree")
+    print("People created one shared folder database; personal drive unchanged",
+          flush=True)
+
+
 def folder_tree(list_folder, database):
     def walk(parent):
         args = ["folder", "list", "--db", database]
@@ -2032,9 +2132,16 @@ def check_manifest(*, stop=True, exercise=False):
                                  timeout=60, expect=1)
             require("LastDrive is off" in (refused.stderr or ""),
                     "drive create while off did not say LastDrive is off")
+            share_refused = lastdb_env(
+                ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                 "lastdrive", "lastdrive", "share", "create", "--name", "SharedNotes"],
+                timeout=60, expect=1)
+            require("LastDrive is off" in (share_refused.stderr or ""),
+                    "share create while off did not say LastDrive is off")
             still_off = database_snapshot(
                 owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
-            require(still_off == before, "a refused drive create changed the database list")
+            require(still_off == before,
+                    "a refused drive or share create changed the database list")
             turned = app_json(lastdb_env, ["setting", "on"])
             database = turned.get("database")
             drive = turned.get("drive")
@@ -2301,6 +2408,7 @@ def check_manifest(*, stop=True, exercise=False):
             measure_attached_files(lambda args: app_json(lastdb_env, args), database)
             measure_attached_files(second_app, database)
             print("full M1 story passed on two devices", flush=True)
+            prove_shared_folder_create(lastdb_env, database)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")

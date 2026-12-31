@@ -25,6 +25,8 @@ lastdb dev exec owner -- lastdb app run lastdrive lastdrive setting on
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive drive show
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive folder create --db lastdrive --name Notes
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive folder list --db lastdrive
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share create --name SharedNotes
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive folder list --db SharedNotes
 lastdb dev exec owner -- lastdb app run lastdrive lastdrive --help
 ```
 
@@ -51,8 +53,11 @@ are refused; use `file get`. A second device lists names before any file is
 downloaded, and an opened file matches its hash. `lastdrive trash put`,
 `restore`, `list`, and `purge` trash an item, restore it, list trash, and
 delete a trashed item forever. A restore returns the item to a live parent, or
-to the drive root when that parent is gone. `lastdrive --help` lists the
-commands. The schemas are DriveAction, FileVersion and FolderLink.
+to the drive root when that parent is gone. `lastdrive share create --name
+NAME` asks People to create one shared database per shared folder and writes
+the first root folder there. It grants nobody; open that database with
+`--db NAME`. It leaves the personal drive unchanged. `lastdrive --help` lists
+the commands. The schemas are DriveAction, FileVersion and FolderLink.
 
 ## Layout
 
@@ -61,5 +66,5 @@ commands. The schemas are DriveAction, FileVersion and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2-1 shared-folder create: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database and write its first root folder while the personal drive stays unchanged, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |
