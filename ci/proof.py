@@ -287,6 +287,10 @@ def compile_sources():
             "share create --folder must match the shared tree to the current live source")
     require("kept_before" in share_src and "kept_after" in share_src,
             "share create --folder must ignore a resumed link folder in both listings")
+    require("_contents_history" in share_src and "conflict_source_id" in share_src,
+            "share create --folder must copy conflict history with the same action ids")
+    require("_refuse_nested_links" in share_src,
+            "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
     require("load_tree" in share_src.split("def share_existing_folder", 1)[1],
             "share create --folder must confirm the private folder from the full tree")
