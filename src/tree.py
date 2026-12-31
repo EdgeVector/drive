@@ -47,6 +47,20 @@ def _text(record, field):
     return value if isinstance(value, str) else ""
 
 
+def _overwritten(kind):
+    """State an applied action replaces. Independent fields do not supersede each other."""
+    return {
+        "create_folder": frozenset({"existence"}),
+        "add_file": frozenset({"existence"}),
+        "rename": frozenset({"name"}),
+        "move": frozenset({"parent"}),
+        "replace_contents": frozenset({"contents"}),
+        "trash": frozenset({"trashed"}),
+        "restore": frozenset({"trashed"}),
+        "delete_forever": frozenset({"existence"}),
+    }.get(kind, frozenset())
+
+
 def _parent_chain_hits(items, start, target):
     seen = set()
     current = start
@@ -152,7 +166,8 @@ def replay(actions):
     A create, rename, or move whose item or parent is created by a later
     action id is held and applied as soon as that prerequisite exists, before
     any later action id. A held action is not applied when a later action on
-    the same item already applied, so action-id order still decides the result.
+    the same item already overwrote the same state, so a later move still
+    decides the destination and a later rename does not cancel that move.
     """
     items = {}
     outcomes = {}
@@ -161,7 +176,13 @@ def replay(actions):
 
     def superseded(entry):
         item_id = _text(entry["record"], "item_id")
-        return any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
+        state = _overwritten(_text(entry["record"], "action"))
+        if not state:
+            return False
+        for other_id, other_kind in applied_for_item.get(item_id, []):
+            if other_id > entry["action_id"] and state & _overwritten(other_kind):
+                return True
+        return False
 
     def superseded_event(entry):
         return {
@@ -176,7 +197,8 @@ def replay(actions):
         outcomes[entry["action_id"]] = event
         if event["applied"]:
             item_id = _text(entry["record"], "item_id")
-            applied_for_item.setdefault(item_id, []).append(entry["action_id"])
+            applied_for_item.setdefault(item_id, []).append(
+                (entry["action_id"], _text(entry["record"], "action")))
 
     def retry_held():
         nonlocal held

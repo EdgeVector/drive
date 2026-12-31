@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.7 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.8 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.

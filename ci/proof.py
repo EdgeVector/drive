@@ -956,6 +956,42 @@ def check_manifest(*, stop=True, exercise=False):
                     and later_cross.get("reason") == "loop",
                     "the later crossed move was not the move left undone")
             print("held move kept ahead of a later crossed move", flush=True)
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "named-a", "--kind", "folder",
+                "--parent", "", "--name", "NamedA", "--id", "99991231T235959000050Z-nameda",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", "named-a", "--kind", "folder",
+                "--parent", "", "--new-parent", "named-b",
+                "--id", "99991231T235959000051Z-into-namedb",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "rename", "--item", "named-a", "--kind", "folder",
+                "--name", "RenamedA",
+                "--id", "99991231T235959000052Z-renamea",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "named-b", "--kind", "folder",
+                "--parent", "", "--name", "NamedB", "--id", "99991231T235959000053Z-namedb",
+            ])
+            under_named = app_json(lastdb_env, [
+                "folder", "list", "--db", database, "--parent", "named-b",
+            ])
+            under_named_names = [item.get("name") for item in under_named.get("items") or []
+                                 if isinstance(item, dict)]
+            require(under_named_names == ["RenamedA"],
+                    "a rename cancelled a held move into a folder created later")
+            activity = app_json(lastdb_env, ["activity", "list", "--db", database])
+            events = {row.get("action_id"): row for row in activity.get("activity") or []
+                      if isinstance(row, dict)}
+            held_named = events.get("99991231T235959000051Z-into-namedb") or {}
+            require(held_named.get("applied") is True,
+                    "the held move was not applied after the folder was renamed")
+            print("rename kept a held move into a folder created later", flush=True)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
