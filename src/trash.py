@@ -14,7 +14,7 @@ expiry.
 from drive import FILE_SCHEMA, require_name, write_action
 from errors import AppError
 from files import conflict_item_id, conflict_losers
-from tree import in_trash, load_tree, shown_parent
+from tree import in_trash, load_tree, replay, shown_parent
 
 
 FILE_SCHEMA_NAME = FILE_SCHEMA
@@ -124,20 +124,15 @@ def _surviving_births(items):
     return keep
 
 
-def _known_file_ids(actions):
-    found = set()
+def _without_purge(actions):
+    kept = []
     for entry in actions:
         record = entry.get("record") if isinstance(entry, dict) else None
-        if not isinstance(record, dict):
+        if isinstance(record, dict) and record.get("action") == "delete_forever":
             continue
-        item = record.get("item_id")
-        if not isinstance(item, str) or not item:
-            continue
-        if record.get("action") in ("add_file", "replace_contents") or record.get("item_kind") == "file":
-            found.add(item)
-    for loser in conflict_losers(actions):
-        found.add(conflict_item_id(loser))
-    return found
+        kept.append(entry)
+    items, _activity = replay(kept)
+    return items
 
 
 def _purged(actions, item_id):
@@ -150,9 +145,19 @@ def _purged(actions, item_id):
 
 
 def _delete_absent_versions(client, database, actions, live_items):
-    """Remove FileVersions for files replay no longer has. Safe to retry."""
+    """Remove FileVersions only for items an applied purge removed. Safe to retry.
+
+    A file whose parent action has not arrived yet is absent from the tree and
+    is not deleted. Replaying without delete_forever shows which items a purge
+    actually removed.
+    """
     keep = _surviving_births(live_items)
-    doomed = {file_id for file_id in _known_file_ids(actions) if file_id not in live_items}
+    existed = _without_purge(actions)
+    removed = sorted(item_id for item_id in existed if item_id not in live_items)
+    doomed = {
+        item_id for item_id in removed
+        if isinstance(existed.get(item_id), dict) and existed[item_id].get("kind") == "file"
+    }
     mutations = []
     seen = set()
 
@@ -184,7 +189,7 @@ def _delete_absent_versions(client, database, actions, live_items):
     for loser in sorted(conflict_losers(actions)):
         copy_id = conflict_item_id(loser)
         source = source_of.get(loser)
-        if copy_id in live_items or not isinstance(source, str) or not source:
+        if copy_id in live_items or copy_id not in existed or not isinstance(source, str) or not source:
             continue
         if loser in keep.get(source, set()):
             continue
@@ -195,7 +200,7 @@ def _delete_absent_versions(client, database, actions, live_items):
 
     for start in range(0, len(mutations), _WRITE_LIMIT):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
-    return len(mutations), sorted(doomed)
+    return len(mutations), removed
 
 
 def purge_item(client, database, *, item_id):
@@ -224,7 +229,7 @@ def purge_item(client, database, *, item_id):
             name=node.get("name") or "")
         action_key = written["action_id"]
     database, drive, live, _activity, actions = load_tree(client, database)
-    removed_versions, doomed = _delete_absent_versions(client, database, actions, live)
+    removed_versions, removed = _delete_absent_versions(client, database, actions, live)
     return {
         "database": database,
         "drive": drive,
@@ -233,7 +238,7 @@ def purge_item(client, database, *, item_id):
             "kind": node["kind"],
             "name": node["name"],
         },
-        "removed": doomed,
+        "removed": removed,
         "removed_versions": removed_versions,
         "action_id": action_key,
     }
