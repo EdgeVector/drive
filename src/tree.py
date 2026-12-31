@@ -1,10 +1,9 @@
 """Replay DriveAction records into the current folder tree.
 
-Every device lists the same actions in range order and applies the same loop
-rule, so both devices show the same tree. The tree is rebuilt from the actions
-on each read. A move that would put a folder inside itself is left undone and
-recorded in activity. When two devices move the same folders into each other,
-the later action id is the move that is undone.
+Every device rebuilds the tree from the same actions and the same rule, so
+both devices show the same tree. A move that would put a folder inside itself
+is left undone and recorded in activity. When two devices move the same
+folders into each other, the later action id is the move that is undone.
 """
 
 from __future__ import annotations
@@ -47,11 +46,11 @@ def _text(record, field):
     return value if isinstance(value, str) else ""
 
 
-def _overwritten(kind):
-    """State an applied action replaces. Independent fields do not supersede each other."""
+def _fields_written(kind):
+    """Which item fields an action writes. Name and parent are independent."""
     return {
-        "create_folder": frozenset({"existence"}),
-        "add_file": frozenset({"existence"}),
+        "create_folder": frozenset({"existence", "name", "parent"}),
+        "add_file": frozenset({"existence", "name", "parent"}),
         "rename": frozenset({"name"}),
         "move": frozenset({"parent"}),
         "replace_contents": frozenset({"contents"}),
@@ -161,28 +160,30 @@ def _apply(items, entry):
 
 
 def replay(actions):
-    """Apply actions in action-id order. Return items and the activity log.
+    """Rebuild the folder tree from DriveActions.
 
-    A create, rename, or move whose item or parent is created by a later
-    action id is held and applied as soon as that prerequisite exists, before
-    any later action id. A held action is not applied when a later action on
-    the same item already overwrote the same state, so a later move still
-    decides the destination and a later rename does not cancel that move.
+    Replay rule: sort by action_id. Name and parent are separate fields; each
+    keeps the write with the highest action id. A move or create whose parent
+    is missing stays pending until that parent exists, then competes by its
+    own action id. A move that would create a cycle is left undone. The same
+    action set always yields the same tree.
     """
+    ordered = sorted(actions, key=lambda entry: entry["action_id"])
     items = {}
     outcomes = {}
-    applied_for_item = {}
-    held = []
+    field_write = {}
+    pending = []
 
     def superseded(entry):
         item_id = _text(entry["record"], "item_id")
-        state = _overwritten(_text(entry["record"], "action"))
-        if not state:
+        fields = _fields_written(_text(entry["record"], "action"))
+        if not fields:
             return False
-        for other_id, other_kind in applied_for_item.get(item_id, []):
-            if other_id > entry["action_id"] and state & _overwritten(other_kind):
-                return True
-        return False
+        for field in fields:
+            winner = field_write.get((item_id, field))
+            if winner is None or winner <= entry["action_id"]:
+                return False
+        return True
 
     def superseded_event(entry):
         return {
@@ -195,18 +196,28 @@ def replay(actions):
 
     def remember(entry, event):
         outcomes[entry["action_id"]] = event
-        if event["applied"]:
-            item_id = _text(entry["record"], "item_id")
-            applied_for_item.setdefault(item_id, []).append(
-                (entry["action_id"], _text(entry["record"], "action")))
+        if not event["applied"]:
+            return
+        item_id = _text(entry["record"], "item_id")
+        kind = _text(entry["record"], "action")
+        for field in _fields_written(kind):
+            current = field_write.get((item_id, field))
+            if current is None or entry["action_id"] > current:
+                field_write[(item_id, field)] = entry["action_id"]
+            if kind == "delete_forever" and field == "existence":
+                for key in list(field_write):
+                    if key[0] == item_id:
+                        del field_write[key]
 
-    def retry_held():
-        nonlocal held
+    def drain_pending():
         progressed = True
-        while held and progressed:
+        while pending and progressed:
             progressed = False
             waiting = []
-            for entry in held:
+            for entry in pending:
+                if entry["action_id"] in outcomes:
+                    progressed = True
+                    continue
                 if superseded(entry):
                     outcomes[entry["action_id"]] = superseded_event(entry)
                     progressed = True
@@ -219,26 +230,28 @@ def replay(actions):
                     continue
                 remember(entry, event)
                 progressed = True
-            held = waiting
+            pending[:] = waiting
 
-    for entry in actions:
-        retry_held()
+    for entry in ordered:
+        drain_pending()
         if superseded(entry):
             outcomes[entry["action_id"]] = superseded_event(entry)
             continue
         event = _apply(items, entry)
         missing = event["reason"] in ("missing parent", "missing item") and not event["applied"]
         if missing:
-            held.append(entry)
+            pending.append(entry)
             continue
         remember(entry, event)
-    retry_held()
-    for entry in held:
+    drain_pending()
+    for entry in pending:
+        if entry["action_id"] in outcomes:
+            continue
         if superseded(entry):
             outcomes[entry["action_id"]] = superseded_event(entry)
         else:
             outcomes[entry["action_id"]] = _apply(items, entry)
-    activity = [outcomes[entry["action_id"]] for entry in actions]
+    activity = [outcomes[entry["action_id"]] for entry in ordered]
     return items, activity
 
 

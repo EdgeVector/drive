@@ -9,13 +9,16 @@ LastDrive on, writes one DriveAction, reads it back, restarts the node
 without deleting it, opens the same personal drive again, rebuilds the
 folder tree from actions, pairs a second local device of the same person,
 replays the same actions including crossed moves, and checks that both
-devices show the same tree. `--manifest` stops after the checkout install.
-Nothing in this file sleeps. A command runs once. `lastdb dev up` returns
-when the node is ready. Sync and the second node are polled until ready.
+devices show the same tree. It also replays one fixed set of conflicting
+actions in several arrival orders and requires the same tree every time.
+`--manifest` stops after the checkout install. Nothing in this file sleeps.
+A command runs once. `lastdb dev up` returns when the node is ready. Sync
+and the second node are polled until ready.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -30,6 +33,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+from tree import replay  # noqa: E402
 
 
 class ProofError(Exception):
@@ -514,6 +519,126 @@ def pair_device(binary, owner_home, device_home, relay, mailbox):
     return fingerprint, code
 
 
+def _action(action_id, **record):
+    return {"action_id": action_id, "record": record}
+
+
+def _tree_fingerprint(items, activity):
+    tree = tuple(sorted(
+        (node["id"], node["kind"], node["name"], node["parent_id"], node["trashed"])
+        for node in items.values()
+    ))
+    log = tuple(sorted(
+        (row["action_id"], row["action"], row["item_id"], row["applied"], row["reason"])
+        for row in activity
+    ))
+    return tree, log
+
+
+def prove_replay_order_independence():
+    """Same conflicting actions, many arrival orders, one tree."""
+    actions = [
+        _action("20260101T000000000001Z-a", action="create_folder", item_id="A",
+                parent_id="", name="A"),
+        _action("20260101T000000000002Z-b", action="create_folder", item_id="B",
+                parent_id="", name="B"),
+        _action("20260101T000000000003Z-movea", action="move", item_id="A",
+                parent_id="", new_parent_id="B"),
+        _action("20260101T000000000004Z-moveb", action="move", item_id="B",
+                parent_id="", new_parent_id="A"),
+        _action("99991231T235959000009Z-early", action="create_folder", item_id="early-child",
+                parent_id="late-parent", name="Early"),
+        _action("99991231T235959000010Z-lateparent", action="create_folder", item_id="late-parent",
+                parent_id="", name="Late"),
+        _action("99991231T235959000020Z-stay", action="create_folder", item_id="stay-root",
+                parent_id="", name="Stay"),
+        _action("99991231T235959000021Z-intobox", action="move", item_id="stay-root",
+                parent_id="", new_parent_id="later-box"),
+        _action("99991231T235959000022Z-toroot", action="move", item_id="stay-root",
+                parent_id="", new_parent_id=""),
+        _action("99991231T235959000023Z-box", action="create_folder", item_id="later-box",
+                parent_id="", name="Box"),
+        _action("99991231T235959000040Z-crossa", action="create_folder", item_id="cross-a",
+                parent_id="", name="CrossA"),
+        _action("99991231T235959000041Z-aintob", action="move", item_id="cross-a",
+                parent_id="", new_parent_id="cross-b"),
+        _action("99991231T235959000042Z-crossb", action="create_folder", item_id="cross-b",
+                parent_id="", name="CrossB"),
+        _action("99991231T235959000043Z-bintoa", action="move", item_id="cross-b",
+                parent_id="", new_parent_id="cross-a"),
+        _action("99991231T235959000050Z-nameda", action="create_folder", item_id="named-a",
+                parent_id="", name="NamedA"),
+        _action("99991231T235959000051Z-into-namedb", action="move", item_id="named-a",
+                parent_id="", new_parent_id="named-b"),
+        _action("99991231T235959000052Z-renamea", action="rename", item_id="named-a",
+                name="RenamedA"),
+        _action("99991231T235959000053Z-namedb", action="create_folder", item_id="named-b",
+                parent_id="", name="NamedB"),
+        _action("99991231T235959000060Z-skew0", action="create_folder", item_id="skew-0",
+                parent_id="", name="Skew0"),
+        _action("99991231T235959000061Z-skew1", action="create_folder", item_id="skew-1",
+                parent_id="", name="Skew1"),
+    ]
+    expected_items = {
+        "A": {"parent_id": "B", "name": "A"},
+        "B": {"parent_id": "", "name": "B"},
+        "early-child": {"parent_id": "late-parent", "name": "Early"},
+        "late-parent": {"parent_id": "", "name": "Late"},
+        "stay-root": {"parent_id": "", "name": "Stay"},
+        "later-box": {"parent_id": "", "name": "Box"},
+        "cross-a": {"parent_id": "cross-b", "name": "CrossA"},
+        "cross-b": {"parent_id": "", "name": "CrossB"},
+        "named-a": {"parent_id": "named-b", "name": "RenamedA"},
+        "named-b": {"parent_id": "", "name": "NamedB"},
+        "skew-0": {"parent_id": "", "name": "Skew0"},
+        "skew-1": {"parent_id": "", "name": "Skew1"},
+    }
+    expected_activity = {
+        "20260101T000000000003Z-movea": (True, ""),
+        "20260101T000000000004Z-moveb": (False, "loop"),
+        "99991231T235959000021Z-intobox": (False, "superseded"),
+        "99991231T235959000022Z-toroot": (True, ""),
+        "99991231T235959000041Z-aintob": (True, ""),
+        "99991231T235959000043Z-bintoa": (False, "loop"),
+        "99991231T235959000051Z-into-namedb": (True, ""),
+        "99991231T235959000052Z-renamea": (True, ""),
+    }
+    baseline = None
+    orders = [list(actions)]
+    orders.append(list(reversed(actions)))
+    # Distinct shuffles of the full set without exploding CI: rotate and interleave.
+    rotated = actions[7:] + actions[:7]
+    orders.append(rotated)
+    odds = actions[1::2]
+    evens = actions[::2]
+    orders.append(odds + evens)
+    orders.append(evens + odds)
+    for index, sample in enumerate(itertools.islice(
+            itertools.permutations(actions[:6]), 24)):
+        orders.append(list(sample) + actions[6:])
+        if index >= 11:
+            break
+    for order in orders:
+        items, activity = replay(order)
+        fingerprint = _tree_fingerprint(items, activity)
+        if baseline is None:
+            baseline = fingerprint
+            for item_id, want in expected_items.items():
+                node = items.get(item_id)
+                require(isinstance(node, dict), f"replay dropped {item_id}")
+                require(node["parent_id"] == want["parent_id"] and node["name"] == want["name"],
+                        f"replay misplaced {item_id}: {node}")
+            events = {row["action_id"]: row for row in activity}
+            for action_id, (applied, reason) in expected_activity.items():
+                row = events.get(action_id) or {}
+                require(row.get("applied") is applied and row.get("reason") == reason,
+                        f"replay outcome for {action_id} was {row}")
+        else:
+            require(fingerprint == baseline,
+                    "replay produced a different tree for another arrival order")
+    print(f"replay order independence held across {len(orders)} arrival orders", flush=True)
+
+
 def folder_tree(list_folder, database):
     def walk(parent):
         args = ["folder", "list", "--db", database]
@@ -851,58 +976,6 @@ def check_manifest(*, stop=True, exercise=False):
                                 "crossed moves did not leave both devices with the same tree")
             print("two devices replayed crossed moves and showed the same tree", flush=True)
             print("shared tree: " + json.dumps(shared, sort_keys=True), flush=True)
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "late-parent", "--kind", "folder",
-                "--parent", "", "--name", "Late", "--id", "99991231T235959000010Z-lateparent",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "early-child", "--kind", "folder",
-                "--parent", "late-parent", "--name", "Early", "--id", "99991231T235959000009Z-early",
-            ])
-            children = app_json(lastdb_env, [
-                "folder", "list", "--db", database, "--parent", "late-parent",
-            ])
-            child_names = [item.get("name") for item in children.get("items") or [] if isinstance(item, dict)]
-            require(child_names == ["Early"],
-                    "a child whose action id sorts before its parent was dropped from the tree")
-            print("child kept when its action id sorts before its parent", flush=True)
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "stay-root", "--kind", "folder",
-                "--parent", "", "--name", "Stay", "--id", "99991231T235959000020Z-stay",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "move", "--item", "stay-root", "--kind", "folder",
-                "--parent", "", "--new-parent", "later-box",
-                "--id", "99991231T235959000021Z-intobox",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "move", "--item", "stay-root", "--kind", "folder",
-                "--parent", "", "--new-parent", "",
-                "--id", "99991231T235959000022Z-toroot",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "later-box", "--kind", "folder",
-                "--parent", "", "--name", "Box", "--id", "99991231T235959000023Z-box",
-            ])
-            roots = app_json(lastdb_env, ["folder", "list", "--db", database])
-            root_names = [item.get("name") for item in roots.get("items") or [] if isinstance(item, dict)]
-            boxed = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", "later-box"])
-            boxed_names = [item.get("name") for item in boxed.get("items") or [] if isinstance(item, dict)]
-            require("Stay" in root_names and "Stay" not in boxed_names,
-                    "a deferred move overwrote a later move after its parent appeared")
-            activity = app_json(lastdb_env, ["activity", "list", "--db", database])
-            events = {row.get("action_id"): row for row in activity.get("activity") or []
-                      if isinstance(row, dict)}
-            deferred_move = events.get("99991231T235959000021Z-intobox") or {}
-            require(deferred_move.get("applied") is False and deferred_move.get("reason") == "superseded",
-                    "the deferred move was not recorded as superseded")
-            print("later move kept when an earlier move waited for its parent", flush=True)
             skewed = []
             for index in range(12):
                 created = app_json(lastdb_env, [
@@ -915,83 +988,6 @@ def check_manifest(*, stop=True, exercise=False):
             require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
                     "folder creates after a future action id did not stay ordered")
             print("folder creates stayed writable after a future action id", flush=True)
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "cross-a", "--kind", "folder",
-                "--parent", "", "--name", "CrossA", "--id", "99991231T235959000040Z-crossa",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "move", "--item", "cross-a", "--kind", "folder",
-                "--parent", "", "--new-parent", "cross-b",
-                "--id", "99991231T235959000041Z-aintob",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "cross-b", "--kind", "folder",
-                "--parent", "", "--name", "CrossB", "--id", "99991231T235959000042Z-crossb",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "move", "--item", "cross-b", "--kind", "folder",
-                "--parent", "", "--new-parent", "cross-a",
-                "--id", "99991231T235959000043Z-bintoa",
-            ])
-            under_b = app_json(lastdb_env, [
-                "folder", "list", "--db", database, "--parent", "cross-b",
-            ])
-            under_b_names = [item.get("name") for item in under_b.get("items") or []
-                             if isinstance(item, dict)]
-            roots_after = app_json(lastdb_env, ["folder", "list", "--db", database])
-            root_after = [item.get("name") for item in roots_after.get("items") or []
-                          if isinstance(item, dict)]
-            require(under_b_names == ["CrossA"] and "CrossB" in root_after and "CrossA" not in root_after,
-                    "a held move lost to a later crossed move")
-            activity = app_json(lastdb_env, ["activity", "list", "--db", database])
-            events = {row.get("action_id"): row for row in activity.get("activity") or []
-                      if isinstance(row, dict)}
-            later_cross = events.get("99991231T235959000043Z-bintoa") or {}
-            earlier_cross = events.get("99991231T235959000041Z-aintob") or {}
-            require(earlier_cross.get("applied") is True and later_cross.get("applied") is False
-                    and later_cross.get("reason") == "loop",
-                    "the later crossed move was not the move left undone")
-            print("held move kept ahead of a later crossed move", flush=True)
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "named-a", "--kind", "folder",
-                "--parent", "", "--name", "NamedA", "--id", "99991231T235959000050Z-nameda",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "move", "--item", "named-a", "--kind", "folder",
-                "--parent", "", "--new-parent", "named-b",
-                "--id", "99991231T235959000051Z-into-namedb",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "rename", "--item", "named-a", "--kind", "folder",
-                "--name", "RenamedA",
-                "--id", "99991231T235959000052Z-renamea",
-            ])
-            app_json(lastdb_env, [
-                "action", "write", "--db", database, "--drive", drive,
-                "--action", "create_folder", "--item", "named-b", "--kind", "folder",
-                "--parent", "", "--name", "NamedB", "--id", "99991231T235959000053Z-namedb",
-            ])
-            under_named = app_json(lastdb_env, [
-                "folder", "list", "--db", database, "--parent", "named-b",
-            ])
-            under_named_names = [item.get("name") for item in under_named.get("items") or []
-                                 if isinstance(item, dict)]
-            require(under_named_names == ["RenamedA"],
-                    "a rename cancelled a held move into a folder created later")
-            activity = app_json(lastdb_env, ["activity", "list", "--db", database])
-            events = {row.get("action_id"): row for row in activity.get("activity") or []
-                      if isinstance(row, dict)}
-            held_named = events.get("99991231T235959000051Z-into-namedb") or {}
-            require(held_named.get("applied") is True,
-                    "the held move was not applied after the folder was renamed")
-            print("rename kept a held move into a folder created later", flush=True)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
@@ -1023,6 +1019,7 @@ def main():
     if args:
         raise ProofError("run --static, --manifest, or no flag for the drive proof")
     compile_sources()
+    prove_replay_order_independence()
     check_manifest(exercise=True)
     return 0
 
