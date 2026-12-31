@@ -88,6 +88,13 @@ def find_drive(client, name):
     return None
 
 
+def database_exists(client, ident):
+    for row in client.databases_list().get("databases") or []:
+        if isinstance(row, dict) and row.get("id") == ident:
+            return True
+    return False
+
+
 def show_setting(client):
     setting = read_setting(client)
     drive = setting["drive"] if setting["enabled"] else None
@@ -101,13 +108,18 @@ def show_setting(client):
 
 def turn_on(client):
     name = DRIVE_NAME
-    database = find_drive(client, name)
-    if database is None:
+    saved = read_setting(client).get("drive")
+    if isinstance(saved, str) and saved:
+        if not database_exists(client, saved):
+            raise AppError("the saved LastDrive database is missing")
+        database = saved
+        schemas = declare_drive_schemas(client, database)
+    else:
+        if find_drive(client, name) is not None:
+            raise AppError("a database named lastdrive already exists")
         created = create_drive(client, name)
         database = created["database"]
         schemas = created["schemas"]
-    else:
-        schemas = declare_drive_schemas(client, database)
     write_setting(client, enabled=True, drive=database, name=name)
     return {
         "enabled": True,
