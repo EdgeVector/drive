@@ -357,7 +357,7 @@ def _next_contents_id(client, database, drive, item=None):
 
 
 def add_file(client, database, *, path, parent_id="", name=None):
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, _actions = load_tree(client, database)
     _require_attach(client, database)
     source = Path(path)
     if not source.is_file():
@@ -403,7 +403,7 @@ def replace_file(client, database, *, file_id, path, version=None):
     given. That base is stored on the action so concurrent replaces from the
     same base resolve to one winner and deterministic conflict copies.
     """
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, actions = load_tree(client, database)
     _require_attach(client, database)
     file_id = require_name(file_id, "file id")
     node = items.get(file_id)
@@ -412,7 +412,8 @@ def replace_file(client, database, *, file_id, path, version=None):
     source = Path(path)
     if not source.is_file():
         raise AppError("name a local file with --path")
-    published = _published_for_file(client, database, drive, file_id, node=node)
+    published = _published_for_file(
+        client, database, drive, file_id, node=node, actions=actions)
     if not published:
         raise AppError("no version for that file")
     if version is None:
@@ -453,7 +454,7 @@ def replace_file(client, database, *, file_id, path, version=None):
 
 
 def list_files(client, database, *, parent_id=""):
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, actions = load_tree(client, database)
     parent_id = parent_id if isinstance(parent_id, str) else ""
     if parent_id:
         parent = items.get(parent_id)
@@ -468,7 +469,8 @@ def list_files(client, database, *, parent_id=""):
                 "name": node["name"],
                 "parent_id": node["parent_id"],
             })
-    attach_thumbnails(client, database, children, drive=drive, items=items)
+    attach_thumbnails(
+        client, database, children, drive=drive, items=items, actions=actions)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
@@ -641,8 +643,9 @@ def _birth_version(client, database, source_id, version_id):
     return None
 
 
-def _published_for_file(client, database, drive, file_id, node=None):
-    actions = list_actions(client, database, drive)
+def _published_for_file(client, database, drive, file_id, node=None, actions=None):
+    if actions is None:
+        actions = list_actions(client, database, drive)
     rows = client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False)
     own = published_versions(rows, actions, file_id)
     if not isinstance(node, dict):
@@ -661,12 +664,13 @@ def _published_for_file(client, database, drive, file_id, node=None):
 
 
 def list_versions(client, database, *, file_id):
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, actions = load_tree(client, database)
     file_id = require_name(file_id, "file id")
     node = items.get(file_id)
     if node is None or node["kind"] != "file" or not _visible(items, node):
         raise AppError("no file at that id")
-    versions = _published_for_file(client, database, drive, file_id, node=node)
+    versions = _published_for_file(
+        client, database, drive, file_id, node=node, actions=actions)
     if not versions:
         raise AppError("no version for that file")
     return {
@@ -683,21 +687,25 @@ def list_versions(client, database, *, file_id):
     }
 
 
-def attach_thumbnails(client, database, children, *, drive=None, items=None):
+def attach_thumbnails(client, database, children, *, drive=None, items=None, actions=None):
     """Add each file's current published thumbnail. Does not read the attached file."""
     if drive is None:
         drive = database
+    if actions is None:
+        actions = list_actions(client, database, drive)
     for child in children:
         if child.get("kind") != "file":
             continue
         node = items.get(child["id"]) if isinstance(items, dict) else None
-        versions = _published_for_file(client, database, drive, child["id"], node=node)
+        versions = _published_for_file(
+            client, database, drive, child["id"], node=node, actions=actions)
         row = versions[-1]["row"] if versions else None
         child["thumbnail"] = thumbnail_view(row.get("inline_file") if isinstance(row, dict) else None)
 
 
-def _version_record(client, database, drive, item_id, version_id=None, *, file=False, node=None):
-    versions = _published_for_file(client, database, drive, item_id, node=node)
+def _version_record(client, database, drive, item_id, version_id=None, *, file=False, node=None, actions=None):
+    versions = _published_for_file(
+        client, database, drive, item_id, node=node, actions=actions)
     if not versions:
         raise AppError("no version for that file")
     if version_id is None:
@@ -729,7 +737,7 @@ def _placed_path(marker):
 
 
 def _copy_version(client, database, *, file_id, out, version_id=None):
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, actions = load_tree(client, database)
     file_id = require_name(file_id, "file id")
     node = items.get(file_id)
     if node is None or node["kind"] != "file" or not _visible(items, node):
@@ -737,7 +745,7 @@ def _copy_version(client, database, *, file_id, out, version_id=None):
     if version_id is not None:
         version_id = require_name(version_id, "version id")
     version, row, _storage = _version_record(
-        client, database, drive, file_id, version_id, file=True, node=node)
+        client, database, drive, file_id, version_id, file=True, node=node, actions=actions)
     fields = row.get("record") if isinstance(row.get("record"), dict) else None
     if not isinstance(fields, dict):
         raise AppError("LastDB returned an invalid FileVersion")
