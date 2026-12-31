@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import secrets
 
-from drive import DRIVE_SCHEMA, action_id, require_name, write_action
+from drive import DRIVE_SCHEMA, require_name, write_action
 from errors import AppError
 
 
@@ -63,94 +63,126 @@ def _parent_chain_hits(items, start, target):
     return False
 
 
-def replay(actions):
-    """Apply actions in action-id order. Return items and the activity log."""
-    items = {}
-    activity = []
-    for entry in actions:
-        record = entry["record"]
-        kind = _text(record, "action")
-        item_id = _text(record, "item_id")
-        event = {
-            "action_id": entry["action_id"],
-            "action": kind,
-            "item_id": item_id,
-            "applied": False,
-            "reason": "",
+def _apply(items, entry):
+    record = entry["record"]
+    kind = _text(record, "action")
+    item_id = _text(record, "item_id")
+    event = {
+        "action_id": entry["action_id"],
+        "action": kind,
+        "item_id": item_id,
+        "applied": False,
+        "reason": "",
+    }
+    if not item_id or kind not in (
+        "create_folder", "add_file", "rename", "move",
+        "replace_contents", "trash", "restore", "delete_forever",
+    ):
+        event["reason"] = "ignored"
+        return event
+    if kind in ("create_folder", "add_file"):
+        if item_id in items:
+            event["reason"] = "already exists"
+            return event
+        parent_id = _text(record, "parent_id")
+        if parent_id and (parent_id not in items or items[parent_id]["kind"] != "folder"
+                          or items[parent_id]["trashed"]):
+            event["reason"] = "missing parent"
+            return event
+        items[item_id] = {
+            "id": item_id,
+            "kind": "folder" if kind == "create_folder" else "file",
+            "name": _text(record, "name"),
+            "parent_id": parent_id,
+            "trashed": False,
         }
-        if not item_id or kind not in (
-            "create_folder", "add_file", "rename", "move",
-            "replace_contents", "trash", "restore", "delete_forever",
-        ):
-            event["reason"] = "ignored"
-            activity.append(event)
-            continue
-        if kind in ("create_folder", "add_file"):
-            if item_id in items:
-                event["reason"] = "already exists"
-                activity.append(event)
-                continue
-            parent_id = _text(record, "parent_id")
-            if parent_id and (parent_id not in items or items[parent_id]["kind"] != "folder"
-                              or items[parent_id]["trashed"]):
-                event["reason"] = "missing parent"
-                activity.append(event)
-                continue
-            items[item_id] = {
-                "id": item_id,
-                "kind": "folder" if kind == "create_folder" else "file",
-                "name": _text(record, "name"),
-                "parent_id": parent_id,
-                "trashed": False,
-            }
-            event["applied"] = True
-        elif kind == "rename":
-            node = items.get(item_id)
-            if node is None or node["trashed"]:
-                event["reason"] = "missing item"
-            else:
-                node["name"] = _text(record, "name")
-                event["applied"] = True
-        elif kind == "move":
-            node = items.get(item_id)
-            new_parent = _text(record, "new_parent_id")
-            if node is None or node["trashed"]:
-                event["reason"] = "missing item"
-            elif new_parent and (new_parent not in items or items[new_parent]["kind"] != "folder"
-                                 or items[new_parent]["trashed"]):
-                event["reason"] = "missing parent"
-            elif new_parent and _parent_chain_hits(items, new_parent, item_id):
-                event["reason"] = "loop"
-            else:
-                node["parent_id"] = new_parent
-                event["applied"] = True
-        elif kind == "trash":
-            node = items.get(item_id)
-            if node is None:
-                event["reason"] = "missing item"
-            else:
-                node["trashed"] = True
-                event["applied"] = True
-        elif kind == "restore":
-            node = items.get(item_id)
-            if node is None:
-                event["reason"] = "missing item"
-            else:
-                node["trashed"] = False
-                event["applied"] = True
-        elif kind == "delete_forever":
-            if item_id not in items:
-                event["reason"] = "missing item"
-            else:
-                del items[item_id]
-                event["applied"] = True
+        event["applied"] = True
+    elif kind == "rename":
+        node = items.get(item_id)
+        if node is None or node["trashed"]:
+            event["reason"] = "missing item"
         else:
-            node = items.get(item_id)
-            if node is None:
-                event["reason"] = "missing item"
-            else:
-                event["applied"] = True
-        activity.append(event)
+            node["name"] = _text(record, "name")
+            event["applied"] = True
+    elif kind == "move":
+        node = items.get(item_id)
+        new_parent = _text(record, "new_parent_id")
+        if node is None or node["trashed"]:
+            event["reason"] = "missing item"
+        elif new_parent and (new_parent not in items or items[new_parent]["kind"] != "folder"
+                             or items[new_parent]["trashed"]):
+            event["reason"] = "missing parent"
+        elif new_parent and _parent_chain_hits(items, new_parent, item_id):
+            event["reason"] = "loop"
+        else:
+            node["parent_id"] = new_parent
+            event["applied"] = True
+    elif kind == "trash":
+        node = items.get(item_id)
+        if node is None:
+            event["reason"] = "missing item"
+        else:
+            node["trashed"] = True
+            event["applied"] = True
+    elif kind == "restore":
+        node = items.get(item_id)
+        if node is None:
+            event["reason"] = "missing item"
+        else:
+            node["trashed"] = False
+            event["applied"] = True
+    elif kind == "delete_forever":
+        if item_id not in items:
+            event["reason"] = "missing item"
+        else:
+            del items[item_id]
+            event["applied"] = True
+    else:
+        node = items.get(item_id)
+        if node is None:
+            event["reason"] = "missing item"
+        else:
+            event["applied"] = True
+    return event
+
+
+def replay(actions):
+    """Apply actions in action-id order. Return items and the activity log.
+
+    A create, rename, or move whose item or parent is created by a later
+    action id is held and applied once that prerequisite exists. A held
+    action is not applied when a later action on the same item already
+    applied, so action-id order still decides the result.
+    """
+    items = {}
+    outcomes = {}
+    applied_for_item = {}
+    pending = list(actions)
+    while pending:
+        deferred = []
+        progressed = False
+        for entry in pending:
+            item_id = _text(entry["record"], "item_id")
+            event = _apply(items, entry)
+            missing = event["reason"] in ("missing parent", "missing item") and not event["applied"]
+            later = any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
+            if missing and not later:
+                deferred.append(entry)
+                continue
+            if missing and later:
+                event["reason"] = "superseded"
+            outcomes[entry["action_id"]] = event
+            if event["applied"]:
+                applied_for_item.setdefault(item_id, []).append(entry["action_id"])
+            progressed = True
+        if not deferred:
+            break
+        if not progressed:
+            for entry in deferred:
+                outcomes[entry["action_id"]] = _apply(items, entry)
+            break
+        pending = deferred
+    activity = [outcomes[entry["action_id"]] for entry in actions]
     return items, activity
 
 
@@ -193,7 +225,7 @@ def create_folder(client, database, *, name, parent_id=""):
     item_id = folder_id()
     written = write_action(
         client, database, drive=drive, action="create_folder", item_id=item_id,
-        item_kind="folder", parent_id=parent_id, name=name, action_key=action_id())
+        item_kind="folder", parent_id=parent_id, name=name)
     return {
         "database": database,
         "drive": drive,

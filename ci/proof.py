@@ -851,6 +851,23 @@ def check_manifest(*, stop=True, exercise=False):
                                 "crossed moves did not leave both devices with the same tree")
             print("two devices replayed crossed moves and showed the same tree", flush=True)
             print("shared tree: " + json.dumps(shared, sort_keys=True), flush=True)
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "late-parent", "--kind", "folder",
+                "--parent", "", "--name", "Late", "--id", "99991231T235959000010Z-lateparent",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "early-child", "--kind", "folder",
+                "--parent", "late-parent", "--name", "Early", "--id", "99991231T235959000009Z-early",
+            ])
+            children = app_json(lastdb_env, [
+                "folder", "list", "--db", database, "--parent", "late-parent",
+            ])
+            child_names = [item.get("name") for item in children.get("items") or [] if isinstance(item, dict)]
+            require(child_names == ["Early"],
+                    "a child whose action id sorts before its parent was dropped from the tree")
+            print("child kept when its action id sorts before its parent", flush=True)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")

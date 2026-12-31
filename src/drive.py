@@ -51,10 +51,29 @@ def require_name(value, label):
     return value
 
 
-def action_id():
-    """A time-ordered action id: UTC timestamp, then a random suffix."""
+def action_id(after=""):
+    """A time-ordered action id: UTC timestamp, then a random suffix.
+
+    `after` is the latest action id this device has already seen. A clock that
+    is behind still produces an id that sorts after that action.
+    """
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    return stamp + "-" + secrets.token_hex(4)
+    candidate = stamp + "-" + secrets.token_hex(4)
+    if isinstance(after, str) and after and candidate <= after:
+        candidate = after + "-" + secrets.token_hex(4)
+        if len(candidate) > 128:
+            raise AppError("action id is too long")
+    return candidate
+
+
+def latest_action_id(client, database, drive):
+    latest = ""
+    for row in client.read_range(database, DRIVE_SCHEMA, drive):
+        key = row.get("key") if isinstance(row, dict) and isinstance(row.get("key"), dict) else {}
+        action_key = key.get("range")
+        if isinstance(action_key, str) and action_key > latest:
+            latest = action_key
+    return latest
 
 
 def declare_drive_schemas(client, database):
@@ -105,7 +124,7 @@ def write_action(client, database, *, drive, action, item_id, item_kind, parent_
         raise AppError("parent id is a string")
     name = name if isinstance(name, str) else ""
     new_parent_id = new_parent_id if isinstance(new_parent_id, str) else ""
-    key = action_key or action_id()
+    key = action_key or action_id(latest_action_id(client, database, drive))
     key = require_name(key, "action id with --id")
     record = {
         "action": action,
