@@ -1,6 +1,6 @@
 """Create a drive database and write or read one DriveAction.
 
-M0-3 proves this path on a disposable local node. Finding the same personal
+M0-4 turns LastDrive on before this path runs. Finding the same personal
 drive again after a restart is M1-1. Replaying actions into a folder tree is
 M1-2.
 """
@@ -56,13 +56,7 @@ def action_id():
     return stamp + "-" + secrets.token_hex(4)
 
 
-def create_drive(client, name):
-    name = require_name(name, "drive database with --name")
-    created = client.database_create(name)
-    row = created.get("database") if isinstance(created, dict) else None
-    if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
-        raise AppError("LastDB created a database with no id")
-    database = row["id"]
+def declare_drive_schemas(client, database):
     placed = []
     for schema in manifest_schemas():
         reply = client.declare_schema(database, schema)
@@ -70,9 +64,28 @@ def create_drive(client, name):
         if schema_name != schema["name"]:
             raise AppError(f"LastDB did not place {schema['name']}")
         placed.append(schema_name)
+    return placed
+
+
+def create_drive_database(client, name):
+    name = require_name(name, "drive database with --name")
+    created = client.database_create(name)
+    row = created.get("database") if isinstance(created, dict) else None
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+        raise AppError("LastDB created a database with no id")
+    return {
+        "database": row["id"],
+        "name": row.get("name") or name,
+    }
+
+
+def create_drive(client, name):
+    created = create_drive_database(client, name)
+    database = created["database"]
+    placed = declare_drive_schemas(client, database)
     return {
         "database": database,
-        "name": row.get("name") or name,
+        "name": created["name"],
         "drive": database,
         "schemas": placed,
     }

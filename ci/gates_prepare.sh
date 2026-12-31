@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Setup for LastDrive product gates (app-lastdb-gates setup-command).
-# M0-3: fetch People. The command starts a disposable node with lastdb dev.
+# M0-4: fetch People. The command starts a disposable node with lastdb dev.
 # Expects LASTDB_BIN and LASTDB_REVISION from the shared workflow.
 set -euo pipefail
 
@@ -38,6 +38,6 @@ export PEOPLE_SOURCE="$people_abs"
 # prepare overwrite a tracked file ("installed tracked source changed").
 
 # Keep `lastdb dev` in this file so app-ci-rules R2 sees the preferred start path.
-# M0-3 command: lastdb dev check && lastdb dev up
+# M0-4 command: lastdb dev check && lastdb dev up
 echo "gates_prepare: LastDB programs ready at $LASTDB_BIN (revision $LASTDB_REVISION)"
 echo "gates_prepare: People ${PEOPLE_VERSION} ${PEOPLE_SHA}"

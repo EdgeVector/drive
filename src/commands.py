@@ -2,6 +2,7 @@
 
 from drive import create_drive, show_action, write_action
 from errors import AppError
+from setting import require_on, show_setting, turn_off, turn_on
 
 
 REQUIRED_EXTENSIONS = ("databases", "changes")
@@ -36,11 +37,21 @@ def not_built(feature):
 def dispatch(client, args):
     if args.noun == "check":
         return check(client)
+    if args.noun == "setting":
+        if args.verb == "show":
+            return show_setting(client)
+        if args.verb == "on":
+            return turn_on(client)
+        if args.verb == "off":
+            return turn_off(client)
+        raise AppError("unknown command")
     if args.noun == "drive":
+        require_on(client)
         if args.verb == "create":
             return create_drive(client, args.name)
         raise AppError("unknown command")
     if args.noun == "action":
+        require_on(client)
         if args.verb == "write":
             return write_action(
                 client, args.db, drive=args.drive, action=args.drive_action,
@@ -49,6 +60,7 @@ def dispatch(client, args):
         if args.verb == "show":
             return show_action(client, args.db, drive=args.drive, action_key=args.id)
         raise AppError("unknown command")
+    require_on(client)
     database_name(args.db)
     if args.noun == "folder":
         return not_built("folder " + args.verb)
