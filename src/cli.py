@@ -121,7 +121,7 @@ def parser():
         dest="verb", required=True, metavar="VERB")
     share_create = share.add_parser(
         "create", parents=[shared],
-        help="Create one shared folder database through People")
+        help="Create one shared folder and place it in My Drive")
     share_create.add_argument("--name", required=True, help="Shared folder and database name")
 
     return command

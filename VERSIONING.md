@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.18 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.19 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -45,10 +45,14 @@ item. Purging a folder also removes every descendant still under it and those
 files' version records. Trash keeps items until they are deleted forever.
 `lastdrive share create --name NAME` asks People to create one shared database
 per shared folder (`people db create NAME --app lastdrive`), places LastDrive
-schemas there, and writes one root `create_folder` named NAME. It grants
-nobody. The personal drive is unchanged, and FolderLink waits for a later
-release. The app is experimental. Increment the minor version on an
-incompatible change and the patch version on a compatible fix.
+schemas there, writes one root `create_folder` named NAME in that database,
+and places a FolderLink folder of the same name at the personal drive root.
+`lastdrive folder list` on the personal drive shows that folder, and listing
+it follows the FolderLink and shows the shared database root. Creating,
+adding, or moving an item into that FolderLink folder is refused; open the
+shared database with `--db NAME` and write there. It grants nobody. Existing
+personal folders stay unchanged. The app is experimental. Increment the minor
+version on an incompatible change and the patch version on a compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
 keys. DriveAction is HashRange: drive, then a time-ordered action id.

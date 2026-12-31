@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Product gate command for app-lastdb-gates (LastDB already on PATH).
-# M2-1: static checks, the disposable-node M1 story on two devices, then one
+# M2-2: static checks, the disposable-node M1 story on two devices, then one
 # shared folder through People: LastDrive stays off until it is turned on,
 # creates one personal drive, writes one action, finds that same drive after a
 # restart, rebuilds the folder tree, pairs a second local device, replays
 # crossed moves, round-trips files, lists thumbnails, lists three versions,
 # keeps both offline edits, trashes, restores, deletes forever, opens text,
 # images and PDFs after listings appear without downloading, requires the same
-# tree on both devices, asks People to create one shared database and writes
-# the first root folder there without changing the personal drive.
+# tree on both devices, asks People to create one shared database, writes the
+# first root folder there, and shows a FolderLink for it in My Drive on both
+# devices.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

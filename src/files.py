@@ -371,6 +371,8 @@ def add_file(client, database, *, path, parent_id="", name=None):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from links import refuse_linked_parent
+        refuse_linked_parent(client, database, parent_id)
     stored_name = require_name(name if isinstance(name, str) and name else source.name,
                                "file name with --name")
     item = file_id()
@@ -464,6 +466,17 @@ def list_files(client, database, *, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from links import folder_link
+        link = folder_link(client, database, parent_id)
+        if link is not None:
+            linked = list_files(client, link["database_id"], parent_id="")
+            return {
+                "database": database,
+                "drive": drive,
+                "parent_id": parent_id,
+                "linked_database": link["database_id"],
+                "items": linked.get("items") or [],
+            }
     children = []
     for node in items.values():
         if node["kind"] == "file" and shown_parent(node) == parent_id and _visible(items, node):

@@ -367,6 +367,8 @@ def create_folder(client, database, *, name, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from links import refuse_linked_parent
+        refuse_linked_parent(client, database, parent_id)
     item_id = folder_id()
     written = write_action(
         client, database, drive=drive, action="create_folder", item_id=item_id,
@@ -384,6 +386,18 @@ def create_folder(client, database, *, name, parent_id=""):
     }
 
 
+def _annotate_links(client, database, children):
+    from links import folder_link
+    for item in children:
+        if item.get("kind") != "folder":
+            continue
+        link = folder_link(client, database, item["id"])
+        if link is None:
+            continue
+        item["database_id"] = link["database_id"]
+        item["shared"] = True
+
+
 def list_folder(client, database, *, parent_id=""):
     database, drive, items, _activity, actions = load_tree(client, database)
     parent_id = parent_id if isinstance(parent_id, str) else ""
@@ -391,6 +405,17 @@ def list_folder(client, database, *, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from links import folder_link
+        link = folder_link(client, database, parent_id)
+        if link is not None:
+            linked = list_folder(client, link["database_id"], parent_id="")
+            return {
+                "database": database,
+                "drive": drive,
+                "parent_id": parent_id,
+                "linked_database": link["database_id"],
+                "items": linked.get("items") or [],
+            }
     children = []
     for node in items.values():
         if shown_parent(node) == parent_id and _visible(items, node):
@@ -400,6 +425,7 @@ def list_folder(client, database, *, parent_id=""):
                 "name": node["name"],
                 "parent_id": shown_parent(node),
             })
+    _annotate_links(client, database, children)
     from files import attach_thumbnails
     attach_thumbnails(
         client, database, children, drive=drive, items=items, actions=actions)
