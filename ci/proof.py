@@ -726,6 +726,18 @@ def prove_folder_thumbnails(lastdb_env, database):
     notes_thumb = _require_thumbnail(rows["notes.bin"], "binary thumbnail")
     require(notes_thumb.startswith(b"\x89PNG\r\n\x1a\n"), "the binary thumbnail is not a PNG preview")
     require(len(notes_thumb) < 70000, "the binary thumbnail is not smaller than the file")
+    sentinel = folder / "sentinel.bin"
+    sentinel.write_bytes(b"keep")
+    escaped = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(folder / "small.png"),
+        "--parent", parent, "--name", str(sentinel),
+    ])
+    escaped_item = escaped.get("file") if isinstance(escaped.get("file"), dict) else {}
+    require(escaped_item.get("name") == str(sentinel),
+            "file add did not keep the display name")
+    require(sentinel.read_bytes() == b"keep",
+            "a display name escaped the thumbnail directory")
+    _require_thumbnail(escaped_item, "thumbnail for a path-shaped display name")
     out = folder / "out-large.png"
     got = app_json(lastdb_env, [
         "file", "get", added["large.png"]["id"], "--db", database, "--out", str(out),

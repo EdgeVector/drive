@@ -167,12 +167,14 @@ def _decode_png(payload):
     if not saw_end or width is None or not idat:
         return None
     channels = 3 if color == 2 else 4
+    stride = width * channels
+    expected = (stride + 1) * height
     try:
-        raw = zlib.decompress(bytes(idat))
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(bytes(idat), expected + 1)
     except zlib.error:
         return None
-    stride = width * channels
-    if len(raw) != (stride + 1) * height:
+    if len(raw) != expected or inflater.unconsumed_tail or not inflater.eof:
         return None
     rgba = bytearray(width * height * 4)
     previous = bytearray(stride)

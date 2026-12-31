@@ -96,12 +96,13 @@ def _private_snapshot(source, *, item, version):
     return folder, target
 
 
-def _thumbnail_path(item, version, thumb_name):
+def _thumbnail_path(item, version):
+    """A fixed local basename. The display name is metadata only."""
     folder = _app_data() / "thumbnails" / item / version
     if folder.exists():
         raise AppError("a file thumbnail already exists")
     folder.mkdir(parents=True, exist_ok=False)
-    return folder, folder / thumb_name
+    return folder, folder / "bytes"
 
 
 def _version_row(client, database, item, version):
@@ -144,7 +145,7 @@ def add_file(client, database, *, path, parent_id="", name=None):
             raise AppError(str(error)) from error
         if not thumb_bytes or len(thumb_bytes) > THUMB_LIMIT:
             raise AppError("a thumbnail may be at most 65536 bytes")
-        thumb_folder, thumb_path = _thumbnail_path(item, version, thumb_name)
+        thumb_folder, thumb_path = _thumbnail_path(item, version)
         thumb_path.write_bytes(thumb_bytes)
         thumb_hash = hashlib.sha256(thumb_bytes).hexdigest()
         client.write(database, [{
