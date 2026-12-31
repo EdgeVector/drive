@@ -52,7 +52,7 @@ def parser():
     folder_create.add_argument("--db", required=True, help="Drive database name or id")
     folder_create.add_argument("--name", required=True, help="Folder name")
     folder_create.add_argument("--parent", help="Parent folder id. Omit for the drive root")
-    folder_list = folder.add_parser("list", parents=[shared], help="List folders in a parent")
+    folder_list = folder.add_parser("list", parents=[shared], help="List a folder, with file thumbnails")
     folder_list.add_argument("--db", required=True, help="Drive database name or id")
     folder_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")
 
@@ -72,7 +72,7 @@ def parser():
     file_get.add_argument("file_id", help="File id")
     file_get.add_argument("--db", required=True, help="Drive database name or id")
     file_get.add_argument("--out", required=True, help="Where to write the bytes")
-    file_list = file_cmd.add_parser("list", parents=[shared], help="List files in a parent")
+    file_list = file_cmd.add_parser("list", parents=[shared], help="List files in a parent, with thumbnails")
     file_list.add_argument("--db", required=True, help="Drive database name or id")
     file_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")
 

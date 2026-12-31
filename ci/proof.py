@@ -12,8 +12,9 @@ replays the same actions including crossed moves, and checks that both
 devices show the same tree. It also replays one fixed set of conflicting
 actions in several arrival orders and requires the same tree every time,
 round-trips synthetic files of several sizes and types, refuses a file one
-byte over the 33554403-byte limit, and shows that mutating the source after
-add leaves the stored SHA-256 matched to the downloaded bytes.
+byte over the 33554403-byte limit, shows that mutating the source after add
+leaves the stored SHA-256 matched to the downloaded bytes, and shows that a
+folder listing returns thumbnails without downloading the full files.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -581,6 +582,9 @@ def prove_file_round_trip(lastdb_env, database):
     names = [row.get("name") for row in listed.get("items") or [] if isinstance(row, dict)]
     require(set(names) >= {name for name, _payload, _media in samples},
             "file list did not show the files that were added")
+    for row in listed.get("items") or []:
+        if isinstance(row, dict) and row.get("name") in {name for name, _payload, _media in samples}:
+            _require_thumbnail(row, f"file list thumbnail for {row.get('name')}")
     edge = folder / "limit.bin"
     with edge.open("wb") as handle:
         handle.truncate(FILE_LIMIT)
@@ -629,11 +633,106 @@ def prove_file_round_trip(lastdb_env, database):
             "stored SHA-256 did not match the downloaded bytes after the source changed")
     require(muted_got.get("sha256") != hashlib.sha256(second).hexdigest(),
             "download followed the rewritten source instead of the snapshot")
+    muted_thumb = muted_item.get("thumbnail") if isinstance(muted_item.get("thumbnail"), dict) else {}
+    listed_after = app_json(lastdb_env, ["file", "list", "--db", database])
+    listed_mutable = next((row for row in listed_after.get("items") or []
+                           if isinstance(row, dict) and row.get("id") == muted_item.get("id")), None)
+    require(isinstance(listed_mutable, dict), "file list lost the rewritten source file")
+    listed_thumb = _require_thumbnail(listed_mutable, "thumbnail after source rewrite")
+    require(isinstance(muted_thumb.get("sha256"), str)
+            and listed_mutable.get("thumbnail", {}).get("sha256") == muted_thumb.get("sha256"),
+            "thumbnail changed after the source was rewritten")
+    require(listed_thumb != second, "thumbnail followed the rewritten source")
     added.append(muted_item.get("id"))
     total += len(first)
     print(f"file round trip checked {len(added)} files totaling {total} bytes", flush=True)
     print(f"attached files measured: {len(added)} files, {total} bytes", flush=True)
     print("stored SHA-256 matched downloaded bytes after source rewrite", flush=True)
+
+
+def _png_chunk(tag, data):
+    import zlib
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return len(data).to_bytes(4, "big") + tag + data + crc.to_bytes(4, "big")
+
+
+def _synthetic_png(width, height, seed, *, compress):
+    """A real 8-bit RGB PNG. compress=0 keeps a large image over 64 KiB."""
+    import zlib
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            raw.extend(((x * 17 + seed) & 255, (y * 13 + seed) & 255, (x * y + seed) & 255))
+    ihdr = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes((8, 2, 0, 0, 0))
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(bytes(raw), compress))
+            + _png_chunk(b"IEND", b""))
+
+
+def _require_thumbnail(row, label):
+    import base64
+    import hashlib
+    thumb = row.get("thumbnail") if isinstance(row, dict) else None
+    require(isinstance(thumb, dict), f"{label} is missing")
+    size = thumb.get("size")
+    digest = thumb.get("sha256")
+    data = thumb.get("data")
+    require(isinstance(size, int) and 0 < size <= 65536, f"{label} is not within 65536 bytes")
+    require(isinstance(digest, str) and len(digest) == 64, f"{label} has no SHA-256")
+    require(isinstance(data, str) and data, f"{label} has no bytes")
+    raw = base64.b64decode(data, validate=True)
+    require(len(raw) == size and hashlib.sha256(raw).hexdigest() == digest,
+            f"{label} bytes do not match the stored SHA-256")
+    return raw
+
+
+def prove_folder_thumbnails(lastdb_env, database):
+    """Folder listing shows thumbnails and does not download the full files."""
+    import json
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-thumbs"
+    folder.mkdir(parents=True, exist_ok=True)
+    created = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "Photos",
+    ])
+    parent = (created.get("folder") or {}).get("id")
+    require(isinstance(parent, str) and parent, "thumbnail folder create did not return an id")
+    small = _synthetic_png(24, 24, 3, compress=9)
+    large = _synthetic_png(220, 220, 9, compress=0)
+    require(len(small) <= 65536, "the small proof image is larger than 64 KiB")
+    require(len(large) > 65536, "the large proof image is not larger than 64 KiB")
+    samples = [("small.png", small), ("large.png", large), ("notes.bin", b"N" * 70000)]
+    added = {}
+    for name, payload in samples:
+        source = folder / name
+        source.write_bytes(payload)
+        body = app_json(lastdb_env, [
+            "file", "add", "--db", database, "--path", str(source),
+            "--parent", parent, "--name", name,
+        ])
+        item = body.get("file") if isinstance(body.get("file"), dict) else {}
+        require(isinstance(item.get("id"), str) and item.get("id"), f"file add did not return an id for {name}")
+        added[name] = item
+    listed = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", parent])
+    rows = {row.get("name"): row for row in listed.get("items") or [] if isinstance(row, dict)}
+    require(set(rows) == set(added), "folder list did not show the files that were added")
+    listing = json.dumps(listed, sort_keys=True)
+    require(len(listing) < len(large), "folder list grew as large as the full image")
+    small_thumb = _require_thumbnail(rows["small.png"], "small image thumbnail")
+    require(small_thumb == small, "a small image thumbnail did not match the image bytes")
+    large_thumb = _require_thumbnail(rows["large.png"], "large image thumbnail")
+    require(large_thumb.startswith(b"\x89PNG\r\n\x1a\n"), "the large image thumbnail is not a PNG")
+    require(len(large_thumb) < len(large), "the large image thumbnail is not smaller than the file")
+    notes_thumb = _require_thumbnail(rows["notes.bin"], "binary thumbnail")
+    require(notes_thumb.startswith(b"\x89PNG\r\n\x1a\n"), "the binary thumbnail is not a PNG preview")
+    require(len(notes_thumb) < 70000, "the binary thumbnail is not smaller than the file")
+    out = folder / "out-large.png"
+    got = app_json(lastdb_env, [
+        "file", "get", added["large.png"]["id"], "--db", database, "--out", str(out),
+    ])
+    require(out.read_bytes() == large and got.get("size") == len(large),
+            "downloading the large image after the listing did not match")
+    print("folder listing showed thumbnails without downloading the full files", flush=True)
 
 
 def prove_replay_order_independence():
@@ -1123,6 +1222,7 @@ def check_manifest(*, stop=True, exercise=False):
                     "folder creates after a future action id did not stay ordered")
             print("folder creates stayed writable after a future action id", flush=True)
             prove_file_round_trip(lastdb_env, database)
+            prove_folder_thumbnails(lastdb_env, database)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
