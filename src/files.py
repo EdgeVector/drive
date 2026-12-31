@@ -28,7 +28,7 @@ import secrets
 import shutil
 from pathlib import Path
 
-from drive import FILE_SCHEMA, action_id, latest_action_id, prepare_action, require_name
+from drive import FILE_SCHEMA, _stamp_text, action_id, latest_action_id, prepare_action, require_name
 from errors import AppError
 from thumbnail import THUMB_LIMIT, make_thumbnail
 from tree import _visible, list_actions, load_tree
@@ -415,14 +415,23 @@ def _contents_action_ids(actions, file_id):
     return set(ids), add_id
 
 
+def _legacy_initial(version_id, add_id):
+    """True when an unmatched FileVersion was written before the add_file action."""
+    version_stamp = _stamp_text(version_id)
+    add_stamp = _stamp_text(add_id)
+    if version_stamp and add_stamp and version_stamp != add_stamp:
+        return version_stamp < add_stamp
+    return version_id < add_id
+
+
 def published_versions(rows, actions, file_id):
     """Versions whose contents action is present. Arrival order does not matter.
 
     A FileVersion is published when its id matches an add_file or
     replace_contents action for this file. Older LastDrive adds used a
     different id for the FileVersion and the add_file action; that initial
-    unmatched FileVersion is kept as the legacy first version. An unmatched
-    later FileVersion is an unpublished write and is omitted.
+    unmatched FileVersion is kept only when it precedes the add action.
+    An unmatched later FileVersion is an unpublished write and is omitted.
     """
     parsed = []
     seen = set()
@@ -439,8 +448,9 @@ def published_versions(rows, actions, file_id):
     published = list(matched)
     if add_id and add_id not in matched_ids:
         unmatched = [item for item in parsed if item["version_id"] not in action_ids]
-        if unmatched:
-            published.append(unmatched[0])
+        legacy = [item for item in unmatched if _legacy_initial(item["version_id"], add_id)]
+        if legacy:
+            published.append(legacy[0])
     published.sort(key=lambda item: item["version_id"])
     return [{
         "version_id": item["version_id"],

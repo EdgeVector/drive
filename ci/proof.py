@@ -925,6 +925,14 @@ def prove_version_order_independence():
     legacy = published_versions(legacy_rows, legacy_actions, "d-proof")
     require([item["version_id"] for item in legacy] == ["20260101T000000000000Z-legacy"],
             "legacy add_file FileVersion was dropped from the version list")
+    partial_rows = [row("20260101T000000000200Z-replace", 4, "8" * 64)]
+    partial_actions = [
+        _action("20260101T000000000100Z-add", action="add_file", item_id="d-proof",
+                item_kind="file", parent_id="", name="story.txt"),
+    ]
+    partial = published_versions(partial_rows, partial_actions, "d-proof")
+    require(partial == [],
+            "an unmatched replacement newer than add_file was published as the legacy version")
     print(f"version list order independence held across {len(orders)} arrival orders", flush=True)
     print(f"published version list held across {len(published_orders) * len(action_orders)} arrival orders",
           flush=True)
