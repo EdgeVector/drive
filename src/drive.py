@@ -75,7 +75,11 @@ def _next_stamp(stamp):
 
 
 def _successor(after):
-    """A printable id that sorts after `after` and stays within 128 characters."""
+    """A printable id that sorts after `after` and stays within 128 characters.
+
+    The tail is random so two devices that observed the same id do not mint
+    the same successor.
+    """
     alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     chars = list(after)
     for index in range(len(chars) - 1, -1, -1):
@@ -83,10 +87,13 @@ def _successor(after):
         if position >= 0 and position + 1 < len(alphabet):
             chars[index] = alphabet[position + 1]
             for tail in range(index + 1, len(chars)):
-                chars[tail] = "0"
+                chars[tail] = alphabet[secrets.randbelow(len(alphabet))]
             return "".join(chars)
+    extra = "-" + secrets.token_hex(4)
+    if len(after) + len(extra) <= 128:
+        return after + extra
     if len(after) < 128:
-        return after + "0"
+        return after + alphabet[secrets.randbelow(len(alphabet))]
     raise AppError("action id is too long")
 
 

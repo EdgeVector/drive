@@ -164,9 +164,9 @@ def replay(actions):
 
     Replay rule: sort by action_id. Name and parent are separate fields; each
     keeps the write with the highest action id. A move or create whose parent
-    is missing stays pending until that parent exists, then competes by its
-    own action id. A move that would create a cycle is left undone. The same
-    action set always yields the same tree.
+    is missing, or a move that would create a cycle, stays pending until it
+    becomes valid, then competes by its own action id. The same action set
+    always yields the same tree.
     """
     ordered = sorted(actions, key=lambda entry: entry["action_id"])
     items = {}
@@ -209,7 +209,12 @@ def replay(actions):
                     if key[0] == item_id:
                         del field_write[key]
 
+    def unfinished(event):
+        return (not event["applied"]
+                and event["reason"] in ("missing parent", "missing item", "loop"))
+
     def drain_pending():
+        pending.sort(key=lambda entry: entry["action_id"])
         progressed = True
         while pending and progressed:
             progressed = False
@@ -223,14 +228,13 @@ def replay(actions):
                     progressed = True
                     continue
                 event = _apply(items, entry)
-                missing = (event["reason"] in ("missing parent", "missing item")
-                           and not event["applied"])
-                if missing:
+                if unfinished(event):
                     waiting.append(entry)
                     continue
                 remember(entry, event)
                 progressed = True
             pending[:] = waiting
+            pending.sort(key=lambda entry: entry["action_id"])
 
     for entry in ordered:
         drain_pending()
@@ -238,8 +242,7 @@ def replay(actions):
             outcomes[entry["action_id"]] = superseded_event(entry)
             continue
         event = _apply(items, entry)
-        missing = event["reason"] in ("missing parent", "missing item") and not event["applied"]
-        if missing:
+        if unfinished(event):
             pending.append(entry)
             continue
         remember(entry, event)

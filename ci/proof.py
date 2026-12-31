@@ -34,6 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from drive import action_id as mint_action_id  # noqa: E402
 from tree import replay  # noqa: E402
 
 
@@ -578,6 +579,26 @@ def prove_replay_order_independence():
                 parent_id="", name="Skew0"),
         _action("99991231T235959000061Z-skew1", action="create_folder", item_id="skew-1",
                 parent_id="", name="Skew1"),
+        _action("99991231T235959000070Z-loopc", action="create_folder", item_id="loop-c",
+                parent_id="", name="LoopC"),
+        _action("99991231T235959000071Z-loopa", action="create_folder", item_id="loop-a",
+                parent_id="loop-c", name="LoopA"),
+        _action("99991231T235959000072Z-aintob", action="move", item_id="loop-a",
+                parent_id="loop-c", new_parent_id="loop-b"),
+        _action("99991231T235959000073Z-cintoa", action="move", item_id="loop-c",
+                parent_id="", new_parent_id="loop-a"),
+        _action("99991231T235959000074Z-loopb", action="create_folder", item_id="loop-b",
+                parent_id="", name="LoopB"),
+        _action("99991231T235959000080Z-nesta", action="move", item_id="nest-a",
+                parent_id="", new_parent_id="nest-b"),
+        _action("99991231T235959000081Z-nestb", action="create_folder", item_id="nest-b",
+                parent_id="nest-c", name="NestB"),
+        _action("99991231T235959000082Z-bintoa", action="move", item_id="nest-b",
+                parent_id="nest-c", new_parent_id="nest-a"),
+        _action("99991231T235959000083Z-createa", action="create_folder", item_id="nest-a",
+                parent_id="", name="NestA"),
+        _action("99991231T235959000084Z-createc", action="create_folder", item_id="nest-c",
+                parent_id="", name="NestC"),
     ]
     expected_items = {
         "A": {"parent_id": "B", "name": "A"},
@@ -592,6 +613,12 @@ def prove_replay_order_independence():
         "named-b": {"parent_id": "", "name": "NamedB"},
         "skew-0": {"parent_id": "", "name": "Skew0"},
         "skew-1": {"parent_id": "", "name": "Skew1"},
+        "loop-a": {"parent_id": "loop-b", "name": "LoopA"},
+        "loop-b": {"parent_id": "", "name": "LoopB"},
+        "loop-c": {"parent_id": "loop-a", "name": "LoopC"},
+        "nest-a": {"parent_id": "", "name": "NestA"},
+        "nest-b": {"parent_id": "nest-a", "name": "NestB"},
+        "nest-c": {"parent_id": "", "name": "NestC"},
     }
     expected_activity = {
         "20260101T000000000003Z-movea": (True, ""),
@@ -602,6 +629,10 @@ def prove_replay_order_independence():
         "99991231T235959000043Z-bintoa": (False, "loop"),
         "99991231T235959000051Z-into-namedb": (True, ""),
         "99991231T235959000052Z-renamea": (True, ""),
+        "99991231T235959000072Z-aintob": (True, ""),
+        "99991231T235959000073Z-cintoa": (True, ""),
+        "99991231T235959000080Z-nesta": (False, "superseded"),
+        "99991231T235959000082Z-bintoa": (True, ""),
     }
     baseline = None
     orders = [list(actions)]
@@ -636,6 +667,9 @@ def prove_replay_order_independence():
         else:
             require(fingerprint == baseline,
                     "replay produced a different tree for another arrival order")
+    minted = {mint_action_id("z") for _ in range(8)}
+    require(len(minted) == 8 and all(item > "z" and len(item) <= 128 for item in minted),
+            "action ids after a shared high id were not unique and bounded")
     print(f"replay order independence held across {len(orders)} arrival orders", flush=True)
 
 
