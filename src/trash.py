@@ -11,9 +11,11 @@ Trash keeps items until the user deletes them forever. There is no automatic
 expiry.
 """
 
+import shutil
+
 from drive import FILE_SCHEMA, require_name, write_action
 from errors import AppError
-from files import conflict_item_id, conflict_losers
+from files import _app_data, conflict_item_id, conflict_losers
 from tree import in_trash, load_tree, replay, shown_parent
 
 
@@ -200,7 +202,36 @@ def _delete_absent_versions(client, database, actions, live_items):
 
     for start in range(0, len(mutations), _WRITE_LIMIT):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
+    _drop_gone_snapshots(client, database, doomed, keep, actions)
     return len(mutations), removed
+
+
+def _drop_gone_snapshots(client, database, doomed, keep, actions):
+    """Remove local snapshots for versions whose FileVersion records are gone."""
+    root = _app_data() / "file-versions"
+    targets = set(doomed)
+    source_of = {}
+    for entry in actions:
+        record = entry.get("record") if isinstance(entry, dict) else None
+        if isinstance(record, dict) and record.get("action") == "replace_contents":
+            source = record.get("item_id")
+            if isinstance(source, str) and source:
+                source_of[entry.get("action_id")] = source
+                targets.add(source)
+    for file_id in sorted(targets):
+        folder = root / file_id
+        if not folder.is_dir():
+            continue
+        kept = set(keep.get(file_id, set()))
+        present = set()
+        for row in client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False):
+            present.add(_version_key(row))
+        for child in list(folder.iterdir()):
+            if child.name in kept or child.name in present:
+                continue
+            shutil.rmtree(child, ignore_errors=True)
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
 
 
 def purge_item(client, database, *, item_id):
