@@ -61,5 +61,5 @@ commands. The schemas are DriveAction, FileVersion and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files from a private snapshot, list thumbnails, list three versions of one file, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs on the second device after listings appear without downloading, stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |
