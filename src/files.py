@@ -3,15 +3,20 @@
 A file is a FileVersion record whose attached file holds the bytes, plus an
 add_file DriveAction that places it in the tree. Until LastDB's native
 chunking lands, one file may be at most 33,554,403 bytes. Only a write grant
-can attach files. Download checks the stored size and SHA-256 before writing
-the bytes.
+can attach files. Add copies the source into a private snapshot under the app data directory,
+then hashes and attaches that snapshot so later edits of the source cannot
+change what was stored. LastDB links the attached path, so a successful add
+keeps the snapshot; a failed add removes it. Download checks the stored size
+and SHA-256 before writing the bytes.
 """
 
 from __future__ import annotations
 
 import hashlib
 import mimetypes
+import os
 import secrets
+import shutil
 from pathlib import Path
 
 from drive import FILE_SCHEMA, action_id, latest_action_id, require_name, write_action
@@ -50,14 +55,37 @@ def _require_attach(client, database):
         raise AppError("only a write grant can attach files")
 
 
+def _app_data():
+    configured = os.environ.get("LASTDB_APP_DATA")
+    if not configured:
+        raise AppError("LASTDB_APP_DATA is not set")
+    root = Path(configured)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _private_snapshot(source, *, item, version):
+    """Copy the source once under app data; hash and attach only that copy."""
+    folder = _app_data() / "file-versions" / item / version
+    if folder.exists():
+        raise AppError("a file version snapshot already exists")
+    folder.mkdir(parents=True, exist_ok=False)
+    target = folder / "bytes"
+    try:
+        shutil.copyfile(source, target)
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder, target
+
+
 def add_file(client, database, *, path, parent_id="", name=None):
     database, drive, items, _activity = load_tree(client, database)
     _require_attach(client, database)
     source = Path(path)
     if not source.is_file():
         raise AppError("name a local file with --path")
-    size = source.stat().st_size
-    if size > FILE_LIMIT:
+    if source.stat().st_size > FILE_LIMIT:
         raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
     parent_id = parent_id if isinstance(parent_id, str) else ""
     if parent_id:
@@ -66,27 +94,34 @@ def add_file(client, database, *, path, parent_id="", name=None):
             raise AppError("no folder at that parent")
     stored_name = require_name(name if isinstance(name, str) and name else source.name,
                                "file name with --name")
-    measured, digest = _digest(source)
-    if measured != size:
-        raise AppError("the local file changed while it was read")
     item = file_id()
     version = action_id(latest_action_id(client, database, drive))
-    media = _media_type(stored_name)
-    client.write(database, [{
-        "schema": FILE_SCHEMA_NAME,
-        "op": "create",
-        "key": {"hash": item, "range": version},
-        "record": {
-            "file_size_bytes": size,
-            "file_media_type": media,
-            "file_sha256": digest,
-        },
-        "file": {
-            "path": str(source.resolve()),
-            "name": stored_name,
-            "media_type": media,
-        },
-    }])
+    folder, snapshot = _private_snapshot(source, item=item, version=version)
+    try:
+        size, digest = _digest(snapshot)
+        if size > FILE_LIMIT:
+            raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
+        media = _media_type(stored_name)
+        client.write(database, [{
+            "schema": FILE_SCHEMA_NAME,
+            "op": "create",
+            "key": {"hash": item, "range": version},
+            "record": {
+                "file_size_bytes": size,
+                "file_media_type": media,
+                "file_sha256": digest,
+            },
+            "file": {
+                "path": str(snapshot),
+                "name": stored_name,
+                "media_type": media,
+            },
+        }])
+    except Exception:
+        # LastDB links the attach path; drop the unused snapshot if the version
+        # was never written. Keep it once the FileVersion exists.
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     written = write_action(
         client, database, drive=drive, action="add_file", item_id=item,
         item_kind="file", parent_id=parent_id, name=stored_name)

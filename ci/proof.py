@@ -11,8 +11,9 @@ folder tree from actions, pairs a second local device of the same person,
 replays the same actions including crossed moves, and checks that both
 devices show the same tree. It also replays one fixed set of conflicting
 actions in several arrival orders and requires the same tree every time,
-round-trips synthetic files of several sizes and types, and refuses a file
-one byte over the 33554403-byte limit.
+round-trips synthetic files of several sizes and types, refuses a file one
+byte over the 33554403-byte limit, and shows that mutating the source after
+add leaves the stored SHA-256 matched to the downloaded bytes.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -572,6 +573,8 @@ def prove_file_round_trip(lastdb_env, database):
         require(out.read_bytes() == payload, f"download of {name} did not match the bytes added")
         require(got.get("size") == len(payload) and got.get("sha256") == digest,
                 f"download of {name} did not check size and SHA-256")
+        require(got.get("sha256") == item.get("sha256"),
+                f"stored SHA-256 for {name} did not match the download")
         added.append(item.get("id"))
         total += len(payload)
     listed = app_json(lastdb_env, ["file", "list", "--db", database])
@@ -591,6 +594,8 @@ def prove_file_round_trip(lastdb_env, database):
     ])
     require(edge_out.stat().st_size == FILE_LIMIT and edge_got.get("size") == FILE_LIMIT,
             "a file of exactly 33554403 bytes did not round-trip")
+    require(edge_got.get("sha256") == edge_item.get("sha256"),
+            "stored SHA-256 for the limit file did not match the download")
     added.append(edge_item.get("id"))
     total += FILE_LIMIT
     over = folder / "over-limit.bin"
@@ -601,8 +606,34 @@ def prove_file_round_trip(lastdb_env, database):
                           "--path", str(over)], timeout=60, expect=1)
     require(str(FILE_LIMIT) in (refused.stderr or ""),
             "a file one byte over the limit was not refused")
+    # Same-length rewrite of the source after add must not change the stored bytes.
+    mutable = folder / "mutable.bin"
+    first = b"A" * 4096
+    second = b"B" * 4096
+    mutable.write_bytes(first)
+    muted = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(mutable), "--name", "mutable.bin",
+    ])
+    muted_item = muted.get("file") if isinstance(muted.get("file"), dict) else {}
+    first_digest = hashlib.sha256(first).hexdigest()
+    require(muted_item.get("sha256") == first_digest,
+            "file add did not store the SHA-256 of the snapshot")
+    mutable.write_bytes(second)
+    muted_out = folder / "out-mutable.bin"
+    muted_got = app_json(lastdb_env, [
+        "file", "get", muted_item.get("id"), "--db", database, "--out", str(muted_out),
+    ])
+    require(muted_out.read_bytes() == first,
+            "download changed after the source was rewritten")
+    require(muted_got.get("sha256") == first_digest == muted_item.get("sha256"),
+            "stored SHA-256 did not match the downloaded bytes after the source changed")
+    require(muted_got.get("sha256") != hashlib.sha256(second).hexdigest(),
+            "download followed the rewritten source instead of the snapshot")
+    added.append(muted_item.get("id"))
+    total += len(first)
     print(f"file round trip checked {len(added)} files totaling {total} bytes", flush=True)
     print(f"attached files measured: {len(added)} files, {total} bytes", flush=True)
+    print("stored SHA-256 matched downloaded bytes after source rewrite", flush=True)
 
 
 def prove_replay_order_independence():
