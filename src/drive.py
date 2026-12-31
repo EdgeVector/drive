@@ -13,11 +13,12 @@ from pathlib import Path
 import secrets
 
 from errors import AppError
-from schemas import ACTIONS, DRIVE_ACTION, QUALIFIED
+from schemas import ACTIONS, DRIVE_ACTION, FILE_VERSION, QUALIFIED
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVE_SCHEMA = "lastdrive/" + DRIVE_ACTION
+FILE_SCHEMA = "lastdrive/" + FILE_VERSION
 DRIVE_SCHEMAS = list(QUALIFIED)
 
 

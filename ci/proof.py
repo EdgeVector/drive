@@ -10,7 +10,9 @@ without deleting it, opens the same personal drive again, rebuilds the
 folder tree from actions, pairs a second local device of the same person,
 replays the same actions including crossed moves, and checks that both
 devices show the same tree. It also replays one fixed set of conflicting
-actions in several arrival orders and requires the same tree every time.
+actions in several arrival orders and requires the same tree every time,
+round-trips synthetic files of several sizes and types, and refuses a file
+one byte over the 33554403-byte limit.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -536,6 +538,73 @@ def _tree_fingerprint(items, activity):
     return tree, log
 
 
+FILE_LIMIT = 33_554_403
+
+
+def prove_file_round_trip(lastdb_env, database):
+    """Add synthetic files, download them, and refuse one byte over 33554403."""
+    import hashlib
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-files"
+    folder.mkdir(parents=True, exist_ok=True)
+    samples = [
+        ("empty.txt", b"", "text/plain"),
+        ("note.json", b'{"ok":true}\n', "application/json"),
+        ("blob.bin", bytes(range(256)) * 256, "application/octet-stream"),
+        ("page.html", b"<p>drive</p>\n", "text/html"),
+        ("wide.bin", b"W" * (1024 * 1024), "application/octet-stream"),
+    ]
+    added = []
+    total = 0
+    for name, payload, _media in samples:
+        source = folder / name
+        source.write_bytes(payload)
+        created = app_json(lastdb_env, [
+            "file", "add", "--db", database, "--path", str(source), "--name", name,
+        ])
+        item = created.get("file") if isinstance(created.get("file"), dict) else {}
+        digest = hashlib.sha256(payload).hexdigest()
+        require(item.get("size") == len(payload) and item.get("sha256") == digest,
+                f"file add did not record size and SHA-256 for {name}")
+        out = folder / ("out-" + name)
+        got = app_json(lastdb_env, [
+            "file", "get", item["id"], "--db", database, "--out", str(out),
+        ])
+        require(out.read_bytes() == payload, f"download of {name} did not match the bytes added")
+        require(got.get("size") == len(payload) and got.get("sha256") == digest,
+                f"download of {name} did not check size and SHA-256")
+        added.append(item.get("id"))
+        total += len(payload)
+    listed = app_json(lastdb_env, ["file", "list", "--db", database])
+    names = [row.get("name") for row in listed.get("items") or [] if isinstance(row, dict)]
+    require(set(names) >= {name for name, _payload, _media in samples},
+            "file list did not show the files that were added")
+    edge = folder / "limit.bin"
+    with edge.open("wb") as handle:
+        handle.truncate(FILE_LIMIT)
+    edged = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(edge), "--name", "limit.bin",
+    ])
+    edge_item = edged.get("file") if isinstance(edged.get("file"), dict) else {}
+    edge_out = folder / "out-limit.bin"
+    edge_got = app_json(lastdb_env, [
+        "file", "get", edge_item.get("id"), "--db", database, "--out", str(edge_out),
+    ])
+    require(edge_out.stat().st_size == FILE_LIMIT and edge_got.get("size") == FILE_LIMIT,
+            "a file of exactly 33554403 bytes did not round-trip")
+    added.append(edge_item.get("id"))
+    total += FILE_LIMIT
+    over = folder / "over-limit.bin"
+    with over.open("wb") as handle:
+        handle.truncate(FILE_LIMIT + 1)
+    refused = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                          "lastdrive", "lastdrive", "file", "add", "--db", database,
+                          "--path", str(over)], timeout=60, expect=1)
+    require(str(FILE_LIMIT) in (refused.stderr or ""),
+            "a file one byte over the limit was not refused")
+    print(f"file round trip checked {len(added)} files totaling {total} bytes", flush=True)
+    print(f"attached files measured: {len(added)} files, {total} bytes", flush=True)
+
+
 def prove_replay_order_independence():
     """Same conflicting actions, many arrival orders, one tree."""
     actions = [
@@ -1022,6 +1091,7 @@ def check_manifest(*, stop=True, exercise=False):
             require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
                     "folder creates after a future action id did not stay ordered")
             print("folder creates stayed writable after a future action id", flush=True)
+            prove_file_round_trip(lastdb_env, database)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
