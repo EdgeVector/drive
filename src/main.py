@@ -12,6 +12,12 @@ def emit(result, as_json, stream):
     if as_json or not stream.isatty():
         print(json.dumps(result, sort_keys=True), file=stream)
         return
+    if (isinstance(result, dict) and result.get("kind") == "text"
+            and isinstance(result.get("text"), str)):
+        stream.write(result["text"])
+        if result["text"] and not result["text"].endswith("\n"):
+            stream.write("\n")
+        return
     if isinstance(result, dict):
         for key, value in result.items():
             if isinstance(value, (dict, list)):

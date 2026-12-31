@@ -22,7 +22,10 @@ highest action id keeps the original name, and the other becomes a
 deterministic conflict copy, the same in any arrival order. Trash, restore,
 and delete forever hide and remove items; a restore whose parent is gone
 shows the item at the drive root, and the same trash actions replay to the
-same tree in any arrival order.
+same tree in any arrival order. On the second device, a folder listing shows
+text, image, and PDF names before any attached file is downloaded; file open
+then checks each hash, prints text, writes the image and PDF, and refuses a
+binary with a message to use file get.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -233,7 +236,11 @@ def compile_sources():
     for noun in ("check", "setting", "drive", "action", "folder", "activity", "file", "version", "trash"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
     for noun in ("setting", "drive", "action", "folder", "activity", "file", "version", "trash"):
-        run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"], timeout=15)
+        help_text = run(
+            [sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"],
+            timeout=15).stdout
+        if noun == "file":
+            require("open" in help_text, "lastdrive file --help does not list open")
 
     allowed = {".py", ".json", ".yml", ".yaml", ".md", ".gitignore", ".sh", ".toml"}
     for path in ROOT.rglob("*"):
@@ -1622,6 +1629,129 @@ def prove_trash(lastdb_env, database, *, second_list):
     print("trash, restore, and delete forever matched on both devices", flush=True)
 
 
+def _synthetic_pdf(label):
+    """A small synthetic PDF whose bytes include a unique label."""
+    return (
+        b"%PDF-1.1\n"
+        b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+        b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+        b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\n"
+        b"trailer<< /Root 1 0 R >>\n"
+        b"%%EOF\n%" + label.encode("ascii") + b"\n"
+    )
+
+
+def prove_preview_second_device(lastdb_env, database, *, second_open, second_run):
+    """Second device lists first, then opens text, image, and PDF with matching hashes."""
+    import hashlib
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-preview"
+    folder.mkdir(parents=True, exist_ok=True)
+    created = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "Preview",
+    ])
+    parent = (created.get("folder") or {}).get("id")
+    require(isinstance(parent, str) and parent, "preview folder create did not return an id")
+    # Fixtures must outsize the listing JSON (which includes base64 thumbnails),
+    # matching prove_folder_thumbnails: a large PNG over 64 KiB is enough.
+    text_payload = "hello from LastDrive preview\n" * 3000
+    image_payload = _synthetic_png(220, 220, 9, compress=0)
+    require(len(image_payload) > 65536, "the preview image is not larger than 64 KiB")
+    pdf_payload = _synthetic_pdf("preview-page") + (b"%" + b"P" * 80000)
+    binary_payload = b"B" * 70000
+    samples = [
+        ("hello.txt", text_payload.encode("utf-8"), "text"),
+        ("photo.png", image_payload, "image"),
+        ("page.pdf", pdf_payload, "pdf"),
+        ("blob.bin", binary_payload, "binary"),
+    ]
+    added = {}
+    digests = {}
+    for name, payload, kind in samples:
+        source = folder / name
+        source.write_bytes(payload)
+        body = app_json(lastdb_env, [
+            "file", "add", "--db", database, "--path", str(source),
+            "--parent", parent, "--name", name,
+        ])
+        item = body.get("file") if isinstance(body.get("file"), dict) else {}
+        file_id = item.get("id")
+        require(isinstance(file_id, str) and file_id, f"file add did not return an id for {name}")
+        digest = hashlib.sha256(payload).hexdigest()
+        require(item.get("sha256") == digest and item.get("size") == len(payload),
+                f"file add did not store size and SHA-256 for {name}")
+        added[name] = {"id": file_id, "kind": kind, "payload": payload}
+        digests[name] = digest
+
+    def listed_on_second():
+        try:
+            body = second_open(["folder", "list", "--db", database, "--parent", parent])
+        except ProofError:
+            return None
+        rows = {row.get("name"): row for row in body.get("items") or [] if isinstance(row, dict)}
+        if set(rows) != set(added):
+            return None
+        return body, rows
+
+    listed, rows = poll_until(
+        time.monotonic() + 60, listed_on_second,
+        "the second device did not list the preview folder")
+    listing_json = json.dumps(listed, sort_keys=True)
+    require(len(listing_json) < len(image_payload),
+            "the second-device listing was as large as the image it named")
+    require(len(listing_json) < len(pdf_payload),
+            "the second-device listing was as large as the PDF it named")
+    require(len(listing_json) < len(binary_payload),
+            "the second-device listing was as large as the binary it named")
+    for name in ("hello.txt", "photo.png", "page.pdf", "blob.bin"):
+        require(rows[name].get("id") == added[name]["id"],
+                f"the second device listed the wrong id for {name}")
+        _require_thumbnail(rows[name], f"second-device thumbnail for {name}")
+    print("second device listed preview names before downloading files", flush=True)
+
+    text_open = second_open(["file", "open", added["hello.txt"]["id"], "--db", database])
+    require(text_open.get("kind") == "text" and text_open.get("text") == text_payload,
+            "file open did not return the text contents")
+    require(text_open.get("sha256") == digests["hello.txt"],
+            "file open text did not match its SHA-256")
+    require(text_open.get("media_type", "").startswith("text/"),
+            "file open text did not report a text media type")
+
+    image_out = folder / "open-photo.png"
+    image_open = second_open([
+        "file", "open", added["photo.png"]["id"], "--db", database, "--out", str(image_out),
+    ])
+    require(image_open.get("kind") == "image" and image_out.read_bytes() == image_payload,
+            "file open did not write the image bytes")
+    require(image_open.get("sha256") == digests["photo.png"]
+            and image_open.get("out") == str(image_out),
+            "file open image did not match its SHA-256 or path")
+
+    pdf_out = folder / "open-page.pdf"
+    pdf_open = second_open([
+        "file", "open", added["page.pdf"]["id"], "--db", database, "--out", str(pdf_out),
+    ])
+    require(pdf_open.get("kind") == "pdf" and pdf_out.read_bytes() == pdf_payload,
+            "file open did not write the PDF bytes")
+    require(pdf_open.get("sha256") == digests["page.pdf"]
+            and pdf_open.get("media_type") == "application/pdf",
+            "file open PDF did not match its SHA-256 or media type")
+
+    missing_out = second_run([
+        "app", "run", "lastdrive", "lastdrive", "--json",
+        "file", "open", added["photo.png"]["id"], "--db", database,
+    ], expect=1)
+    require("open an image or PDF with --out" in (missing_out.stderr or ""),
+            "file open without --out did not refuse an image")
+
+    refused = second_run([
+        "app", "run", "lastdrive", "lastdrive", "--json",
+        "file", "open", added["blob.bin"]["id"], "--db", database,
+    ], expect=1)
+    require("use file get" in (refused.stderr or ""),
+            "file open did not refuse a binary with a file get message")
+    print("second device opened text, image, and PDF with matching hashes", flush=True)
+
+
 def folder_tree(list_folder, database):
     def walk(parent):
         args = ["folder", "list", "--db", database]
@@ -1980,6 +2110,11 @@ def check_manifest(*, stop=True, exercise=False):
             prove_trash(
                 lastdb_env, database,
                 second_list=lambda args: app_on(binary, second_home, relay, args))
+            prove_preview_second_device(
+                lastdb_env, database,
+                second_open=lambda args: app_on(binary, second_home, relay, args),
+                second_run=lambda args, expect=0: run_device(
+                    binary, second_home, relay, args, timeout=60, expect=expect))
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")

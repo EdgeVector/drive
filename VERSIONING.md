@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.16 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.17 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -27,11 +27,16 @@ path, so a successful add or replace keeps the snapshot. A failed write
 removes the snapshot only after confirming that FileVersion was not written.
 `lastdrive folder list` shows those thumbnails without reading the attached
 file. `lastdrive file get` downloads the current version and checks size and
-SHA-256, placing only that version's attached file. `lastdrive version list`
-lists every published version sorted by version id. `lastdrive version get`
-opens one older version. Only a write grant can attach files. `lastdrive trash
-put` marks a folder or file trashed. `lastdrive trash restore` clears that
-mark. A restored item returns to its parent when that parent is live, and
+SHA-256, placing only that version's attached file. `lastdrive file open`
+opens text, images, and PDFs the same way: it checks size and SHA-256, prints
+UTF-8 text, and writes an image or PDF to `--out`. Any other type is refused
+before the attached file is fetched, so the caller uses `file get`. A second
+device lists names from the actions and FileVersion records without fetching
+attached files, and downloads only when a file is opened. `lastdrive version
+list` lists every published version sorted by version id. `lastdrive version
+get` opens one older version. Only a write grant can attach files. `lastdrive
+trash put` marks a folder or file trashed. `lastdrive trash restore` clears
+that mark. A restored item returns to its parent when that parent is live, and
 shows at the drive root when the parent is trashed or deleted forever.
 Restoring the parent later does not move the item back. Trashing a folder is
 one action; its children hide with it and return when the folder is restored.

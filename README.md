@@ -45,11 +45,14 @@ the original name and save every other edit as a conflict copy. `lastdrive
 version list` lists published versions, and `lastdrive version get` opens one.
 `lastdrive folder list` shows those thumbnails without downloading the full
 files. `lastdrive file get` downloads the current version and checks size and
-SHA-256. `lastdrive trash put`, `restore`, `list`, and `purge` trash an item,
-restore it, list trash, and delete a trashed item forever. A restore returns
-the item to a live parent, or to the drive root when that parent is gone.
-`lastdrive --help` lists the commands. The schemas are DriveAction,
-FileVersion and FolderLink.
+SHA-256. `lastdrive file open` opens text, images, and PDFs after that same
+check: text is printed, and an image or PDF is written to `--out`. Other types
+are refused; use `file get`. A second device lists names before any file is
+downloaded, and an opened file matches its hash. `lastdrive trash put`,
+`restore`, `list`, and `purge` trash an item, restore it, list trash, and
+delete a trashed item forever. A restore returns the item to a live parent, or
+to the drive root when that parent is gone. `lastdrive --help` lists the
+commands. The schemas are DriveAction, FileVersion and FolderLink.
 
 ## Layout
 
@@ -58,5 +61,5 @@ FileVersion and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files from a private snapshot, list thumbnails, list three versions of one file, resolve offline conflict copies in any arrival order, trash and restore, delete forever, stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files from a private snapshot, list thumbnails, list three versions of one file, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs on the second device after listings appear without downloading, stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |
