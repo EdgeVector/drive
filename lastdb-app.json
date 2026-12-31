@@ -1,0 +1,57 @@
+{
+  "app_id": "lastdrive",
+  "app_api_version": 6,
+  "version": "0.0.1",
+  "source": "https://github.com/EdgeVector/drive.git",
+  "audience": "public",
+  "metadata": {
+    "display_name": "LastDrive",
+    "description": "A file drive on LastDB: folders, files, versions and trash.",
+    "homepage_url": "https://github.com/EdgeVector/drive",
+    "category": "productivity",
+    "tags": [
+      "drive",
+      "files",
+      "folders",
+      "versions"
+    ]
+  },
+  "contract_surfaces": [
+    "http"
+  ],
+  "run": {
+    "runtime": "command",
+    "entrypoint": "src/lastdrive"
+  },
+  "dependencies": {
+    "people": "^5.0.0"
+  },
+  "schemas": [],
+  "access": {
+    "read": [],
+    "write": [],
+    "extensions": [
+      "databases",
+      "changes"
+    ]
+  },
+  "install": {
+    "links": [
+      {
+        "source": "src/lastdrive",
+        "command": "lastdrive"
+      }
+    ],
+    "probe": [
+      {
+        "argv": [
+          "python3",
+          "-B",
+          "src/lastdrive",
+          "check"
+        ],
+        "timeout_ms": 15000
+      }
+    ]
+  }
+}
