@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.13 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.14 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -12,13 +12,18 @@ inside itself stays pending until it becomes valid, and is otherwise undone
 and shown by `lastdrive activity list`. `lastdrive file add` copies the source
 into a private snapshot under the app data directory, then stores that
 snapshot of at most 33554403 bytes as a FileVersion with its attached file,
-and a preview of at most 65536 bytes in inline_file. LastDB links the
-attached path, so a successful add keeps the snapshot. A failed add removes
-the snapshot only after confirming that FileVersion was not written.
-`lastdrive folder list` shows those thumbnails without reading the attached
-file. `lastdrive file get` downloads that version and checks size and
-SHA-256. Only a write grant can attach files. Versions and trash commands
-are still landing. The app is experimental. Increment the minor version on an
+and a preview of at most 65536 bytes in inline_file. The FileVersion range id
+and the `add_file` action id are the same value. `lastdrive file replace`
+writes another FileVersion and a `replace_contents` action that share one
+version id, so the highest version id is the last-writer-wins contents write.
+LastDB links the attached path, so a successful add or replace keeps the
+snapshot. A failed write removes the snapshot only after confirming that
+FileVersion was not written. `lastdrive folder list` shows those thumbnails
+without reading the attached file. `lastdrive file get` downloads the current
+version and checks size and SHA-256. `lastdrive version list` lists every
+saved version sorted by version id. `lastdrive version get` opens one older
+version. Only a write grant can attach files. Trash commands are still
+landing. The app is experimental. Increment the minor version on an
 incompatible change and the patch version on a compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary

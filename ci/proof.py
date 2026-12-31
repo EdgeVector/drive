@@ -14,7 +14,9 @@ actions in several arrival orders and requires the same tree every time,
 round-trips synthetic files of several sizes and types, refuses a file one
 byte over the 33554403-byte limit, shows that mutating the source after add
 leaves the stored SHA-256 matched to the downloaded bytes, and shows that a
-folder listing returns thumbnails without downloading the full files.
+folder listing returns thumbnails without downloading the full files, and
+lists three versions of one file so each opens with its own hash. The same
+FileVersion set yields the same version list in any arrival order.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -39,6 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from drive import action_id as mint_action_id  # noqa: E402
+from files import versions_from_rows  # noqa: E402
 from tree import replay  # noqa: E402
 
 
@@ -747,6 +750,137 @@ def prove_folder_thumbnails(lastdb_env, database):
     print("folder listing showed thumbnails without downloading the full files", flush=True)
 
 
+def prove_file_versions(lastdb_env, database):
+    """Three versions of one file are listed, and each opens with its own hash."""
+    import hashlib
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-versions"
+    folder.mkdir(parents=True, exist_ok=True)
+    payloads = [
+        ("v1.txt", b"version-one\n"),
+        ("v2.txt", b"version-two-bytes\n"),
+        ("v3.txt", b"version-three-final\n"),
+    ]
+    first_path = folder / payloads[0][0]
+    first_path.write_bytes(payloads[0][1])
+    created = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(first_path), "--name", "story.txt",
+    ])
+    item = created.get("file") if isinstance(created.get("file"), dict) else {}
+    file_id = item.get("id")
+    require(isinstance(file_id, str) and file_id, "file add did not return a file id for versions")
+    require(item.get("version_id") == created.get("action_id"),
+            "add_file did not use the same id for FileVersion and DriveAction")
+    versions = [{
+        "version_id": item.get("version_id"),
+        "sha256": item.get("sha256"),
+        "size": item.get("size"),
+        "payload": payloads[0][1],
+    }]
+    for name, payload in payloads[1:]:
+        source = folder / name
+        source.write_bytes(payload)
+        replaced = app_json(lastdb_env, [
+            "file", "replace", file_id, "--db", database, "--path", str(source),
+        ])
+        body = replaced.get("file") if isinstance(replaced.get("file"), dict) else {}
+        require(body.get("id") == file_id, "file replace changed the file id")
+        require(body.get("version_id") == replaced.get("action_id"),
+                "replace_contents did not use the same id for FileVersion and DriveAction")
+        digest = hashlib.sha256(payload).hexdigest()
+        require(body.get("size") == len(payload) and body.get("sha256") == digest,
+                f"file replace did not record size and SHA-256 for {name}")
+        versions.append({
+            "version_id": body.get("version_id"),
+            "sha256": body.get("sha256"),
+            "size": body.get("size"),
+            "payload": payload,
+        })
+    require(len(versions) == 3, "the proof did not create three versions")
+    require(len({row["version_id"] for row in versions}) == 3,
+            "replace reused a version id")
+    require(len({row["sha256"] for row in versions}) == 3,
+            "the three versions did not each keep their own hash")
+    listed = app_json(lastdb_env, ["version", "list", file_id, "--db", database])
+    rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+    require(len(rows) == 3, "version list did not show three versions")
+    require([row.get("version_id") for row in rows] == sorted(row["version_id"] for row in versions),
+            "version list was not sorted by version id")
+    by_id = {row["version_id"]: row for row in versions}
+    for row in rows:
+        want = by_id.get(row.get("version_id"))
+        require(isinstance(want, dict), "version list named an unknown version")
+        require(row.get("sha256") == want["sha256"] and row.get("size") == want["size"],
+                "version list did not keep each version's own hash")
+        out = folder / ("out-" + row["version_id"])
+        got = app_json(lastdb_env, [
+            "version", "get", file_id, row["version_id"], "--db", database, "--out", str(out),
+        ])
+        require(out.read_bytes() == want["payload"],
+                "version get did not open that version's own bytes")
+        require(got.get("sha256") == want["sha256"] and got.get("size") == want["size"],
+                "version get did not check that version's own hash")
+    current = versions[-1]
+    latest_out = folder / "out-current.txt"
+    latest = app_json(lastdb_env, [
+        "file", "get", file_id, "--db", database, "--out", str(latest_out),
+    ])
+    require(latest_out.read_bytes() == current["payload"],
+            "file get did not open the latest version after replace")
+    require(latest.get("version_id") == current["version_id"]
+            and latest.get("sha256") == current["sha256"],
+            "file get did not report the latest version id and hash")
+    refused = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                          "lastdrive", "lastdrive", "file", "replace", file_id,
+                          "--db", database, "--path", str(folder / "missing.bin")],
+                         timeout=60, expect=1)
+    require("local file" in (refused.stderr or "").lower()
+            or "name a local file" in (refused.stderr or ""),
+            "file replace without a local path was not refused")
+    print("three versions of one file listed and each opened with its own hash", flush=True)
+
+
+def prove_version_order_independence():
+    """Same FileVersion rows, many arrival orders, one sorted version list."""
+    def row(version, size, digest):
+        return {
+            "key": {"hash": "d-proof", "range": version},
+            "record": {
+                "file_size_bytes": size,
+                "file_media_type": "text/plain",
+                "file_sha256": digest,
+            },
+        }
+
+    rows = [
+        row("20260101T000000000001Z-a", 3, "a" * 64),
+        row("20260101T000000000002Z-b", 5, "b" * 64),
+        row("20260101T000000000003Z-c", 7, "c" * 64),
+        row("20260101T000000000010Z-late", 9, "d" * 64),
+        row("20260101T000000000004Z-mid", 11, "e" * 64),
+    ]
+    baseline = None
+    orders = [list(rows), list(reversed(rows)), rows[2:] + rows[:2], rows[::2] + rows[1::2]]
+    for sample in itertools.permutations(rows):
+        orders.append(list(sample))
+        if len(orders) >= 30:
+            break
+    for order in orders:
+        listed = versions_from_rows(order)
+        fingerprint = tuple(
+            (item["version_id"], item["size"], item["sha256"], item["media_type"])
+            for item in listed
+        )
+        if baseline is None:
+            baseline = fingerprint
+            require([item[0] for item in fingerprint] == sorted(item[0] for item in fingerprint),
+                    "version list was not sorted by version id")
+            require(len(fingerprint) == len(rows), "version list dropped a FileVersion")
+        else:
+            require(fingerprint == baseline,
+                    "version list changed for another arrival order")
+    print(f"version list order independence held across {len(orders)} arrival orders", flush=True)
+
+
 def prove_replay_order_independence():
     """Same conflicting actions, many arrival orders, one tree."""
     actions = [
@@ -1235,6 +1369,7 @@ def check_manifest(*, stop=True, exercise=False):
             print("folder creates stayed writable after a future action id", flush=True)
             prove_file_round_trip(lastdb_env, database)
             prove_folder_thumbnails(lastdb_env, database)
+            prove_file_versions(lastdb_env, database)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
@@ -1267,6 +1402,7 @@ def main():
         raise ProofError("run --static, --manifest, or no flag for the drive proof")
     compile_sources()
     prove_replay_order_independence()
+    prove_version_order_independence()
     check_manifest(exercise=True)
     return 0
 

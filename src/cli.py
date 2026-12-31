@@ -72,6 +72,11 @@ def parser():
     file_get.add_argument("file_id", help="File id")
     file_get.add_argument("--db", required=True, help="Drive database name or id")
     file_get.add_argument("--out", required=True, help="Where to write the bytes")
+    file_replace = file_cmd.add_parser(
+        "replace", parents=[shared], help="Replace a file's contents with a new version")
+    file_replace.add_argument("file_id", help="File id")
+    file_replace.add_argument("--db", required=True, help="Drive database name or id")
+    file_replace.add_argument("--path", required=True, help="Local file with the new contents")
     file_list = file_cmd.add_parser("list", parents=[shared], help="List files in a parent, with thumbnails")
     file_list.add_argument("--db", required=True, help="Drive database name or id")
     file_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")

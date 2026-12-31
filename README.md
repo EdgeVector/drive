@@ -38,11 +38,13 @@ from an unbound app socket, with no `--db` on `lastdb app run`.
 `lastdrive folder list` rebuilds the current tree from the DriveAction
 records. A move that would nest two folders inside each other is undone.
 `lastdrive file add` snapshots a local file of at most 33554403 bytes and
-stores a preview of at most 65536 bytes in inline_file. `lastdrive folder list`
+stores a preview of at most 65536 bytes in inline_file. `lastdrive file replace`
+adds another FileVersion for the same file. `lastdrive version list` lists
+those versions, and `lastdrive version get` opens one. `lastdrive folder list`
 shows those thumbnails without downloading the full files. `lastdrive file get`
-downloads the file and checks size and SHA-256. `lastdrive --help` lists the
-commands. The schemas are DriveAction, FileVersion and FolderLink. Version
-and trash commands land in later milestones.
+downloads the current version and checks size and SHA-256. `lastdrive --help`
+lists the commands. The schemas are DriveAction, FileVersion and FolderLink.
+Trash commands land in later milestones.
 
 ## Layout
 
@@ -51,5 +53,5 @@ and trash commands land in later milestones.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files from a private snapshot, list thumbnails, stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node proof: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files from a private snapshot, list thumbnails, list three versions of one file, stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |
