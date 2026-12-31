@@ -72,7 +72,7 @@ def _parent_chain_hits(items, start, target):
         node = items.get(current)
         if node is None:
             return False
-        current = node["parent_id"]
+        current = shown_parent(node)
     return False
 
 

@@ -1423,6 +1423,20 @@ def prove_trash_order_independence():
         _action("20260301T000000000036Z-restoredeep", action="restore", item_id="deep",
                 parent_id="inner", name="deep.txt"),
     ]
+    detached_move = [
+        _action("20260301T000000000041Z-outer", action="create_folder", item_id="move-outer",
+                parent_id="", name="MoveOuter"),
+        _action("20260301T000000000042Z-inner", action="create_folder", item_id="move-inner",
+                parent_id="move-outer", name="MoveInner"),
+        _action("20260301T000000000043Z-trashouter", action="trash", item_id="move-outer",
+                parent_id="", name="MoveOuter"),
+        _action("20260301T000000000044Z-restoreinner", action="restore", item_id="move-inner",
+                parent_id="move-outer", name="MoveInner"),
+        _action("20260301T000000000045Z-restoreouter", action="restore", item_id="move-outer",
+                parent_id="", name="MoveOuter"),
+        _action("20260301T000000000046Z-moveouter", action="move", item_id="move-outer",
+                parent_id="", new_parent_id="move-inner"),
+    ]
     folder_purge = [
         _action("20260301T000000000021Z-nest", action="create_folder", item_id="nest",
                 parent_id="", name="Nest"),
@@ -1447,6 +1461,7 @@ def prove_trash_order_independence():
         ("conflict", conflict, "gone"),
         ("root-restore", root_restore, "root"),
         ("nested-restore", nested_restore, "nested"),
+        ("detached-move", detached_move, "move"),
         ("folder-purge", folder_purge, "purged"),
     ):
         baseline = None
@@ -1476,6 +1491,15 @@ def prove_trash_order_independence():
                             "restore under a trashed ancestor did not detach the file to the root")
                     require("deep" in _listed(items),
                             "restore under a trashed ancestor left the file hidden")
+                elif check == "move":
+                    outer = items.get("move-outer") or {}
+                    inner = items.get("move-inner") or {}
+                    require(inner.get("detached") is True and outer.get("parent_id") == "move-inner",
+                            "move into a folder restored to the root was treated as a loop")
+                    events = {row["action_id"]: row for row in activity}
+                    moved = events.get("20260301T000000000046Z-moveouter") or {}
+                    require(moved.get("applied") is True,
+                            "detached folder move was not applied")
                 else:
                     require("nest" not in items and "leaf" not in items,
                             "folder delete forever left the folder or its file")
