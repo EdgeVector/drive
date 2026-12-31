@@ -44,6 +44,14 @@ def folder_link(client, database, folder_id):
     }
 
 
+def refuse_linked_parent(client, database, parent_id):
+    """Writes under a FolderLink belong in the shared database, not My Drive."""
+    if not parent_id:
+        return
+    if folder_link(client, database, parent_id) is not None:
+        raise AppError("write inside a shared folder with --db on that database")
+
+
 def write_folder_link(client, database, *, folder_id, linked_database):
     """Create one FolderLink in the personal drive."""
     database = client.database_id(require_name(database, "database with --db"))

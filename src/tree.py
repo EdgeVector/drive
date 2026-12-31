@@ -367,9 +367,8 @@ def create_folder(client, database, *, name, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
-        from links import folder_link
-        if folder_link(client, database, parent_id) is not None:
-            raise AppError("create folders inside a shared folder with --db on that database")
+        from links import refuse_linked_parent
+        refuse_linked_parent(client, database, parent_id)
     item_id = folder_id()
     written = write_action(
         client, database, drive=drive, action="create_folder", item_id=item_id,

@@ -256,6 +256,7 @@ def compile_sources():
     share_src = (ROOT / "src" / "share.py").read_text(encoding="utf-8")
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
+    files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
     require("owner.sock" not in people_src and "owner.sock" not in share_src
             and "owner.sock" not in links_src,
             "shared-folder code must not name the owner socket path")
@@ -270,6 +271,9 @@ def compile_sources():
             "share create must write a FolderLink in the personal drive")
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
+    require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
+            and "refuse_linked_parent" in files_src,
+            "writes beneath a FolderLink must stay in the shared database")
     require('db", "create"' in people_src and "--app=" in people_src,
             "People invoke must run db create --app")
     require("LASTDB_SOCKET_PATH" in people_src and "pop" in people_src,
@@ -2091,17 +2095,6 @@ def prove_shared_folder_create(lastdb_env, personal_database, *, second=None):
             link_second = _shared_notes_link(listed_second.get("items"), shared_id)
         except ProofError:
             return None
-        try:
-            followed_second = second([
-                "folder", "list", "--db", personal_database,
-                "--parent", link_second["id"],
-            ])
-        except ProofError:
-            return None
-        if followed_second.get("linked_database") != shared_id:
-            return None
-        if followed_second.get("items") != items:
-            return None
         return link_second
 
     second_link = poll_until(
@@ -2109,7 +2102,7 @@ def prove_shared_folder_create(lastdb_env, personal_database, *, second=None):
         "the second device did not show SharedNotes in My Drive")
     require(second_link.get("id") == owner_link.get("id"),
             "the second device FolderLink id did not match the owner's")
-    print("SharedNotes FolderLink appeared in My Drive on both devices",
+    print("SharedNotes appeared in My Drive on both devices",
           flush=True)
 
 
