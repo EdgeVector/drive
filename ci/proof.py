@@ -1404,6 +1404,24 @@ def prove_trash_order_independence():
                 parent_id="bin", name="doc.txt"),
         _action("20260301T000000000016Z-restorebin", action="restore", item_id="bin",
                 parent_id="", name="Bin"),
+        _action("20260301T000000000017Z-trashdoc2", action="trash", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+        _action("20260301T000000000018Z-restoredoc2", action="restore", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+    ]
+    nested_restore = [
+        _action("20260301T000000000031Z-outer", action="create_folder", item_id="outer",
+                parent_id="", name="Outer"),
+        _action("20260301T000000000032Z-inner", action="create_folder", item_id="inner",
+                parent_id="outer", name="Inner"),
+        _action("20260301T000000000033Z-deep", action="add_file", item_id="deep",
+                parent_id="inner", name="deep.txt"),
+        _action("20260301T000000000034Z-trashdeep", action="trash", item_id="deep",
+                parent_id="inner", name="deep.txt"),
+        _action("20260301T000000000035Z-trashouter", action="trash", item_id="outer",
+                parent_id="", name="Outer"),
+        _action("20260301T000000000036Z-restoredeep", action="restore", item_id="deep",
+                parent_id="inner", name="deep.txt"),
     ]
     folder_purge = [
         _action("20260301T000000000021Z-nest", action="create_folder", item_id="nest",
@@ -1428,6 +1446,7 @@ def prove_trash_order_independence():
     for label, actions, check in (
         ("conflict", conflict, "gone"),
         ("root-restore", root_restore, "root"),
+        ("nested-restore", nested_restore, "nested"),
         ("folder-purge", folder_purge, "purged"),
     ):
         baseline = None
@@ -1449,6 +1468,14 @@ def prove_trash_order_independence():
                             "restored file did not stay at the root after the folder returned")
                     require(_listed(items, "bin") == [],
                             "restoring the folder moved the file back")
+                    require(_listed(items) == ["bin", "doc"],
+                            "a second trash and restore moved the file back into the folder")
+                elif check == "nested":
+                    deep = items.get("deep") or {}
+                    require(deep.get("detached") is True and deep.get("trashed") is False,
+                            "restore under a trashed ancestor did not detach the file to the root")
+                    require("deep" in _listed(items),
+                            "restore under a trashed ancestor left the file hidden")
                 else:
                     require("nest" not in items and "leaf" not in items,
                             "folder delete forever left the folder or its file")

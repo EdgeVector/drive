@@ -13,7 +13,7 @@ expiry.
 
 from drive import FILE_SCHEMA, require_name, write_action
 from errors import AppError
-from tree import descendants_under, in_trash, load_tree, shown_parent
+from tree import in_trash, load_tree, shown_parent
 
 
 FILE_SCHEMA_NAME = FILE_SCHEMA
@@ -172,12 +172,15 @@ def purge_item(client, database, *, item_id):
     item_id, node = _item(items, item_id)
     if not in_trash(items, node):
         raise AppError("that item is not in trash")
-    doomed = {item_id, *descendants_under(items, item_id)}
-    removed_versions = _delete_versions(client, database, items, doomed)
+    # Write the purge first so version cleanup follows the replayed tree.
+    # A descendant that moved out before this action stays alive with its versions.
     written = write_action(
         client, database, drive=drive, action="delete_forever", item_id=item_id,
         item_kind=node["kind"], parent_id=node.get("parent_id") or "",
         name=node.get("name") or "")
+    _database, _drive, after, _activity, _actions = load_tree(client, database)
+    doomed = {gone for gone in items if gone not in after}
+    removed_versions = _delete_versions(client, database, items, doomed)
     return {
         "database": database,
         "drive": drive,

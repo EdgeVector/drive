@@ -149,10 +149,17 @@ def _apply(items, entry, losers=None):
             # shows the item at the drive root, and a later parent restore
             # does not move it back.
             node["trashed"] = False
-            parent_id = node.get("parent_id") or ""
-            parent = items.get(parent_id) if parent_id else None
-            node["detached"] = bool(parent_id) and (
-                parent is None or parent.get("kind") != "folder" or parent.get("trashed"))
+            # A prior restore that already placed the item at the root stays
+            # there across a later trash and restore. Otherwise detach when
+            # the parent is missing or not visible, including a trashed ancestor.
+            if node.get("detached"):
+                node["detached"] = True
+            else:
+                parent_id = node.get("parent_id") or ""
+                parent = items.get(parent_id) if parent_id else None
+                node["detached"] = bool(parent_id) and (
+                    parent is None or parent.get("kind") != "folder"
+                    or not _visible(items, parent))
             event["applied"] = True
     elif kind == "delete_forever":
         if item_id not in items:
