@@ -163,14 +163,22 @@ def replay(actions):
         progressed = False
         for entry in pending:
             item_id = _text(entry["record"], "item_id")
+            later = any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
+            if later:
+                outcomes[entry["action_id"]] = {
+                    "action_id": entry["action_id"],
+                    "action": _text(entry["record"], "action"),
+                    "item_id": item_id,
+                    "applied": False,
+                    "reason": "superseded",
+                }
+                progressed = True
+                continue
             event = _apply(items, entry)
             missing = event["reason"] in ("missing parent", "missing item") and not event["applied"]
-            later = any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
-            if missing and not later:
+            if missing:
                 deferred.append(entry)
                 continue
-            if missing and later:
-                event["reason"] = "superseded"
             outcomes[entry["action_id"]] = event
             if event["applied"]:
                 applied_for_item.setdefault(item_id, []).append(entry["action_id"])
@@ -179,7 +187,18 @@ def replay(actions):
             break
         if not progressed:
             for entry in deferred:
-                outcomes[entry["action_id"]] = _apply(items, entry)
+                item_id = _text(entry["record"], "item_id")
+                later = any(other > entry["action_id"] for other in applied_for_item.get(item_id, []))
+                if later:
+                    outcomes[entry["action_id"]] = {
+                        "action_id": entry["action_id"],
+                        "action": _text(entry["record"], "action"),
+                        "item_id": item_id,
+                        "applied": False,
+                        "reason": "superseded",
+                    }
+                else:
+                    outcomes[entry["action_id"]] = _apply(items, entry)
             break
         pending = deferred
     activity = [outcomes[entry["action_id"]] for entry in actions]

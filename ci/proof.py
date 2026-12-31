@@ -868,6 +868,53 @@ def check_manifest(*, stop=True, exercise=False):
             require(child_names == ["Early"],
                     "a child whose action id sorts before its parent was dropped from the tree")
             print("child kept when its action id sorts before its parent", flush=True)
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "stay-root", "--kind", "folder",
+                "--parent", "", "--name", "Stay", "--id", "99991231T235959000020Z-stay",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", "stay-root", "--kind", "folder",
+                "--parent", "", "--new-parent", "later-box",
+                "--id", "99991231T235959000021Z-intobox",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "move", "--item", "stay-root", "--kind", "folder",
+                "--parent", "", "--new-parent", "",
+                "--id", "99991231T235959000022Z-toroot",
+            ])
+            app_json(lastdb_env, [
+                "action", "write", "--db", database, "--drive", drive,
+                "--action", "create_folder", "--item", "later-box", "--kind", "folder",
+                "--parent", "", "--name", "Box", "--id", "99991231T235959000023Z-box",
+            ])
+            roots = app_json(lastdb_env, ["folder", "list", "--db", database])
+            root_names = [item.get("name") for item in roots.get("items") or [] if isinstance(item, dict)]
+            boxed = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", "later-box"])
+            boxed_names = [item.get("name") for item in boxed.get("items") or [] if isinstance(item, dict)]
+            require("Stay" in root_names and "Stay" not in boxed_names,
+                    "a deferred move overwrote a later move after its parent appeared")
+            activity = app_json(lastdb_env, ["activity", "list", "--db", database])
+            events = {row.get("action_id"): row for row in activity.get("activity") or []
+                      if isinstance(row, dict)}
+            deferred_move = events.get("99991231T235959000021Z-intobox") or {}
+            require(deferred_move.get("applied") is False and deferred_move.get("reason") == "superseded",
+                    "the deferred move was not recorded as superseded")
+            print("later move kept when an earlier move waited for its parent", flush=True)
+            skewed = []
+            for index in range(12):
+                created = app_json(lastdb_env, [
+                    "folder", "create", "--db", database, "--name", f"Skew{index}",
+                ])
+                action_key = created.get("action_id")
+                require(isinstance(action_key, str) and 0 < len(action_key) <= 128,
+                        "a folder create after a future action id wrote an unbounded action id")
+                skewed.append(action_key)
+            require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
+                    "folder creates after a future action id did not stay ordered")
+            print("folder creates stayed writable after a future action id", flush=True)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
