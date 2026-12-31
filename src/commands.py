@@ -4,6 +4,7 @@ from drive import create_drive, show_action, write_action
 from errors import AppError
 from files import add_file, get_file, get_version, list_files, list_versions, replace_file
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
+from trash import list_trash, purge_item, restore_item, trash_item
 from tree import create_folder, list_activity, list_folder
 
 
@@ -98,5 +99,13 @@ def dispatch(client, args):
                 client, args.db, file_id=args.file_id, version_id=args.version_id, out=args.out)
         return not_built("version " + args.verb)
     if args.noun == "trash":
+        if args.verb == "put":
+            return trash_item(client, args.db, item_id=args.item)
+        if args.verb == "restore":
+            return restore_item(client, args.db, item_id=args.item)
+        if args.verb == "list":
+            return list_trash(client, args.db)
+        if args.verb == "purge":
+            return purge_item(client, args.db, item_id=args.item)
         return not_built("trash " + args.verb)
     raise AppError("unknown command")

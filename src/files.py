@@ -35,7 +35,7 @@ from pathlib import Path
 from drive import FILE_SCHEMA, _stamp_text, action_id, latest_action_id, prepare_action, require_name
 from errors import AppError
 from thumbnail import THUMB_LIMIT, make_thumbnail
-from tree import _visible, list_actions, load_tree
+from tree import _visible, list_actions, load_tree, shown_parent
 
 
 FILE_LIMIT = 33_554_403
@@ -140,6 +140,7 @@ def birth_conflict_copy(items, source, action_id_value):
         "name": conflict_file_name(source.get("name") or "file", action_id_value),
         "parent_id": source.get("parent_id") or "",
         "trashed": bool(source.get("trashed")),
+        "detached": bool(source.get("detached")),
         "conflict_source_id": source.get("id"),
         "conflict_version_id": action_id_value,
     }
@@ -441,7 +442,7 @@ def replace_file(client, database, *, file_id, path, version=None):
             "id": file_id,
             "kind": "file",
             "name": node["name"],
-            "parent_id": node["parent_id"],
+            "parent_id": shown_parent(node),
             "version_id": version_id,
             "expected_version": expected,
             "size": stored["size"],
@@ -462,12 +463,12 @@ def list_files(client, database, *, parent_id=""):
             raise AppError("no folder at that parent")
     children = []
     for node in items.values():
-        if node["kind"] == "file" and node["parent_id"] == parent_id and _visible(items, node):
+        if node["kind"] == "file" and shown_parent(node) == parent_id and _visible(items, node):
             children.append({
                 "id": node["id"],
                 "kind": "file",
                 "name": node["name"],
-                "parent_id": node["parent_id"],
+                "parent_id": shown_parent(node),
             })
     attach_thumbnails(
         client, database, children, drive=drive, items=items, actions=actions)
