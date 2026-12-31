@@ -168,7 +168,7 @@ def create_drive(client, name):
 
 
 def prepare_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
-                   new_parent_id="", action_key=None):
+                   new_parent_id="", action_key=None, expected_version=None):
     """Build one DriveAction mutation. Does not write it."""
     database = client.database_id(require_name(database, "database with --db"))
     drive = require_name(drive, "drive with --drive")
@@ -193,6 +193,8 @@ def prepare_action(client, database, *, drive, action, item_id, item_kind, paren
         "new_parent_id": new_parent_id,
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if isinstance(expected_version, str) and expected_version:
+        record["expected_version"] = require_name(expected_version, "expected version")
     mutation = {
         "schema": DRIVE_SCHEMA,
         "op": "create",
@@ -203,10 +205,11 @@ def prepare_action(client, database, *, drive, action, item_id, item_kind, paren
 
 
 def write_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
-                 new_parent_id="", action_key=None):
+                 new_parent_id="", action_key=None, expected_version=None):
     database, drive, key, record, mutation = prepare_action(
         client, database, drive=drive, action=action, item_id=item_id, item_kind=item_kind,
-        parent_id=parent_id, name=name, new_parent_id=new_parent_id, action_key=action_key)
+        parent_id=parent_id, name=name, new_parent_id=new_parent_id, action_key=action_key,
+        expected_version=expected_version)
     revision = client.write(database, [mutation])[0]
     return {
         "database": database,

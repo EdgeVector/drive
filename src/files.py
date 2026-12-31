@@ -3,19 +3,23 @@
 A file is a FileVersion record whose attached file holds the bytes, plus an
 add_file DriveAction that places it in the tree. Each replace writes a new
 FileVersion and a replace_contents action that share the same version id, in
-one LastDB write, so the highest committed version id is the last-writer-wins
-contents write. A FileVersion is published only when that contents action is
-present. A preview of at most 64 KiB is stored in inline_file. Until LastDB's
-native chunking lands, one file may be at most 33,554,403 bytes. Only a write
-grant can attach files. Add and replace copy the source into a private
-snapshot under the app data directory, then hash and attach that snapshot so
-later edits of the source cannot change what was stored. The thumbnail is
-built from that same snapshot. LastDB links the attached path, so a successful
-write keeps the snapshot. A failed write removes the snapshot only after a
-read confirms that FileVersion was not written. Download checks the stored
-size and SHA-256 before writing the bytes, and fetches only the requested
-version's attached file. Version list sorts by version id, so the same
-actions and FileVersion set yield the same list in any arrival order.
+one LastDB write, and records the expected base version on that action. Among
+replaces from the same base, the highest action id keeps the original name;
+every other replace becomes a conflict copy with a deterministic name. A
+FileVersion is published on the original file only when its contents action is
+present and did not lose that conflict. Older replace_contents actions without
+expected_version keep last-writer-wins. A preview of at most 64 KiB is stored
+in inline_file. Until LastDB's native chunking lands, one file may be at most
+33,554,403 bytes. Only a write grant can attach files. Add and replace copy
+the source into a private snapshot under the app data directory, then hash and
+attach that snapshot so later edits of the source cannot change what was
+stored. The thumbnail is built from that same snapshot. LastDB links the
+attached path, so a successful write keeps the snapshot. A failed write
+removes the snapshot only after a read confirms that FileVersion was not
+written. Download checks the stored size and SHA-256 before writing the
+bytes, and fetches only the requested version's attached file. Version list
+sorts by version id, so the same actions and FileVersion set yield the same
+list and the same conflict copies in any arrival order.
 """
 
 from __future__ import annotations
@@ -36,10 +40,132 @@ from tree import _visible, list_actions, load_tree
 
 FILE_LIMIT = 33_554_403
 FILE_SCHEMA_NAME = FILE_SCHEMA
+_NAME_LIMIT = 128
 
 
 def file_id():
     return "d-" + secrets.token_hex(8)
+
+
+def conflict_item_id(action_id_value):
+    """A stable file id for the conflict copy born from a losing replace."""
+    digest = hashlib.sha256(("conflict:" + action_id_value).encode("utf-8")).hexdigest()
+    return "c-" + digest[:16]
+
+
+def conflict_marker(action_id_value):
+    """The deterministic conflict marker taken only from the losing action id."""
+    stamp = _stamp_text(action_id_value)
+    if stamp:
+        date = f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}"
+        hhmm = stamp[9:13]
+    else:
+        date = "0000-00-00"
+        hhmm = "0000"
+    tail = action_id_value[-4:] if len(action_id_value) >= 4 else action_id_value.ljust(4, "0")
+    return f"(conflict {date} {hhmm} {tail})"
+
+
+def conflict_file_name(original_name, action_id_value):
+    """Name a conflict copy: marker before the extension, stem shortened if needed."""
+    name = original_name if isinstance(original_name, str) and original_name else "file"
+    marker = " " + conflict_marker(action_id_value)
+    if "." in name and not name.startswith("."):
+        cut = name.rfind(".")
+        stem = name[:cut]
+        suffix = name[cut:]
+    else:
+        stem = name
+        suffix = ""
+    budget = _NAME_LIMIT - len(marker) - len(suffix)
+    if budget < 1:
+        raise AppError("a conflict copy name does not fit in 128 characters")
+    if len(stem) > budget:
+        stem = stem[:budget]
+    return stem + marker + suffix
+
+
+def conflict_losers(actions):
+    """Losing replace_contents action ids: same file and base, lower than the winner.
+
+    Arrival order does not matter. Replaces without expected_version are legacy
+    last-writer-wins and never become conflict copies.
+    """
+    groups = {}
+    for entry in actions:
+        if not isinstance(entry, dict):
+            continue
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else None
+        if not isinstance(record, dict) or record.get("action") != "replace_contents":
+            continue
+        expected = record.get("expected_version")
+        item = record.get("item_id")
+        action_key = entry.get("action_id")
+        if not isinstance(expected, str) or not expected:
+            continue
+        if not isinstance(item, str) or not item:
+            continue
+        if not isinstance(action_key, str) or not action_key:
+            continue
+        groups.setdefault((item, expected), []).append(action_key)
+    losers = set()
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        winner = max(members)
+        for action_key in members:
+            if action_key != winner:
+                losers.add(action_key)
+    return losers
+
+
+def materialize_conflict_copies(items, actions):
+    """Add conflict-copy file nodes for losing replaces. Same actions, same copies."""
+    losers = conflict_losers(actions)
+    if not losers:
+        return []
+    by_id = {}
+    for entry in actions:
+        action_key = entry.get("action_id") if isinstance(entry, dict) else None
+        if action_key in losers:
+            by_id[action_key] = entry
+    created = []
+    for action_key in sorted(losers):
+        entry = by_id.get(action_key)
+        if entry is None:
+            continue
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        source_id = record.get("item_id")
+        source = items.get(source_id) if isinstance(source_id, str) else None
+        if not isinstance(source, dict) or source.get("kind") != "file":
+            continue
+        item = conflict_item_id(action_key)
+        if item in items:
+            continue
+        node = {
+            "id": item,
+            "kind": "file",
+            "name": conflict_file_name(source.get("name") or "file", action_key),
+            "parent_id": source.get("parent_id") or "",
+            "trashed": bool(source.get("trashed")),
+            "conflict_source_id": source_id,
+            "conflict_version_id": action_key,
+        }
+        items[item] = node
+        created.append(node)
+    return created
+
+
+def annotate_conflict_activity(activity, actions):
+    """Mark losing replaces as preserved conflict copies."""
+    losers = conflict_losers(actions)
+    if not losers:
+        return activity
+    for event in activity:
+        if event.get("action_id") in losers and event.get("action") == "replace_contents":
+            event["applied"] = True
+            event["reason"] = "conflict_copy"
+    return activity
 
 
 def _digest(path):
@@ -255,8 +381,13 @@ def add_file(client, database, *, path, parent_id="", name=None):
     }
 
 
-def replace_file(client, database, *, file_id, path):
-    """Add a new FileVersion for an existing file and write replace_contents."""
+def replace_file(client, database, *, file_id, path, version=None):
+    """Add a new FileVersion for an existing file and write replace_contents.
+
+    The expected base is the current published version, or `--version` when
+    given. That base is stored on the action so concurrent replaces from the
+    same base resolve to one winner and deterministic conflict copies.
+    """
     database, drive, items, _activity = load_tree(client, database)
     _require_attach(client, database)
     file_id = require_name(file_id, "file id")
@@ -266,14 +397,26 @@ def replace_file(client, database, *, file_id, path):
     source = Path(path)
     if not source.is_file():
         raise AppError("name a local file with --path")
-    version = _next_contents_id(client, database, drive, item=file_id)
+    published = _published_for_file(client, database, drive, file_id, node=node)
+    if not published:
+        raise AppError("no version for that file")
+    if version is None:
+        expected = published[-1]["version_id"]
+    else:
+        expected = require_name(version, "version with --version")
+        if not any(item["version_id"] == expected for item in published):
+            raise AppError("no version at that id")
+    # New versions of a conflict copy are stored under the conflict file id.
+    # Birth bytes of a conflict copy stay under the source file id.
+    version_id = _next_contents_id(client, database, drive, item=file_id)
     prepared = _prepare_version(
-        source, item=file_id, version=version, stored_name=node["name"])
+        source, item=file_id, version=version_id, stored_name=node["name"])
     _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="replace_contents", item_id=file_id,
-        item_kind="file", parent_id=node["parent_id"], name="", action_key=version)
+        item_kind="file", parent_id=node["parent_id"], name="", action_key=version_id,
+        expected_version=expected)
     stored = _commit_version(
-        client, database, item=file_id, version=version, prepared=prepared,
+        client, database, item=file_id, version=version_id, prepared=prepared,
         action_mutation=action_mutation)
     return {
         "database": database,
@@ -283,7 +426,8 @@ def replace_file(client, database, *, file_id, path):
             "kind": "file",
             "name": node["name"],
             "parent_id": node["parent_id"],
-            "version_id": version,
+            "version_id": version_id,
+            "expected_version": expected,
             "size": stored["size"],
             "sha256": stored["sha256"],
             "media_type": stored["media_type"],
@@ -309,7 +453,7 @@ def list_files(client, database, *, parent_id=""):
                 "name": node["name"],
                 "parent_id": node["parent_id"],
             })
-    attach_thumbnails(client, database, children, drive=drive)
+    attach_thumbnails(client, database, children, drive=drive, items=items)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
@@ -428,10 +572,11 @@ def published_versions(rows, actions, file_id):
     """Versions whose contents action is present. Arrival order does not matter.
 
     A FileVersion is published when its id matches an add_file or
-    replace_contents action for this file. Older LastDrive adds used a
-    different id for the FileVersion and the add_file action; that initial
-    unmatched FileVersion is kept only when it precedes the add action.
-    An unmatched later FileVersion is an unpublished write and is omitted.
+    replace_contents action for this file, and that replace did not lose a
+    same-base conflict. Older LastDrive adds used a different id for the
+    FileVersion and the add_file action; that initial unmatched FileVersion is
+    kept only when it precedes the add action. An unmatched later FileVersion
+    is an unpublished write and is omitted.
     """
     parsed = []
     seen = set()
@@ -443,10 +588,12 @@ def published_versions(rows, actions, file_id):
         parsed.append(item)
     parsed.sort(key=lambda item: item["version_id"])
     action_ids, add_id = _contents_action_ids(actions, file_id)
-    matched = [item for item in parsed if item["version_id"] in action_ids]
+    losers = conflict_losers(actions)
+    publishable = action_ids - losers
+    matched = [item for item in parsed if item["version_id"] in publishable]
     matched_ids = {item["version_id"] for item in matched}
     published = list(matched)
-    if add_id and add_id not in matched_ids:
+    if add_id and add_id not in matched_ids and add_id not in losers:
         unmatched = [item for item in parsed if item["version_id"] not in action_ids]
         legacy = [item for item in unmatched if _legacy_initial(item["version_id"], add_id)]
         if legacy:
@@ -458,13 +605,44 @@ def published_versions(rows, actions, file_id):
         "sha256": item["sha256"],
         "media_type": item["media_type"],
         "row": item["row"],
+        "storage_id": file_id,
     } for item in published]
 
 
-def _published_for_file(client, database, drive, file_id):
+def _birth_version(client, database, source_id, version_id):
+    """Load one FileVersion row that stores a conflict copy's birth bytes."""
+    rows = client.read_range(database, FILE_SCHEMA_NAME, source_id, file=False)
+    for row in rows:
+        item = _version_fields(row)
+        if item["version_id"] == version_id:
+            return {
+                "version_id": item["version_id"],
+                "size": item["size"],
+                "sha256": item["sha256"],
+                "media_type": item["media_type"],
+                "row": item["row"],
+                "storage_id": source_id,
+            }
+    return None
+
+
+def _published_for_file(client, database, drive, file_id, node=None):
     actions = list_actions(client, database, drive)
     rows = client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False)
-    return published_versions(rows, actions, file_id)
+    own = published_versions(rows, actions, file_id)
+    if not isinstance(node, dict):
+        return own
+    source_id = node.get("conflict_source_id")
+    birth_id = node.get("conflict_version_id")
+    if not isinstance(source_id, str) or not source_id:
+        return own
+    if not isinstance(birth_id, str) or not birth_id:
+        return own
+    birth = _birth_version(client, database, source_id, birth_id)
+    if birth is None:
+        return own
+    rest = [item for item in own if item["version_id"] != birth_id]
+    return [birth] + rest
 
 
 def list_versions(client, database, *, file_id):
@@ -473,7 +651,7 @@ def list_versions(client, database, *, file_id):
     node = items.get(file_id)
     if node is None or node["kind"] != "file" or not _visible(items, node):
         raise AppError("no file at that id")
-    versions = _published_for_file(client, database, drive, file_id)
+    versions = _published_for_file(client, database, drive, file_id, node=node)
     if not versions:
         raise AppError("no version for that file")
     return {
@@ -490,29 +668,21 @@ def list_versions(client, database, *, file_id):
     }
 
 
-def _current_published(client, database, drive, item_id):
-    versions = _published_for_file(client, database, drive, item_id)
-    if not versions:
-        return None
-    return versions[-1]
-
-
-def attach_thumbnails(client, database, children, *, drive=None):
+def attach_thumbnails(client, database, children, *, drive=None, items=None):
     """Add each file's current published thumbnail. Does not read the attached file."""
     if drive is None:
         drive = database
-    actions = list_actions(client, database, drive)
     for child in children:
         if child.get("kind") != "file":
             continue
-        rows = client.read_range(database, FILE_SCHEMA_NAME, child["id"], file=False)
-        versions = published_versions(rows, actions, child["id"])
+        node = items.get(child["id"]) if isinstance(items, dict) else None
+        versions = _published_for_file(client, database, drive, child["id"], node=node)
         row = versions[-1]["row"] if versions else None
         child["thumbnail"] = thumbnail_view(row.get("inline_file") if isinstance(row, dict) else None)
 
 
-def _version_record(client, database, drive, item_id, version_id=None, *, file=False):
-    versions = _published_for_file(client, database, drive, item_id)
+def _version_record(client, database, drive, item_id, version_id=None, *, file=False, node=None):
+    versions = _published_for_file(client, database, drive, item_id, node=node)
     if not versions:
         raise AppError("no version for that file")
     if version_id is None:
@@ -521,13 +691,14 @@ def _version_record(client, database, drive, item_id, version_id=None, *, file=F
         chosen = next((item for item in versions if item["version_id"] == version_id), None)
         if chosen is None:
             raise AppError("no version at that id")
+    storage_id = chosen.get("storage_id") or item_id
     if not file:
-        return chosen["version_id"], chosen["row"]
+        return chosen["version_id"], chosen["row"], storage_id
     row = client.read_key(
-        database, FILE_SCHEMA_NAME, item_id, chosen["version_id"], file=True)
+        database, FILE_SCHEMA_NAME, storage_id, chosen["version_id"], file=True)
     if row is None:
         raise AppError("no version at that id")
-    return chosen["version_id"], row
+    return chosen["version_id"], row, storage_id
 
 
 def _placed_path(marker):
@@ -550,7 +721,8 @@ def _copy_version(client, database, *, file_id, out, version_id=None):
         raise AppError("no file at that id")
     if version_id is not None:
         version_id = require_name(version_id, "version id")
-    version, row = _version_record(client, database, drive, file_id, version_id, file=True)
+    version, row, _storage = _version_record(
+        client, database, drive, file_id, version_id, file=True, node=node)
     fields = row.get("record") if isinstance(row.get("record"), dict) else None
     if not isinstance(fields, dict):
         raise AppError("LastDB returned an invalid FileVersion")

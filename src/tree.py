@@ -283,6 +283,9 @@ def load_tree(client, database):
     database, drive = open_drive(client, database)
     actions = list_actions(client, database, drive)
     items, activity = replay(actions)
+    from files import annotate_conflict_activity, materialize_conflict_copies
+    materialize_conflict_copies(items, actions)
+    annotate_conflict_activity(activity, actions)
     return database, drive, items, activity
 
 
@@ -328,7 +331,7 @@ def list_folder(client, database, *, parent_id=""):
                 "parent_id": node["parent_id"],
             })
     from files import attach_thumbnails
-    attach_thumbnails(client, database, children, drive=drive)
+    attach_thumbnails(client, database, children, drive=drive, items=items)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
