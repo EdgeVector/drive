@@ -28,6 +28,8 @@ from files import (
     _published_for_file,
     _require_attach,
     _version_fields,
+    conflict_item_id,
+    conflict_losers,
     published_versions,
 )
 from links import folder_link, write_folder_link
@@ -294,6 +296,15 @@ def _resolved_contents_history(client, database, file_id, actions):
     return history
 
 
+def _purged_conflict_replace(client, database, actions, items, file_id, version_id):
+    """A losing replace whose conflict copy was purged no longer has bytes."""
+    if _shared_version_row(client, database, file_id, version_id) is not None:
+        return False
+    if version_id not in conflict_losers(actions):
+        return False
+    return conflict_item_id(version_id) not in items
+
+
 def _conflict_source_in_folder(items, source_id, folder_id):
     """True when the conflict original is still a live file under the shared folder."""
     node = items.get(source_id) if isinstance(source_id, str) else None
@@ -482,6 +493,10 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
     if existing is not None and existing.get("kind") != "file":
         raise AppError("the shared database already has a non-file at that id")
     for row in history:
+        if row["action"] == "replace_contents" and _purged_conflict_replace(
+                client, personal_database, personal_actions, personal_items,
+                file_id, row["version_id"]):
+            continue
         _write_copied_version(
             client, personal_database, shared_database, file_id=file_id, name=name,
             parent_id=parent_id, version_id=row["version_id"], action=row["action"],

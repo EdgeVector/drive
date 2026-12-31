@@ -208,11 +208,19 @@ def _delete_absent_versions(client, database, actions, live_items):
     return len(mutations), removed
 
 
-def _drop_snapshot(file_id, version):
+def _snapshot_base(client, database):
+    """Personal snapshots stay unscoped. A shared copy is under its database id."""
+    from setting import show_drive
     root = _app_data() / "file-versions"
-    folder = root / file_id / version
+    if database == show_drive(client).get("database"):
+        return root
+    return root / database
+
+
+def _drop_snapshot(base, file_id, version):
+    folder = base / file_id / version
     shutil.rmtree(folder, ignore_errors=True)
-    parent = root / file_id
+    parent = base / file_id
     if parent.is_dir() and not any(parent.iterdir()):
         parent.rmdir()
 
@@ -221,11 +229,12 @@ def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
     """Remove snapshots only for versions this purge deleted.
 
     A replacement in progress has a snapshot before its FileVersion exists.
-    Leave every snapshot that purge did not confirm deleted.
+    Leave every snapshot that purge did not confirm deleted. Shared copies use
+    the shared database namespace, so purging them leaves personal snapshots.
     """
-    root = _app_data() / "file-versions"
+    base = _snapshot_base(client, database)
     for file_id in sorted(doomed):
-        folder = root / file_id
+        folder = base / file_id
         if not folder.is_dir():
             continue
         kept = set(keep.get(file_id, set()))
@@ -235,7 +244,7 @@ def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
         for child in list(folder.iterdir()):
             if child.name in kept or child.name in present:
                 continue
-            _drop_snapshot(file_id, child.name)
+            _drop_snapshot(base, file_id, child.name)
     for source, version in sorted(deleted_births):
         if version in keep.get(source, set()):
             continue
@@ -245,7 +254,7 @@ def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
                 present = True
                 break
         if not present:
-            _drop_snapshot(source, version)
+            _drop_snapshot(base, source, version)
 
 
 def purge_item(client, database, *, item_id):

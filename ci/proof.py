@@ -293,6 +293,11 @@ def compile_sources():
             "share create --folder must copy a legacy initial FileVersion")
     require("source_storage_id" in share_src and "_conflict_source_in_folder" in share_src,
             "share create --folder must copy a conflict file whose original left the folder")
+    require("_purged_conflict_replace" in share_src,
+            "share create --folder must skip a conflict replace whose bytes were purged")
+    trash_src = (ROOT / "src" / "trash.py").read_text(encoding="utf-8")
+    require("_snapshot_base" in trash_src and "show_drive" in trash_src,
+            "purge must drop shared snapshots without removing personal originals")
     require("_refuse_nested_links" in share_src,
             "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
@@ -2339,6 +2344,16 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
         ])
         require(personal_got.get("sha256") == expected.get("sha256"),
                 "downloading a personal version after share failed the hash check")
+    app_json(lastdb_env, ["trash", "put", "--db", shared_id, "--item", file_id])
+    app_json(lastdb_env, ["trash", "purge", "--db", shared_id, "--item", file_id])
+    for expected in version_items:
+        personal_out = folder / ("personal-after-purge-" + expected["version_id"] + ".txt")
+        personal_got = app_json(lastdb_env, [
+            "version", "get", file_id, expected["version_id"],
+            "--db", personal_database, "--out", str(personal_out),
+        ])
+        require(personal_got.get("sha256") == expected.get("sha256"),
+                "purging the shared copy removed a personal original version")
 
     after_personal = app_json(
         lastdb_env, ["folder", "list", "--db", personal_database])
@@ -2541,6 +2556,100 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             "sharing Kept changed the private conflict folder")
     print("share create --folder copied a conflict copy whose original had moved out",
           flush=True)
+
+    purged = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "PurgedKeep",
+    ]).get("folder") or {}
+    purged_id = purged.get("id")
+    require(isinstance(purged_id, str) and purged_id,
+            "purged-conflict share folder create returned no id")
+    purge_base = folder / "purged-base.txt"
+    purge_left = folder / "purged-left.txt"
+    purge_right = folder / "purged-right.txt"
+    purge_base.write_bytes(b"purged-base\n")
+    purge_left.write_bytes(b"purged-left\n")
+    purge_right.write_bytes(b"purged-right\n")
+    purge_added = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(purge_base),
+        "--parent", purged_id, "--name", "notes.txt",
+    ]).get("file") or {}
+    purge_file = purge_added.get("id")
+    purge_version = purge_added.get("version_id")
+    require(isinstance(purge_file, str) and purge_file
+            and isinstance(purge_version, str) and purge_version,
+            "purged-conflict file add returned no id")
+
+    def second_sees_purge_base():
+        try:
+            listed = second(["version", "list", purge_file, "--db", personal_database])
+        except ProofError:
+            return None
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("version_id") == purge_version for row in rows):
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, second_sees_purge_base,
+               "the second device did not see the PurgedKeep base version")
+    purge_left_run = app_json(lastdb_env, [
+        "file", "replace", purge_file, "--db", personal_database,
+        "--path", str(purge_left), "--version", purge_version,
+    ])
+    purge_right_run = second([
+        "file", "replace", purge_file, "--db", personal_database,
+        "--path", str(purge_right), "--version", purge_version,
+    ])
+    purge_left_id = (purge_left_run.get("file") or {}).get("version_id") or purge_left_run.get("action_id")
+    purge_right_id = (purge_right_run.get("file") or {}).get("version_id") or purge_right_run.get("action_id")
+    require(isinstance(purge_left_id, str) and isinstance(purge_right_id, str)
+            and purge_left_id != purge_right_id,
+            "PurgedKeep conflict replaces did not return two version ids")
+    purge_loser = min(purge_left_id, purge_right_id)
+    purge_conflict = conflict_item_id(purge_loser)
+
+    def purged_conflict_ready():
+        try:
+            listed = app_json(lastdb_env, [
+                "folder", "list", "--db", personal_database, "--parent", purged_id,
+            ])
+            other = second(["folder", "list", "--db", personal_database, "--parent", purged_id])
+        except ProofError:
+            return None
+        if listed.get("items") != other.get("items"):
+            return None
+        ids = _ids(listed)
+        if purge_file in ids and purge_conflict in ids:
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, purged_conflict_ready,
+               "both devices did not show the PurgedKeep conflict copy")
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", purge_conflict])
+    app_json(lastdb_env, ["trash", "purge", "--db", personal_database, "--item", purge_conflict])
+    purged_listing = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", purged_id,
+    ])
+    require(purge_file in _ids(purged_listing) and purge_conflict not in _ids(purged_listing),
+            "purging the conflict copy did not leave the original file")
+    purged_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", purged_id],
+        timeout=240)
+    try:
+        purged_shared = json.loads(purged_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create --folder after a purged conflict did not print JSON") from error
+    require(isinstance(purged_shared, dict),
+            "share create --folder after a purged conflict did not print a JSON object")
+    purged_shared_id = purged_shared.get("database")
+    require(isinstance(purged_shared_id, str) and len(purged_shared_id) == 64,
+            "share create --folder after a purged conflict returned no database id")
+    shared_purged = app_json(lastdb_env, [
+        "folder", "list", "--db", purged_shared_id, "--parent", purged_id,
+    ])
+    require(purge_file in _ids(shared_purged) and purge_conflict not in _ids(shared_purged),
+            "sharing after a purged conflict recreated the deleted conflict copy")
+    print("share create --folder stayed shareable after a purged conflict copy", flush=True)
 
 
 def folder_tree(list_folder, database):
