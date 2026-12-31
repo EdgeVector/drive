@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from drive import action_id as mint_action_id  # noqa: E402
-from files import versions_from_rows  # noqa: E402
+from files import published_versions, versions_from_rows  # noqa: E402
 from tree import replay  # noqa: E402
 
 
@@ -878,7 +878,56 @@ def prove_version_order_independence():
         else:
             require(fingerprint == baseline,
                     "version list changed for another arrival order")
+    actions = [
+        _action("20260101T000000000001Z-a", action="add_file", item_id="d-proof",
+                item_kind="file", parent_id="", name="story.txt"),
+        _action("20260101T000000000002Z-b", action="replace_contents", item_id="d-proof",
+                item_kind="file", parent_id="", name=""),
+        _action("20260101T000000000003Z-c", action="replace_contents", item_id="d-proof",
+                item_kind="file", parent_id="", name=""),
+        _action("20260101T000000000004Z-mid", action="replace_contents", item_id="d-proof",
+                item_kind="file", parent_id="", name=""),
+        _action("20260101T000000000010Z-late", action="replace_contents", item_id="d-proof",
+                item_kind="file", parent_id="", name=""),
+    ]
+    orphan = row("20260101T000000000011Z-orphan", 13, "f" * 64)
+    published_rows = rows + [orphan]
+    published_baseline = None
+    published_orders = [list(published_rows)]
+    published_orders.append(list(reversed(published_rows)))
+    published_orders.append(published_rows[3:] + published_rows[:3])
+    for index, sample in enumerate(itertools.permutations(published_rows[:4])):
+        published_orders.append(list(sample) + published_rows[4:])
+        if index >= 11:
+            break
+    action_orders = [list(actions), list(reversed(actions)), actions[2:] + actions[:2]]
+    for row_order in published_orders:
+        for action_order in action_orders:
+            listed = published_versions(row_order, action_order, "d-proof")
+            fingerprint = tuple(
+                (item["version_id"], item["size"], item["sha256"], item["media_type"])
+                for item in listed
+            )
+            if published_baseline is None:
+                published_baseline = fingerprint
+                require([item[0] for item in fingerprint] == [row["key"]["range"] for row in rows],
+                        "published version list included an unpublished FileVersion")
+                require(len(fingerprint) == len(rows),
+                        "published version list dropped a committed FileVersion")
+            else:
+                require(fingerprint == published_baseline,
+                        "published version list changed for another arrival order")
+    legacy_rows = [row("20260101T000000000000Z-legacy", 2, "9" * 64)]
+    legacy_actions = [
+        _action("20260101T000000000099Z-add", action="add_file", item_id="d-proof",
+                item_kind="file", parent_id="", name="legacy.txt"),
+    ]
+    legacy = published_versions(legacy_rows, legacy_actions, "d-proof")
+    require([item["version_id"] for item in legacy] == ["20260101T000000000000Z-legacy"],
+            "legacy add_file FileVersion was dropped from the version list")
     print(f"version list order independence held across {len(orders)} arrival orders", flush=True)
+    print(f"published version list held across {len(published_orders) * len(action_orders)} arrival orders",
+          flush=True)
 
 
 def prove_replay_order_independence():

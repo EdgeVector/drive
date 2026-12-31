@@ -2,18 +2,20 @@
 
 A file is a FileVersion record whose attached file holds the bytes, plus an
 add_file DriveAction that places it in the tree. Each replace writes a new
-FileVersion and a replace_contents action that share the same version id, so
-the highest version id is the last-writer-wins contents write. A preview of
-at most 64 KiB is stored in inline_file. Until LastDB's native chunking lands,
-one file may be at most 33,554,403 bytes. Only a write grant can attach files.
-Add and replace copy the source into a private snapshot under the app data
-directory, then hash and attach that snapshot so later edits of the source
-cannot change what was stored. The thumbnail is built from that same
-snapshot. LastDB links the attached path, so a successful write keeps the
-snapshot. A failed write removes the snapshot only after a read confirms that
-FileVersion was not written. Download checks the stored size and SHA-256
-before writing the bytes. Version list sorts by version id, so the same
-FileVersion set yields the same list in any arrival order.
+FileVersion and a replace_contents action that share the same version id, in
+one LastDB write, so the highest committed version id is the last-writer-wins
+contents write. A FileVersion is published only when that contents action is
+present. A preview of at most 64 KiB is stored in inline_file. Until LastDB's
+native chunking lands, one file may be at most 33,554,403 bytes. Only a write
+grant can attach files. Add and replace copy the source into a private
+snapshot under the app data directory, then hash and attach that snapshot so
+later edits of the source cannot change what was stored. The thumbnail is
+built from that same snapshot. LastDB links the attached path, so a successful
+write keeps the snapshot. A failed write removes the snapshot only after a
+read confirms that FileVersion was not written. Download checks the stored
+size and SHA-256 before writing the bytes, and fetches only the requested
+version's attached file. Version list sorts by version id, so the same
+actions and FileVersion set yield the same list in any arrival order.
 """
 
 from __future__ import annotations
@@ -26,10 +28,10 @@ import secrets
 import shutil
 from pathlib import Path
 
-from drive import FILE_SCHEMA, action_id, latest_action_id, require_name, write_action
+from drive import FILE_SCHEMA, action_id, latest_action_id, prepare_action, require_name
 from errors import AppError
 from thumbnail import THUMB_LIMIT, make_thumbnail
-from tree import _visible, load_tree
+from tree import _visible, list_actions, load_tree
 
 
 FILE_LIMIT = 33_554_403
@@ -118,8 +120,8 @@ def _version_row(client, database, item, version):
     return None
 
 
-def _store_version(client, database, *, item, version, source, stored_name):
-    """Snapshot, hash, thumbnail, and write one FileVersion. Same path for add and replace."""
+def _prepare_version(source, *, item, version, stored_name):
+    """Snapshot, hash, and thumbnail one version. The caller writes it."""
     if source.stat().st_size > FILE_LIMIT:
         raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
     folder, snapshot = _private_snapshot(source, item=item, version=version)
@@ -139,7 +141,7 @@ def _store_version(client, database, *, item, version, source, stored_name):
         thumb_folder, thumb_path = _thumbnail_path(item, version)
         thumb_path.write_bytes(thumb_bytes)
         thumb_hash = hashlib.sha256(thumb_bytes).hexdigest()
-        client.write(database, [{
+        mutation = {
             "schema": FILE_SCHEMA_NAME,
             "op": "create",
             "key": {"hash": item, "range": version},
@@ -158,26 +160,59 @@ def _store_version(client, database, *, item, version, source, stored_name):
                 "name": thumb_name,
                 "media_type": thumb_media,
             },
-        }])
+        }
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        if thumb_folder is not None:
+            shutil.rmtree(thumb_folder, ignore_errors=True)
+        raise
+    return {
+        "folder": folder,
+        "thumb_folder": thumb_folder,
+        "thumb_hash": thumb_hash,
+        "mutation": mutation,
+        "size": size,
+        "sha256": digest,
+        "media_type": media,
+    }
+
+
+def _commit_version(client, database, *, item, version, prepared, action_mutation):
+    """Write the FileVersion and its contents action together."""
+    try:
+        client.write(database, [prepared["mutation"], action_mutation])
     except Exception:
         # LastDB links the attach path. A write error does not prove the
         # FileVersion never landed, so keep the snapshot unless a read shows
         # that version is absent. The thumbnail path is only the write source.
         if _version_absent(client, database, item, version):
-            shutil.rmtree(folder, ignore_errors=True)
-            if thumb_folder is not None:
-                shutil.rmtree(thumb_folder, ignore_errors=True)
+            shutil.rmtree(prepared["folder"], ignore_errors=True)
+            if prepared["thumb_folder"] is not None:
+                shutil.rmtree(prepared["thumb_folder"], ignore_errors=True)
         raise
     stored = _version_row(client, database, item, version)
     inline = stored.get("inline_file") if isinstance(stored, dict) else None
-    if isinstance(inline, dict) and inline.get("blob_id") == thumb_hash and thumb_folder is not None:
+    thumb_folder = prepared["thumb_folder"]
+    if isinstance(inline, dict) and inline.get("blob_id") == prepared["thumb_hash"] and thumb_folder is not None:
         shutil.rmtree(thumb_folder, ignore_errors=True)
     return {
-        "size": size,
-        "sha256": digest,
-        "media_type": media,
+        "size": prepared["size"],
+        "sha256": prepared["sha256"],
+        "media_type": prepared["media_type"],
         "thumbnail": thumbnail_view(inline) if isinstance(inline, dict) else None,
     }
+
+
+def _next_contents_id(client, database, drive, item=None):
+    """Mint a version id after every action and FileVersion id already seen."""
+    latest = latest_action_id(client, database, drive)
+    if item:
+        for row in client.read_range(database, FILE_SCHEMA_NAME, item, file=False):
+            key = row.get("key") if isinstance(row, dict) and isinstance(row.get("key"), dict) else {}
+            version = key.get("range")
+            if isinstance(version, str) and version > latest:
+                latest = version
+    return action_id(latest)
 
 
 def add_file(client, database, *, path, parent_id="", name=None):
@@ -194,12 +229,14 @@ def add_file(client, database, *, path, parent_id="", name=None):
     stored_name = require_name(name if isinstance(name, str) and name else source.name,
                                "file name with --name")
     item = file_id()
-    version = action_id(latest_action_id(client, database, drive))
-    stored = _store_version(
-        client, database, item=item, version=version, source=source, stored_name=stored_name)
-    written = write_action(
+    version = _next_contents_id(client, database, drive)
+    prepared = _prepare_version(source, item=item, version=version, stored_name=stored_name)
+    _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="add_file", item_id=item,
         item_kind="file", parent_id=parent_id, name=stored_name, action_key=version)
+    stored = _commit_version(
+        client, database, item=item, version=version, prepared=prepared,
+        action_mutation=action_mutation)
     return {
         "database": database,
         "drive": drive,
@@ -214,7 +251,7 @@ def add_file(client, database, *, path, parent_id="", name=None):
             "media_type": stored["media_type"],
             "thumbnail": stored["thumbnail"],
         },
-        "action_id": written["action_id"],
+        "action_id": action_key,
     }
 
 
@@ -229,12 +266,15 @@ def replace_file(client, database, *, file_id, path):
     source = Path(path)
     if not source.is_file():
         raise AppError("name a local file with --path")
-    version = action_id(latest_action_id(client, database, drive))
-    stored = _store_version(
-        client, database, item=file_id, version=version, source=source, stored_name=node["name"])
-    written = write_action(
+    version = _next_contents_id(client, database, drive, item=file_id)
+    prepared = _prepare_version(
+        source, item=file_id, version=version, stored_name=node["name"])
+    _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="replace_contents", item_id=file_id,
         item_kind="file", parent_id=node["parent_id"], name="", action_key=version)
+    stored = _commit_version(
+        client, database, item=file_id, version=version, prepared=prepared,
+        action_mutation=action_mutation)
     return {
         "database": database,
         "drive": drive,
@@ -249,7 +289,7 @@ def replace_file(client, database, *, file_id, path):
             "media_type": stored["media_type"],
             "thumbnail": stored["thumbnail"],
         },
-        "action_id": written["action_id"],
+        "action_id": action_key,
     }
 
 
@@ -269,7 +309,7 @@ def list_files(client, database, *, parent_id=""):
                 "name": node["name"],
                 "parent_id": node["parent_id"],
             })
-    attach_thumbnails(client, database, children)
+    attach_thumbnails(client, database, children, drive=drive)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
@@ -311,38 +351,110 @@ def thumbnail_view(marker):
     }
 
 
+def _version_fields(row):
+    if not isinstance(row, dict):
+        raise AppError("LastDB returned an invalid FileVersion")
+    key = row.get("key") if isinstance(row.get("key"), dict) else {}
+    version = key.get("range")
+    if not isinstance(version, str) or not version:
+        raise AppError("a FileVersion has no version id")
+    fields = row.get("record") if isinstance(row.get("record"), dict) else None
+    if not isinstance(fields, dict):
+        raise AppError("LastDB returned an invalid FileVersion")
+    size = fields.get("file_size_bytes")
+    digest = fields.get("file_sha256")
+    media = fields.get("file_media_type")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise AppError("the file version has no size")
+    if not isinstance(digest, str) or len(digest) != 64:
+        raise AppError("the file version has no SHA-256")
+    return {
+        "version_id": version,
+        "size": size,
+        "sha256": digest,
+        "media_type": media if isinstance(media, str) else "",
+        "row": row,
+    }
+
+
 def versions_from_rows(rows):
     """Build the version list from FileVersion rows. Arrival order does not matter."""
     items = []
     seen = set()
     for row in rows:
-        if not isinstance(row, dict):
-            raise AppError("LastDB returned an invalid FileVersion")
-        key = row.get("key") if isinstance(row.get("key"), dict) else {}
-        version = key.get("range")
-        if not isinstance(version, str) or not version:
-            raise AppError("a FileVersion has no version id")
-        if version in seen:
+        item = _version_fields(row)
+        if item["version_id"] in seen:
             raise AppError("a FileVersion id was repeated")
-        seen.add(version)
-        fields = row.get("record") if isinstance(row.get("record"), dict) else None
-        if not isinstance(fields, dict):
-            raise AppError("LastDB returned an invalid FileVersion")
-        size = fields.get("file_size_bytes")
-        digest = fields.get("file_sha256")
-        media = fields.get("file_media_type")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            raise AppError("the file version has no size")
-        if not isinstance(digest, str) or len(digest) != 64:
-            raise AppError("the file version has no SHA-256")
+        seen.add(item["version_id"])
         items.append({
-            "version_id": version,
-            "size": size,
-            "sha256": digest,
-            "media_type": media if isinstance(media, str) else "",
+            "version_id": item["version_id"],
+            "size": item["size"],
+            "sha256": item["sha256"],
+            "media_type": item["media_type"],
         })
     items.sort(key=lambda item: item["version_id"])
     return items
+
+
+def _contents_action_ids(actions, file_id):
+    ids = []
+    add_id = None
+    for entry in actions:
+        record = entry.get("record") if isinstance(entry, dict) else None
+        if not isinstance(record, dict) or record.get("item_id") != file_id:
+            continue
+        kind = record.get("action")
+        action_key = entry.get("action_id")
+        if not isinstance(action_key, str) or not action_key:
+            continue
+        if kind == "add_file":
+            add_id = action_key
+            ids.append(action_key)
+        elif kind == "replace_contents":
+            ids.append(action_key)
+    return set(ids), add_id
+
+
+def published_versions(rows, actions, file_id):
+    """Versions whose contents action is present. Arrival order does not matter.
+
+    A FileVersion is published when its id matches an add_file or
+    replace_contents action for this file. Older LastDrive adds used a
+    different id for the FileVersion and the add_file action; that initial
+    unmatched FileVersion is kept as the legacy first version. An unmatched
+    later FileVersion is an unpublished write and is omitted.
+    """
+    parsed = []
+    seen = set()
+    for row in rows:
+        item = _version_fields(row)
+        if item["version_id"] in seen:
+            raise AppError("a FileVersion id was repeated")
+        seen.add(item["version_id"])
+        parsed.append(item)
+    parsed.sort(key=lambda item: item["version_id"])
+    action_ids, add_id = _contents_action_ids(actions, file_id)
+    matched = [item for item in parsed if item["version_id"] in action_ids]
+    matched_ids = {item["version_id"] for item in matched}
+    published = list(matched)
+    if add_id and add_id not in matched_ids:
+        unmatched = [item for item in parsed if item["version_id"] not in action_ids]
+        if unmatched:
+            published.append(unmatched[0])
+    published.sort(key=lambda item: item["version_id"])
+    return [{
+        "version_id": item["version_id"],
+        "size": item["size"],
+        "sha256": item["sha256"],
+        "media_type": item["media_type"],
+        "row": item["row"],
+    } for item in published]
+
+
+def _published_for_file(client, database, drive, file_id):
+    actions = list_actions(client, database, drive)
+    rows = client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False)
+    return published_versions(rows, actions, file_id)
 
 
 def list_versions(client, database, *, file_id):
@@ -351,8 +463,7 @@ def list_versions(client, database, *, file_id):
     node = items.get(file_id)
     if node is None or node["kind"] != "file" or not _visible(items, node):
         raise AppError("no file at that id")
-    rows = client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False)
-    versions = versions_from_rows(rows)
+    versions = _published_for_file(client, database, drive, file_id)
     if not versions:
         raise AppError("no version for that file")
     return {
@@ -360,61 +471,53 @@ def list_versions(client, database, *, file_id):
         "drive": drive,
         "file_id": file_id,
         "name": node["name"],
-        "items": versions,
+        "items": [{
+            "version_id": item["version_id"],
+            "size": item["size"],
+            "sha256": item["sha256"],
+            "media_type": item["media_type"],
+        } for item in versions],
     }
 
 
-def _latest_inline(client, database, item_id):
-    """Latest FileVersion without placing the attached file."""
-    rows = client.read_range(database, FILE_SCHEMA_NAME, item_id, file=False)
-    latest = None
-    for row in rows:
-        if not isinstance(row, dict):
-            raise AppError("LastDB returned an invalid FileVersion")
-        key = row.get("key") if isinstance(row.get("key"), dict) else {}
-        version = key.get("range")
-        if not isinstance(version, str) or not version:
-            raise AppError("a FileVersion has no version id")
-        if latest is None or version > latest[0]:
-            latest = (version, row)
-    if latest is None:
+def _current_published(client, database, drive, item_id):
+    versions = _published_for_file(client, database, drive, item_id)
+    if not versions:
         return None
-    return latest[1]
+    return versions[-1]
 
 
-def attach_thumbnails(client, database, children):
-    """Add each file's inline thumbnail. Does not read the attached file."""
+def attach_thumbnails(client, database, children, *, drive=None):
+    """Add each file's current published thumbnail. Does not read the attached file."""
+    if drive is None:
+        drive = database
+    actions = list_actions(client, database, drive)
     for child in children:
         if child.get("kind") != "file":
             continue
-        row = _latest_inline(client, database, child["id"])
+        rows = client.read_range(database, FILE_SCHEMA_NAME, child["id"], file=False)
+        versions = published_versions(rows, actions, child["id"])
+        row = versions[-1]["row"] if versions else None
         child["thumbnail"] = thumbnail_view(row.get("inline_file") if isinstance(row, dict) else None)
 
 
-def _version_record(client, database, item_id, version_id=None, *, file=False):
-    rows = client.read_range(database, FILE_SCHEMA_NAME, item_id, file=file)
+def _version_record(client, database, drive, item_id, version_id=None, *, file=False):
+    versions = _published_for_file(client, database, drive, item_id)
+    if not versions:
+        raise AppError("no version for that file")
     if version_id is None:
-        latest = None
-        for row in rows:
-            if not isinstance(row, dict):
-                raise AppError("LastDB returned an invalid FileVersion")
-            key = row.get("key") if isinstance(row.get("key"), dict) else {}
-            version = key.get("range")
-            if not isinstance(version, str) or not version:
-                raise AppError("a FileVersion has no version id")
-            if latest is None or version > latest[0]:
-                latest = (version, row)
-        if latest is None:
-            raise AppError("no version for that file")
-        return latest
-    for row in rows:
-        if not isinstance(row, dict):
-            raise AppError("LastDB returned an invalid FileVersion")
-        key = row.get("key") if isinstance(row.get("key"), dict) else {}
-        version = key.get("range")
-        if version == version_id:
-            return version, row
-    raise AppError("no version at that id")
+        chosen = versions[-1]
+    else:
+        chosen = next((item for item in versions if item["version_id"] == version_id), None)
+        if chosen is None:
+            raise AppError("no version at that id")
+    if not file:
+        return chosen["version_id"], chosen["row"]
+    row = client.read_key(
+        database, FILE_SCHEMA_NAME, item_id, chosen["version_id"], file=True)
+    if row is None:
+        raise AppError("no version at that id")
+    return chosen["version_id"], row
 
 
 def _placed_path(marker):
@@ -437,7 +540,7 @@ def _copy_version(client, database, *, file_id, out, version_id=None):
         raise AppError("no file at that id")
     if version_id is not None:
         version_id = require_name(version_id, "version id")
-    version, row = _version_record(client, database, file_id, version_id, file=True)
+    version, row = _version_record(client, database, drive, file_id, version_id, file=True)
     fields = row.get("record") if isinstance(row.get("record"), dict) else None
     if not isinstance(fields, dict):
         raise AppError("LastDB returned an invalid FileVersion")
