@@ -25,7 +25,11 @@ shows the item at the drive root, and the same trash actions replay to the
 same tree in any arrival order. On the second device, a folder listing shows
 text, image, and PDF names before any attached file is downloaded; file open
 then checks each hash, prints text, writes the image and PDF, and refuses a
-binary with a message to use file get.
+binary with a message to use file get. The same live run is the M1 story on
+two devices: setting on, folders, add and get, thumbnails, versions, conflict
+copies, trash, restore, delete forever, and open, with both devices ending on
+the same tree. Offline replay of the same actions in any arrival order still
+reaches one tree.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -567,7 +571,22 @@ def _tree_fingerprint(items, activity):
 FILE_LIMIT = 33_554_403
 
 
-def prove_file_round_trip(lastdb_env, database):
+def wait_second(second, args, check, message, *, timeout=60):
+    """Poll the second device until check(body) is true. No sleep."""
+
+    def probe():
+        try:
+            body = second(args)
+        except ProofError:
+            return None
+        if check(body):
+            return body
+        return None
+
+    return poll_until(time.monotonic() + timeout, probe, message)
+
+
+def prove_file_round_trip(lastdb_env, database, *, second=None):
     """Add synthetic files, download them, and refuse one byte over 33554403."""
     import hashlib
     folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-files"
@@ -637,7 +656,7 @@ def prove_file_round_trip(lastdb_env, database):
     # Same-length rewrite of the source after add must not change the stored bytes.
     mutable = folder / "mutable.bin"
     first = b"A" * 4096
-    second = b"B" * 4096
+    rewritten = b"B" * 4096
     mutable.write_bytes(first)
     muted = app_json(lastdb_env, [
         "file", "add", "--db", database, "--path", str(mutable), "--name", "mutable.bin",
@@ -646,7 +665,7 @@ def prove_file_round_trip(lastdb_env, database):
     first_digest = hashlib.sha256(first).hexdigest()
     require(muted_item.get("sha256") == first_digest,
             "file add did not store the SHA-256 of the snapshot")
-    mutable.write_bytes(second)
+    mutable.write_bytes(rewritten)
     muted_out = folder / "out-mutable.bin"
     muted_got = app_json(lastdb_env, [
         "file", "get", muted_item.get("id"), "--db", database, "--out", str(muted_out),
@@ -655,7 +674,7 @@ def prove_file_round_trip(lastdb_env, database):
             "download changed after the source was rewritten")
     require(muted_got.get("sha256") == first_digest == muted_item.get("sha256"),
             "stored SHA-256 did not match the downloaded bytes after the source changed")
-    require(muted_got.get("sha256") != hashlib.sha256(second).hexdigest(),
+    require(muted_got.get("sha256") != hashlib.sha256(rewritten).hexdigest(),
             "download followed the rewritten source instead of the snapshot")
     muted_thumb = muted_item.get("thumbnail") if isinstance(muted_item.get("thumbnail"), dict) else {}
     listed_after = app_json(lastdb_env, ["file", "list", "--db", database])
@@ -666,12 +685,36 @@ def prove_file_round_trip(lastdb_env, database):
     require(isinstance(muted_thumb.get("sha256"), str)
             and listed_mutable.get("thumbnail", {}).get("sha256") == muted_thumb.get("sha256"),
             "thumbnail changed after the source was rewritten")
-    require(listed_thumb != second, "thumbnail followed the rewritten source")
+    require(listed_thumb != rewritten, "thumbnail followed the rewritten source")
     added.append(muted_item.get("id"))
     total += len(first)
     print(f"file round trip checked {len(added)} files totaling {total} bytes", flush=True)
-    print(f"attached files measured: {len(added)} files, {total} bytes", flush=True)
     print("stored SHA-256 matched downloaded bytes after source rewrite", flush=True)
+    if second is None:
+        return
+    want = set(added)
+
+    def second_lists_files():
+        try:
+            body = second(["file", "list", "--db", database])
+        except ProofError:
+            return None
+        ids = set(_ids(body))
+        if want <= ids:
+            return body
+        return None
+
+    poll_until(time.monotonic() + 60, second_lists_files,
+               "the second device did not list the round-trip files")
+    for file_id in added:
+        out = folder / ("out-b-" + file_id)
+        got = second(["file", "get", file_id, "--db", database, "--out", str(out)])
+        require(got.get("file_id") == file_id and isinstance(got.get("sha256"), str),
+                "the second device did not download a round-trip file")
+        size, digest = _file_digest(out)
+        require(size == got.get("size") and digest == got.get("sha256"),
+                "the second device download did not match its reported hash")
+    print("second device listed and downloaded the round-trip files", flush=True)
 
 
 def _png_chunk(tag, data):
@@ -711,7 +754,21 @@ def _require_thumbnail(row, label):
     return raw
 
 
-def prove_folder_thumbnails(lastdb_env, database):
+def _file_digest(path):
+    import hashlib
+    hasher = hashlib.sha256()
+    size = 0
+    with Path(path).open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+    return size, hasher.hexdigest()
+
+
+def prove_folder_thumbnails(lastdb_env, database, *, second=None):
     """Folder listing shows thumbnails and does not download the full files."""
     import json
     folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-thumbs"
@@ -769,9 +826,34 @@ def prove_folder_thumbnails(lastdb_env, database):
     require(out.read_bytes() == large and got.get("size") == len(large),
             "downloading the large image after the listing did not match")
     print("folder listing showed thumbnails without downloading the full files", flush=True)
+    if second is None:
+        return
+
+    def second_thumbs():
+        try:
+            body = second(["folder", "list", "--db", database, "--parent", parent])
+        except ProofError:
+            return None
+        rows = {row.get("name"): row for row in body.get("items") or [] if isinstance(row, dict)}
+        if not set(added) <= set(rows):
+            return None
+        return body, rows
+
+    listed_b, rows_b = poll_until(
+        time.monotonic() + 60, second_thumbs,
+        "the second device did not list the thumbnail folder")
+    listing_b = json.dumps(listed_b, sort_keys=True)
+    require(len(listing_b) < len(large),
+            "the second-device thumbnail listing grew as large as the full image")
+    require(_require_thumbnail(rows_b["small.png"], "second-device small image thumbnail") == small,
+            "the second device small image thumbnail did not match the image bytes")
+    large_thumb_b = _require_thumbnail(rows_b["large.png"], "second-device large image thumbnail")
+    require(large_thumb_b.startswith(b"\x89PNG\r\n\x1a\n") and len(large_thumb_b) < len(large),
+            "the second device large image thumbnail was not a smaller PNG")
+    print("second device showed thumbnails without downloading the full files", flush=True)
 
 
-def prove_file_versions(lastdb_env, database):
+def prove_file_versions(lastdb_env, database, *, second=None):
     """Three versions of one file are listed, and each opens with its own hash."""
     import hashlib
     folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-versions"
@@ -858,6 +940,32 @@ def prove_file_versions(lastdb_env, database):
             or "name a local file" in (refused.stderr or ""),
             "file replace without a local path was not refused")
     print("three versions of one file listed and each opened with its own hash", flush=True)
+    if second is None:
+        return
+    want_ids = [row["version_id"] for row in versions]
+
+    listed_b = wait_second(
+        second, ["version", "list", file_id, "--db", database],
+        lambda body: [row.get("version_id") for row in body.get("items") or []
+                      if isinstance(row, dict)] == sorted(want_ids),
+        "the second device did not list the three versions")
+    rows_b = listed_b.get("items") if isinstance(listed_b.get("items"), list) else []
+    require([row.get("version_id") for row in rows_b] == sorted(want_ids),
+            "the second device version list was not sorted by version id")
+    for row in rows_b:
+        want = by_id.get(row.get("version_id"))
+        require(isinstance(want, dict), "the second device named an unknown version")
+        require(row.get("sha256") == want["sha256"] and row.get("size") == want["size"],
+                "the second device version list did not keep each version's own hash")
+        out = folder / ("out-b-" + row["version_id"])
+        got = second([
+            "version", "get", file_id, row["version_id"], "--db", database, "--out", str(out),
+        ])
+        require(out.read_bytes() == want["payload"],
+                "the second device did not open that version's own bytes")
+        require(got.get("sha256") == want["sha256"] and got.get("size") == want["size"],
+                "the second device version get did not check that version's own hash")
+    print("second device listed three versions and opened each with its own hash", flush=True)
 
 
 def prove_version_order_independence():
@@ -1516,6 +1624,50 @@ def prove_trash_order_independence():
         print(f"trash {label} order independence held", flush=True)
 
 
+def measure_attached_files(list_cmd, database):
+    """Count live and trashed files and their version bytes for the 16 MiB list note."""
+    files = []
+    seen = set()
+
+    def walk(parent):
+        args = ["folder", "list", "--db", database]
+        if parent:
+            args.extend(["--parent", parent])
+        listing = list_cmd(args)
+        for row in listing.get("items") or []:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            if row.get("kind") == "folder":
+                walk(row["id"])
+            elif row.get("kind") == "file" and row["id"] not in seen:
+                seen.add(row["id"])
+                files.append(row["id"])
+
+    walk("")
+    trash = list_cmd(["trash", "list", "--db", database])
+    for row in trash.get("items") or []:
+        if isinstance(row, dict) and row.get("kind") == "file" and isinstance(row.get("id"), str):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                files.append(row["id"])
+    versions = 0
+    total = 0
+    for file_id in files:
+        listed = list_cmd(["version", "list", file_id, "--db", database])
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        for row in rows:
+            size = row.get("size") if isinstance(row, dict) else None
+            if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+                versions += 1
+                total += size
+    print(
+        f"attached files measured: {len(files)} files, {versions} versions, {total} bytes "
+        f"(cloud attachment list limit 16777216 bytes)",
+        flush=True,
+    )
+    return len(files), versions, total
+
+
 def _ids(listing):
     rows = listing.get("items") if isinstance(listing.get("items"), list) else []
     return sorted(
@@ -1548,6 +1700,14 @@ def prove_trash(lastdb_env, database, *, second_list):
     require(file_id not in _ids(inside), "trashed file stayed in the folder listing")
     trashed = app_json(lastdb_env, ["trash", "list", "--db", database])
     require(file_id in _ids(trashed), "trash list did not show the trashed file")
+    wait_second(
+        second_list, ["trash", "list", "--db", database],
+        lambda body: file_id in _ids(body),
+        "the second device did not list the trashed file")
+    wait_second(
+        second_list, ["folder", "list", "--db", database, "--parent", box_id],
+        lambda body: file_id not in _ids(body),
+        "the second device still listed the trashed file")
 
     refused = lastdb_env([
         "dev", "exec", "owner", "--", "lastdb", "app", "run", "lastdrive",
@@ -1563,6 +1723,10 @@ def prove_trash(lastdb_env, database, *, second_list):
     require(restored.get("parent_id") == box_id, "restore in place left the original folder")
     inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", box_id])
     require(file_id in _ids(inside), "restored file did not return to its folder")
+    wait_second(
+        second_list, ["folder", "list", "--db", database, "--parent", box_id],
+        lambda body: file_id in _ids(body),
+        "the second device did not see the restored file in its folder")
 
     app_json(lastdb_env, ["trash", "put", "--db", database, "--item", file_id])
     app_json(lastdb_env, ["trash", "put", "--db", database, "--item", box_id])
@@ -1573,6 +1737,10 @@ def prove_trash(lastdb_env, database, *, second_list):
             "restore with a trashed parent did not show the file at the drive root")
     root = app_json(lastdb_env, ["folder", "list", "--db", database])
     require(file_id in _ids(root), "restored file was not listed at the drive root")
+    wait_second(
+        second_list, ["folder", "list", "--db", database],
+        lambda body: file_id in _ids(body),
+        "the second device did not list the file restored to the drive root")
     app_json(lastdb_env, ["trash", "restore", "--db", database, "--item", box_id])
     inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", box_id])
     require(file_id not in _ids(inside),
@@ -1598,6 +1766,10 @@ def prove_trash(lastdb_env, database, *, second_list):
     app_json(lastdb_env, ["trash", "restore", "--db", database, "--item", nest_id])
     inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", nest_id])
     require(leaf_id in _ids(inside), "folder restore did not bring its file back")
+    wait_second(
+        second_list, ["folder", "list", "--db", database, "--parent", nest_id],
+        lambda body: leaf_id in _ids(body),
+        "the second device did not see the file after the folder was restored")
 
     app_json(lastdb_env, ["trash", "put", "--db", database, "--item", nest_id])
     purged = app_json(lastdb_env, ["trash", "purge", "--db", database, "--item", nest_id])
@@ -2015,6 +2187,12 @@ def check_manifest(*, stop=True, exercise=False):
             require(turned_b.get("database") == database and turned_b.get("drive") == drive,
                     "the second device did not open the same personal drive")
             print("second device opened the same personal drive", flush=True)
+            from_b = app_on(binary, second_home, relay, [
+                "folder", "create", "--db", database, "--name", "FromB",
+            ])
+            from_b_id = (from_b.get("folder") or {}).get("id")
+            require(isinstance(from_b_id, str) and from_b_id,
+                    "the second device did not create a folder")
 
             def trees():
                 try:
@@ -2028,8 +2206,8 @@ def check_manifest(*, stop=True, exercise=False):
 
             before = poll_until(time.monotonic() + 60, trees,
                                 "the two devices did not show the same tree before the crossed moves")
-            require(sorted(row["name"] for row in before) == ["Alpha", "Beta", "Proof"],
-                    "the shared tree did not list Alpha, Beta, and Proof")
+            require(sorted(row["name"] for row in before) == ["Alpha", "Beta", "FromB", "Proof"],
+                    "the shared tree did not list Alpha, Beta, FromB, and Proof")
 
             move_a = "99991231T235959000001Z-movea"
             move_b = "99991231T235959000002Z-moveb"
@@ -2054,7 +2232,7 @@ def check_manifest(*, stop=True, exercise=False):
                     return None
                 roots = {row["name"]: row for row in left}
                 beta_row = roots.get("Beta")
-                if set(roots) != {"Beta", "Proof"} or not isinstance(beta_row, dict):
+                if set(roots) != {"Beta", "FromB", "Proof"} or not isinstance(beta_row, dict):
                     return None
                 children = beta_row.get("children") or []
                 if [row.get("name") for row in children] != ["Alpha"]:
@@ -2101,20 +2279,28 @@ def check_manifest(*, stop=True, exercise=False):
             require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
                     "folder creates after a future action id did not stay ordered")
             print("folder creates stayed writable after a future action id", flush=True)
-            prove_file_round_trip(lastdb_env, database)
-            prove_folder_thumbnails(lastdb_env, database)
-            prove_file_versions(lastdb_env, database)
+            second_app = lambda args: app_on(binary, second_home, relay, args)
+            prove_file_round_trip(lastdb_env, database, second=second_app)
+            prove_folder_thumbnails(lastdb_env, database, second=second_app)
+            prove_file_versions(lastdb_env, database, second=second_app)
             prove_file_conflicts(
                 lastdb_env, database,
-                second_replace=lambda args: app_on(binary, second_home, relay, args))
+                second_replace=second_app)
             prove_trash(
                 lastdb_env, database,
-                second_list=lambda args: app_on(binary, second_home, relay, args))
+                second_list=second_app)
             prove_preview_second_device(
                 lastdb_env, database,
-                second_open=lambda args: app_on(binary, second_home, relay, args),
+                second_open=second_app,
                 second_run=lambda args, expect=0: run_device(
                     binary, second_home, relay, args, timeout=60, expect=expect))
+            owner_tree = folder_tree(lambda args: app_json(lastdb_env, args), database)
+            second_tree = folder_tree(second_app, database)
+            require(owner_tree == second_tree,
+                    "the two devices did not end the M1 story on the same tree")
+            measure_attached_files(lambda args: app_json(lastdb_env, args), database)
+            measure_attached_files(second_app, database)
+            print("full M1 story passed on two devices", flush=True)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
