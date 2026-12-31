@@ -294,11 +294,11 @@ def load_tree(client, database):
     database, drive = open_drive(client, database)
     actions = list_actions(client, database, drive)
     items, activity = replay(actions)
-    return database, drive, items, activity
+    return database, drive, items, activity, actions
 
 
 def create_folder(client, database, *, name, parent_id=""):
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, _actions = load_tree(client, database)
     name = require_name(name, "folder name with --name")
     parent_id = parent_id if isinstance(parent_id, str) else ""
     if parent_id:
@@ -323,7 +323,7 @@ def create_folder(client, database, *, name, parent_id=""):
 
 
 def list_folder(client, database, *, parent_id=""):
-    database, drive, items, _activity = load_tree(client, database)
+    database, drive, items, _activity, actions = load_tree(client, database)
     parent_id = parent_id if isinstance(parent_id, str) else ""
     if parent_id:
         parent = items.get(parent_id)
@@ -339,7 +339,8 @@ def list_folder(client, database, *, parent_id=""):
                 "parent_id": node["parent_id"],
             })
     from files import attach_thumbnails
-    attach_thumbnails(client, database, children, drive=drive, items=items)
+    attach_thumbnails(
+        client, database, children, drive=drive, items=items, actions=actions)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,
@@ -350,7 +351,7 @@ def list_folder(client, database, *, parent_id=""):
 
 
 def list_activity(client, database):
-    database, drive, _items, activity = load_tree(client, database)
+    database, drive, _items, activity, _actions = load_tree(client, database)
     return {
         "database": database,
         "drive": drive,
