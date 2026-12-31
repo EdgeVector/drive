@@ -1,7 +1,7 @@
 {
   "app_id": "lastdrive",
   "app_api_version": 6,
-  "version": "0.0.14",
+  "version": "0.0.15",
   "source": "https://github.com/EdgeVector/drive.git",
   "audience": "public",
   "metadata": {
@@ -69,6 +69,10 @@
         "created_at": {
           "type": "date_time",
           "description": "When this action was written, RFC 3339."
+        },
+        "expected_version": {
+          "type": "string",
+          "description": "For replace_contents: the FileVersion id this edit started from. Absent on older LastDrive writes, which keep last-writer-wins."
         }
       }
     },

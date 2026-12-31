@@ -16,7 +16,10 @@ byte over the 33554403-byte limit, shows that mutating the source after add
 leaves the stored SHA-256 matched to the downloaded bytes, and shows that a
 folder listing returns thumbnails without downloading the full files, and
 lists three versions of one file so each opens with its own hash. The same
-FileVersion set yields the same version list in any arrival order.
+FileVersion set yields the same version list in any arrival order. Two
+devices replacing the same file from the same base keep both edits: the
+highest action id keeps the original name, and the other becomes a
+deterministic conflict copy, the same in any arrival order.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -41,7 +44,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from drive import action_id as mint_action_id  # noqa: E402
-from files import published_versions, versions_from_rows  # noqa: E402
+from files import (  # noqa: E402
+    conflict_file_name,
+    conflict_item_id,
+    conflict_losers,
+    conflict_marker,
+    published_versions,
+    versions_from_rows,
+)
 from tree import replay  # noqa: E402
 
 
@@ -938,6 +948,268 @@ def prove_version_order_independence():
           flush=True)
 
 
+def prove_conflict_order_independence():
+    """Same concurrent replaces, many arrival orders, one winner and one conflict copy."""
+    base = "20260101T000000000001Z-base"
+    low = "20260101T000000000010Z-lowx"
+    high = "20260101T000000000020Z-high"
+    file_id = "d-conflict-proof"
+    actions = [
+        _action(base, action="add_file", item_id=file_id, item_kind="file",
+                parent_id="", name="notes.txt"),
+        _action(low, action="replace_contents", item_id=file_id, item_kind="file",
+                parent_id="", name="", expected_version=base),
+        _action(high, action="replace_contents", item_id=file_id, item_kind="file",
+                parent_id="", name="", expected_version=base),
+    ]
+
+    def row(version, digest):
+        return {
+            "key": {"hash": file_id, "range": version},
+            "record": {
+                "file_size_bytes": len(digest),
+                "file_media_type": "text/plain",
+                "file_sha256": digest,
+            },
+        }
+
+    rows = [
+        row(base, "1" * 64),
+        row(low, "a" * 64),
+        row(high, "b" * 64),
+    ]
+    want_conflict_name = conflict_file_name("notes.txt", low)
+    want_conflict_id = conflict_item_id(low)
+    require(want_conflict_name == "notes (conflict 2026-01-01 0000 lowx).txt",
+            f"conflict name was {want_conflict_name}")
+    require(want_conflict_name == conflict_file_name("notes.txt", low),
+            "conflict name was not deterministic")
+    long_stem = "n" * 120 + ".txt"
+    shortened = conflict_file_name(long_stem, low)
+    require(len(shortened) <= 128 and shortened.endswith(".txt"),
+            "a long conflict name was not shortened on the stem")
+    require(conflict_marker_ok(shortened, low),
+            "shortening a long name changed the conflict marker")
+    bare = conflict_file_name("README", low)
+    require(bare == "README (conflict 2026-01-01 0000 lowx)",
+            f"a name without an extension was {bare}")
+    long_ext = "x." + ("e" * 100)
+    long_named = conflict_file_name(long_ext, low)
+    require(len(long_named) <= 128 and conflict_marker_ok(long_named, low),
+            "a long extension made the conflict name unusable")
+    rename_id = "20260101T000000000030Z-renm"
+    rename_actions = actions + [
+        _action(rename_id, action="rename", item_id=want_conflict_id,
+                item_kind="file", parent_id="", name="kept-conflict.txt"),
+    ]
+    baseline = None
+    orders = [list(actions), list(reversed(actions)), actions[1:] + actions[:1]]
+    for sample in itertools.permutations(actions):
+        orders.append(list(sample))
+        if len(orders) >= 12:
+            break
+    rename_orders = [list(rename_actions), list(reversed(rename_actions))]
+    row_orders = [list(rows), list(reversed(rows)), rows[1:] + rows[:1]]
+    for action_order in orders:
+        items, activity = replay(action_order)
+        losers = conflict_losers(action_order)
+        require(losers == {low}, f"conflict losers were {losers}")
+        original = items.get(file_id)
+        conflict = items.get(want_conflict_id)
+        require(isinstance(original, dict) and original.get("name") == "notes.txt",
+                "the original file did not keep its name")
+        require(isinstance(conflict, dict) and conflict.get("name") == want_conflict_name,
+                f"the conflict copy was missing or misnamed: {conflict}")
+        require(conflict.get("conflict_source_id") == file_id
+                and conflict.get("conflict_version_id") == low,
+                "the conflict copy did not point at the losing version")
+        events = {row["action_id"]: row for row in activity}
+        require(events.get(high, {}).get("applied") is True
+                and events.get(high, {}).get("reason") == "",
+                "the winning replace was not applied on the original")
+        require(events.get(low, {}).get("reason") == "conflict_copy",
+                "the losing replace was not marked as a conflict copy")
+        for row_order in row_orders:
+            listed = published_versions(row_order, action_order, file_id)
+            fingerprint = (
+                tuple(
+                    (item["version_id"], item["size"], item["sha256"])
+                    for item in listed
+                ),
+                want_conflict_name,
+                want_conflict_id,
+                conflict.get("name"),
+                original.get("name"),
+            )
+            if baseline is None:
+                baseline = fingerprint
+                require([item["version_id"] for item in listed] == [base, high],
+                        "published versions on the original included the losing replace")
+            else:
+                require(fingerprint == baseline,
+                        "conflict resolution changed for another arrival order")
+    for action_order in rename_orders:
+        items, activity = replay(action_order)
+        conflict = items.get(want_conflict_id)
+        require(isinstance(conflict, dict) and conflict.get("name") == "kept-conflict.txt",
+                f"renaming a conflict copy left {conflict}")
+        events = {row["action_id"]: row for row in activity}
+        require(events.get(rename_id, {}).get("applied") is True,
+                "renaming a conflict copy was ignored")
+    # Legacy replace_contents without expected_version stay last-writer-wins.
+    legacy_actions = [
+        _action(base, action="add_file", item_id=file_id, item_kind="file",
+                parent_id="", name="notes.txt"),
+        _action(low, action="replace_contents", item_id=file_id, item_kind="file",
+                parent_id="", name=""),
+        _action(high, action="replace_contents", item_id=file_id, item_kind="file",
+                parent_id="", name=""),
+    ]
+    require(conflict_losers(legacy_actions) == set(),
+            "legacy replaces without expected_version created conflict copies")
+    legacy_items, _legacy_activity = replay(legacy_actions)
+    require(want_conflict_id not in legacy_items,
+            "legacy replaces materialized a conflict copy")
+    print(f"conflict copy order independence held across {len(orders) + len(rename_orders)} arrival orders",
+          flush=True)
+
+
+def conflict_marker_ok(name, action_id):
+    return " " + conflict_marker(action_id) in name or name.endswith(conflict_marker(action_id))
+
+
+def prove_file_conflicts(lastdb_env, database, *, second_replace):
+    """Two devices replace the same base; both edits exist with deterministic names."""
+    import hashlib
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-conflicts"
+    folder.mkdir(parents=True, exist_ok=True)
+    base_path = folder / "base.txt"
+    left_path = folder / "left.txt"
+    right_path = folder / "right.txt"
+    base_bytes = b"shared-base\n"
+    left_bytes = b"device-a-edit\n"
+    right_bytes = b"device-b-edit-longer\n"
+    base_path.write_bytes(base_bytes)
+    left_path.write_bytes(left_bytes)
+    right_path.write_bytes(right_bytes)
+    created = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(base_path), "--name", "notes.txt",
+    ])
+    item = created.get("file") if isinstance(created.get("file"), dict) else {}
+    file_id = item.get("id")
+    base_version = item.get("version_id")
+    require(isinstance(file_id, str) and file_id, "conflict proof file add returned no id")
+    require(isinstance(base_version, str) and base_version,
+            "conflict proof file add returned no version id")
+
+    def wait_second_sees_base():
+        try:
+            listed = second_replace(["version", "list", file_id, "--db", database])
+        except ProofError:
+            return None
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("version_id") == base_version for row in rows):
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, wait_second_sees_base,
+               "the second device did not see the shared base version")
+    left = app_json(lastdb_env, [
+        "file", "replace", file_id, "--db", database, "--path", str(left_path),
+        "--version", base_version,
+    ])
+    right = second_replace([
+        "file", "replace", file_id, "--db", database, "--path", str(right_path),
+        "--version", base_version,
+    ])
+    left_file = left.get("file") if isinstance(left.get("file"), dict) else {}
+    right_file = right.get("file") if isinstance(right.get("file"), dict) else {}
+    left_id = left_file.get("version_id") or left.get("action_id")
+    right_id = right_file.get("version_id") or right.get("action_id")
+    require(isinstance(left_id, str) and isinstance(right_id, str),
+            "conflict replaces did not return version ids")
+    require(left_file.get("expected_version") == base_version
+            and right_file.get("expected_version") == base_version,
+            "conflict replaces did not record the shared base version")
+    require(left_id != right_id, "both devices reused one replace id")
+    winner = max(left_id, right_id)
+    loser = min(left_id, right_id)
+    winner_bytes = left_bytes if winner == left_id else right_bytes
+    loser_bytes = right_bytes if winner == left_id else left_bytes
+    want_name = conflict_file_name("notes.txt", loser)
+    want_id = conflict_item_id(loser)
+
+    def synced():
+        try:
+            first = app_json(lastdb_env, ["folder", "list", "--db", database])
+            second = second_replace(["folder", "list", "--db", database])
+        except ProofError:
+            return None
+        if first.get("items") != second.get("items"):
+            return None
+        rows = first.get("items") if isinstance(first.get("items"), list) else []
+        by_id = {
+            row.get("id"): row for row in rows
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        original = by_id.get(file_id)
+        conflict = by_id.get(want_id)
+        if not isinstance(original, dict) or original.get("name") != "notes.txt":
+            return None
+        if not isinstance(conflict, dict) or conflict.get("name") != want_name:
+            return None
+        return {"notes.txt": original, want_name: conflict}
+
+    listing = poll_until(time.monotonic() + 60, synced,
+                         "both devices did not show the same original and conflict copy")
+    out_original = folder / "out-original.txt"
+    out_conflict = folder / "out-conflict.txt"
+    got_original = app_json(lastdb_env, [
+        "file", "get", file_id, "--db", database, "--out", str(out_original),
+    ])
+    got_conflict = app_json(lastdb_env, [
+        "file", "get", want_id, "--db", database, "--out", str(out_conflict),
+    ])
+    require(out_original.read_bytes() == winner_bytes,
+            "the original file did not keep the winning edit")
+    require(out_conflict.read_bytes() == loser_bytes,
+            "the conflict copy did not keep the losing edit")
+    require(got_original.get("sha256") == hashlib.sha256(winner_bytes).hexdigest(),
+            "original download hash did not match the winning edit")
+    require(got_conflict.get("sha256") == hashlib.sha256(loser_bytes).hexdigest(),
+            "conflict download hash did not match the losing edit")
+    require(got_original.get("version_id") == winner,
+            "original current version was not the winning action id")
+    require(got_conflict.get("version_id") == loser,
+            "conflict copy version was not the losing action id")
+    versions = app_json(lastdb_env, ["version", "list", file_id, "--db", database])
+    version_ids = [row.get("version_id") for row in versions.get("items") or []
+                   if isinstance(row, dict)]
+    require(loser not in version_ids,
+            "the losing replace stayed published on the original file")
+    require(winner in version_ids and base_version in version_ids,
+            "the original file lost the base or winning version")
+    second_original = folder / "out-original-b.txt"
+    second_conflict = folder / "out-conflict-b.txt"
+    second_got = second_replace([
+        "file", "get", file_id, "--db", database, "--out", str(second_original),
+    ])
+    second_conflict_got = second_replace([
+        "file", "get", want_id, "--db", database, "--out", str(second_conflict),
+    ])
+    require(second_original.read_bytes() == winner_bytes
+            and second_conflict.read_bytes() == loser_bytes,
+            "the second device did not open the same original and conflict bytes")
+    require(second_got.get("sha256") == got_original.get("sha256")
+            and second_conflict_got.get("sha256") == got_conflict.get("sha256"),
+            "the second device did not report the same hashes")
+    print(
+        "two devices kept both offline edits: "
+        f"original={listing['notes.txt']['name']} conflict={listing[want_name]['name']}",
+        flush=True,
+    )
+
+
 def prove_replay_order_independence():
     """Same conflicting actions, many arrival orders, one tree."""
     actions = [
@@ -1427,6 +1699,9 @@ def check_manifest(*, stop=True, exercise=False):
             prove_file_round_trip(lastdb_env, database)
             prove_folder_thumbnails(lastdb_env, database)
             prove_file_versions(lastdb_env, database)
+            prove_file_conflicts(
+                lastdb_env, database,
+                second_replace=lambda args: app_on(binary, second_home, relay, args))
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
@@ -1460,6 +1735,7 @@ def main():
     compile_sources()
     prove_replay_order_independence()
     prove_version_order_independence()
+    prove_conflict_order_independence()
     check_manifest(exercise=True)
     return 0
 

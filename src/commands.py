@@ -84,7 +84,9 @@ def dispatch(client, args):
         if args.verb == "get":
             return get_file(client, args.db, file_id=args.file_id, out=args.out)
         if args.verb == "replace":
-            return replace_file(client, args.db, file_id=args.file_id, path=args.path)
+            return replace_file(
+                client, args.db, file_id=args.file_id, path=args.path,
+                version=getattr(args, "version", None))
         if args.verb == "list":
             return list_files(client, args.db, parent_id=args.parent or "")
         return not_built("file " + args.verb)

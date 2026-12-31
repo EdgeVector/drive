@@ -76,7 +76,7 @@ def _parent_chain_hits(items, start, target):
     return False
 
 
-def _apply(items, entry):
+def _apply(items, entry, losers=None):
     record = entry["record"]
     kind = _text(record, "action")
     item_id = _text(record, "item_id")
@@ -154,6 +154,11 @@ def _apply(items, entry):
         node = items.get(item_id)
         if node is None:
             event["reason"] = "missing item"
+        elif losers and entry["action_id"] in losers:
+            from files import birth_conflict_copy
+            birth_conflict_copy(items, node, entry["action_id"])
+            event["applied"] = True
+            event["reason"] = "conflict_copy"
         else:
             event["applied"] = True
     return event
@@ -168,6 +173,8 @@ def replay(actions):
     becomes valid, then competes by its own action id. The same action set
     always yields the same tree.
     """
+    from files import conflict_losers
+    losers = conflict_losers(actions)
     ordered = sorted(actions, key=lambda entry: entry["action_id"])
     items = {}
     outcomes = {}
@@ -175,6 +182,10 @@ def replay(actions):
     pending = []
 
     def superseded(entry):
+        # A losing same-base replace still becomes a conflict copy even when a
+        # later contents write already won on the original file.
+        if entry["action_id"] in losers:
+            return False
         item_id = _text(entry["record"], "item_id")
         fields = _fields_written(_text(entry["record"], "action"))
         if not fields:
@@ -227,7 +238,7 @@ def replay(actions):
                     outcomes[entry["action_id"]] = superseded_event(entry)
                     progressed = True
                     continue
-                event = _apply(items, entry)
+                event = _apply(items, entry, losers)
                 if unfinished(event):
                     waiting.append(entry)
                     continue
@@ -241,7 +252,7 @@ def replay(actions):
         if superseded(entry):
             outcomes[entry["action_id"]] = superseded_event(entry)
             continue
-        event = _apply(items, entry)
+        event = _apply(items, entry, losers)
         if unfinished(event):
             pending.append(entry)
             continue
@@ -253,7 +264,7 @@ def replay(actions):
         if superseded(entry):
             outcomes[entry["action_id"]] = superseded_event(entry)
         else:
-            outcomes[entry["action_id"]] = _apply(items, entry)
+            outcomes[entry["action_id"]] = _apply(items, entry, losers)
     activity = [outcomes[entry["action_id"]] for entry in ordered]
     return items, activity
 
@@ -328,7 +339,7 @@ def list_folder(client, database, *, parent_id=""):
                 "parent_id": node["parent_id"],
             })
     from files import attach_thumbnails
-    attach_thumbnails(client, database, children, drive=drive)
+    attach_thumbnails(client, database, children, drive=drive, items=items)
     children.sort(key=lambda item: (item["name"], item["id"]))
     return {
         "database": database,

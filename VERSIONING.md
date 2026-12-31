@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.14 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.15 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -15,17 +15,22 @@ snapshot of at most 33554403 bytes as a FileVersion with its attached file,
 and a preview of at most 65536 bytes in inline_file. The FileVersion range id
 and the `add_file` action id are the same value. `lastdrive file replace`
 writes another FileVersion and a `replace_contents` action that share one
-version id, in one LastDB write, so the highest committed version id is the
-last-writer-wins contents write. A FileVersion is current only after that
-contents action is present. LastDB links the attached path, so a successful
-add or replace keeps the snapshot. A failed write removes the snapshot only
-after confirming that FileVersion was not written. `lastdrive folder list`
-shows those thumbnails without reading the attached file. `lastdrive file get`
-downloads the current version and checks size and SHA-256, placing only that
-version's attached file. `lastdrive version list` lists every published
-version sorted by version id. `lastdrive version get` opens one older
-version. Only a write grant can attach files. Trash commands are still
-landing. The app is experimental. Increment the minor version on an
+version id, in one LastDB write, and records the expected base version on that
+action (the current published version, or `--version`). Among replaces from
+the same base, the highest action id keeps the original name; every other
+replace becomes a conflict copy named
+`stem (conflict YYYY-MM-DD HHMM xxxx).ext` from the losing action id. Older
+`replace_contents` actions without `expected_version` keep last-writer-wins.
+A FileVersion is current on the original file only after that contents action
+is present and did not lose a same-base conflict. LastDB links the attached
+path, so a successful add or replace keeps the snapshot. A failed write
+removes the snapshot only after confirming that FileVersion was not written.
+`lastdrive folder list` shows those thumbnails without reading the attached
+file. `lastdrive file get` downloads the current version and checks size and
+SHA-256, placing only that version's attached file. `lastdrive version list`
+lists every published version sorted by version id. `lastdrive version get`
+opens one older version. Only a write grant can attach files. Trash commands
+are still landing. The app is experimental. Increment the minor version on an
 incompatible change and the patch version on a compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
