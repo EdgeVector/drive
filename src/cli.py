@@ -72,6 +72,14 @@ def parser():
     file_get.add_argument("file_id", help="File id")
     file_get.add_argument("--db", required=True, help="Drive database name or id")
     file_get.add_argument("--out", required=True, help="Where to write the bytes")
+    file_open = file_cmd.add_parser(
+        "open", parents=[shared],
+        help="Open text, an image, or a PDF after checking its hash")
+    file_open.add_argument("file_id", help="File id")
+    file_open.add_argument("--db", required=True, help="Drive database name or id")
+    file_open.add_argument(
+        "--out",
+        help="Where to write an image or PDF. Optional for text")
     file_replace = file_cmd.add_parser(
         "replace", parents=[shared], help="Replace a file's contents with a new version")
     file_replace.add_argument("file_id", help="File id")

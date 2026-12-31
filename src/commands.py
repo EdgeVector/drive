@@ -2,7 +2,7 @@
 
 from drive import create_drive, show_action, write_action
 from errors import AppError
-from files import add_file, get_file, get_version, list_files, list_versions, replace_file
+from files import add_file, get_file, get_version, list_files, list_versions, open_file, replace_file
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
 from trash import list_trash, purge_item, restore_item, trash_item
 from tree import create_folder, list_activity, list_folder
@@ -84,6 +84,8 @@ def dispatch(client, args):
                             name=args.name)
         if args.verb == "get":
             return get_file(client, args.db, file_id=args.file_id, out=args.out)
+        if args.verb == "open":
+            return open_file(client, args.db, file_id=args.file_id, out=getattr(args, "out", None))
         if args.verb == "replace":
             return replace_file(
                 client, args.db, file_id=args.file_id, path=args.path,

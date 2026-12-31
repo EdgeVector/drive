@@ -1,4 +1,4 @@
-"""Add a file, replace its contents, list versions, and download one.
+"""Add a file, replace its contents, list versions, download, and open one.
 
 A file is a FileVersion record whose attached file holds the bytes, plus an
 add_file DriveAction that places it in the tree. Each replace writes a new
@@ -17,7 +17,10 @@ stored. The thumbnail is built from that same snapshot. LastDB links the
 attached path, so a successful write keeps the snapshot. A failed write
 removes the snapshot only after a read confirms that FileVersion was not
 written. Download checks the stored size and SHA-256 before writing the
-bytes, and fetches only the requested version's attached file. Version list
+bytes, and fetches only the requested version's attached file. Open downloads
+that same checked version for text, images, and PDFs only; any other type is
+refused so the caller uses file get. Listings read FileVersion without the
+attached file, so a second device sees names before any download. Version list
 sorts by version id, so the same actions and FileVersion set yield the same
 list and the same conflict copies in any arrival order.
 """
@@ -737,7 +740,21 @@ def _placed_path(marker):
     raise AppError("LastDB did not place the attached file")
 
 
-def _copy_version(client, database, *, file_id, out, version_id=None):
+def _preview_kind(media_type, name):
+    """Classify a file for open: text, image, pdf, or None when preview refuses."""
+    media = media_type if isinstance(media_type, str) and media_type else _media_type(name)
+    lowered = media.lower()
+    if lowered.startswith("text/"):
+        return "text", lowered
+    if lowered.startswith("image/"):
+        return "image", lowered
+    if lowered == "application/pdf":
+        return "pdf", lowered
+    return None, lowered
+
+
+def _load_version(client, database, *, file_id, version_id=None):
+    """Download one published version and check size and SHA-256."""
     database, drive, items, _activity, actions = load_tree(client, database)
     file_id = require_name(file_id, "file id")
     node = items.get(file_id)
@@ -764,12 +781,8 @@ def _copy_version(client, database, *, file_id, out, version_id=None):
         raise AppError("download failed the size or SHA-256 check")
     if isinstance(marker_size, int) and marker_size != expected_size:
         raise AppError("download failed the size or SHA-256 check")
-    destination = Path(out)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(placed.read_bytes())
-    written_size, written_hash = _digest(destination)
-    if written_size != expected_size or written_hash != expected_hash:
-        destination.unlink(missing_ok=True)
+    payload = placed.read_bytes()
+    if len(payload) != expected_size or hashlib.sha256(payload).hexdigest() != expected_hash:
         raise AppError("download failed the size or SHA-256 check")
     return {
         "database": database,
@@ -780,8 +793,99 @@ def _copy_version(client, database, *, file_id, out, version_id=None):
         "size": expected_size,
         "sha256": expected_hash,
         "media_type": fields.get("file_media_type") or "",
-        "out": str(destination),
+        "payload": payload,
     }
+
+
+def _write_checked(payload, *, out, expected_size, expected_hash):
+    destination = Path(out)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(payload)
+    written_size, written_hash = _digest(destination)
+    if written_size != expected_size or written_hash != expected_hash:
+        destination.unlink(missing_ok=True)
+        raise AppError("download failed the size or SHA-256 check")
+    return str(destination)
+
+
+def _copy_version(client, database, *, file_id, out, version_id=None):
+    loaded = _load_version(client, database, file_id=file_id, version_id=version_id)
+    path = _write_checked(
+        loaded["payload"],
+        out=out,
+        expected_size=loaded["size"],
+        expected_hash=loaded["sha256"],
+    )
+    return {
+        "database": loaded["database"],
+        "drive": loaded["drive"],
+        "file_id": loaded["file_id"],
+        "version_id": loaded["version_id"],
+        "name": loaded["name"],
+        "size": loaded["size"],
+        "sha256": loaded["sha256"],
+        "media_type": loaded["media_type"],
+        "out": path,
+    }
+
+
+def open_file(client, database, *, file_id, out=None):
+    """Open text, an image, or a PDF after checking size and SHA-256.
+
+    Text is returned in the result. An image or PDF is written to --out.
+    Any other media type is refused before the attached file is fetched; use
+    file get instead.
+    """
+    database, drive, items, _activity, actions = load_tree(client, database)
+    file_id = require_name(file_id, "file id")
+    node = items.get(file_id)
+    if node is None or node["kind"] != "file" or not _visible(items, node):
+        raise AppError("no file at that id")
+    version, row, _storage = _version_record(
+        client, database, drive, file_id, None, file=False, node=node, actions=actions)
+    fields = row.get("record") if isinstance(row.get("record"), dict) else None
+    if not isinstance(fields, dict):
+        raise AppError("LastDB returned an invalid FileVersion")
+    media_field = fields.get("file_media_type") or ""
+    kind, media = _preview_kind(media_field, node["name"])
+    if kind is None:
+        raise AppError("preview only opens text, images, and PDFs; use file get")
+    if kind in ("image", "pdf") and not out:
+        raise AppError("open an image or PDF with --out")
+    loaded = _load_version(client, database, file_id=file_id)
+    if loaded["version_id"] != version:
+        raise AppError("the current version changed while opening")
+    result = {
+        "database": loaded["database"],
+        "drive": loaded["drive"],
+        "file_id": loaded["file_id"],
+        "version_id": loaded["version_id"],
+        "name": loaded["name"],
+        "kind": kind,
+        "size": loaded["size"],
+        "sha256": loaded["sha256"],
+        "media_type": media,
+    }
+    if kind == "text":
+        try:
+            result["text"] = loaded["payload"].decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise AppError("preview only opens UTF-8 text; use file get") from error
+        if out:
+            result["out"] = _write_checked(
+                loaded["payload"],
+                out=out,
+                expected_size=loaded["size"],
+                expected_hash=loaded["sha256"],
+            )
+        return result
+    result["out"] = _write_checked(
+        loaded["payload"],
+        out=out,
+        expected_size=loaded["size"],
+        expected_hash=loaded["sha256"],
+    )
+    return result
 
 
 def get_file(client, database, *, file_id, out):
