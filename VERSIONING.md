@@ -12,7 +12,9 @@ inside itself stays pending until it becomes valid, and is otherwise undone
 and shown by `lastdrive activity list`. `lastdrive file add` copies the source
 into a private snapshot under the app data directory, then stores that
 snapshot of at most 33554403 bytes as a FileVersion with its attached file.
-LastDB links the attached path, so a successful add keeps the snapshot. `lastdrive file get` downloads that
+LastDB links the attached path, so a successful add keeps the snapshot. A
+failed add removes the snapshot only after confirming that FileVersion was
+not written. `lastdrive file get` downloads that
 version and checks size and SHA-256. Only a write grant can attach files.
 Versions and trash commands are still landing. The app is experimental.
 Increment the minor version on an incompatible change and the patch version on

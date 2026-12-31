@@ -6,7 +6,8 @@ chunking lands, one file may be at most 33,554,403 bytes. Only a write grant
 can attach files. Add copies the source into a private snapshot under the app data directory,
 then hashes and attaches that snapshot so later edits of the source cannot
 change what was stored. LastDB links the attached path, so a successful add
-keeps the snapshot; a failed add removes it. Download checks the stored size
+keeps the snapshot. A failed add removes the snapshot only after a read
+confirms that FileVersion was not written. Download checks the stored size
 and SHA-256 before writing the bytes.
 """
 
@@ -64,6 +65,19 @@ def _app_data():
     return root
 
 
+def _version_absent(client, database, item, version):
+    """True only when a successful read shows this FileVersion was not written."""
+    try:
+        rows = client.read_range(database, FILE_SCHEMA_NAME, item, file=False)
+    except Exception:
+        return False
+    for row in rows:
+        key = row.get("key") if isinstance(row, dict) else None
+        if isinstance(key, dict) and key.get("range") == version:
+            return False
+    return True
+
+
 def _private_snapshot(source, *, item, version):
     """Copy the source once under app data; hash and attach only that copy."""
     folder = _app_data() / "file-versions" / item / version
@@ -118,9 +132,11 @@ def add_file(client, database, *, path, parent_id="", name=None):
             },
         }])
     except Exception:
-        # LastDB links the attach path; drop the unused snapshot if the version
-        # was never written. Keep it once the FileVersion exists.
-        shutil.rmtree(folder, ignore_errors=True)
+        # LastDB links the attach path. A write error does not prove the
+        # FileVersion never landed, so keep the snapshot unless a read shows
+        # that version is absent.
+        if _version_absent(client, database, item, version):
+            shutil.rmtree(folder, ignore_errors=True)
         raise
     written = write_action(
         client, database, drive=drive, action="add_file", item_id=item,
