@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.15 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.16 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -29,8 +29,16 @@ removes the snapshot only after confirming that FileVersion was not written.
 file. `lastdrive file get` downloads the current version and checks size and
 SHA-256, placing only that version's attached file. `lastdrive version list`
 lists every published version sorted by version id. `lastdrive version get`
-opens one older version. Only a write grant can attach files. Trash commands
-are still landing. The app is experimental. Increment the minor version on an
+opens one older version. Only a write grant can attach files. `lastdrive trash
+put` marks a folder or file trashed. `lastdrive trash restore` clears that
+mark. A restored item returns to its parent when that parent is live, and
+shows at the drive root when the parent is trashed or deleted forever.
+Restoring the parent later does not move the item back. Trashing a folder is
+one action; its children hide with it and return when the folder is restored.
+`lastdrive trash purge` deletes a trashed item forever and refuses a live
+item. Purging a folder also removes every descendant still under it and those
+files' version records. Trash keeps items until they are deleted forever.
+The app is experimental. Increment the minor version on an
 incompatible change and the patch version on a compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary

@@ -72,7 +72,7 @@ def _parent_chain_hits(items, start, target):
         node = items.get(current)
         if node is None:
             return False
-        current = node["parent_id"]
+        current = shown_parent(node)
     return False
 
 
@@ -108,6 +108,7 @@ def _apply(items, entry, losers=None):
             "name": _text(record, "name"),
             "parent_id": parent_id,
             "trashed": False,
+            "detached": False,
         }
         event["applied"] = True
     elif kind == "rename":
@@ -129,6 +130,7 @@ def _apply(items, entry, losers=None):
             event["reason"] = "loop"
         else:
             node["parent_id"] = new_parent
+            node["detached"] = False
             event["applied"] = True
     elif kind == "trash":
         node = items.get(item_id)
@@ -142,13 +144,29 @@ def _apply(items, entry, losers=None):
         if node is None:
             event["reason"] = "missing item"
         else:
+            # Restore only clears the trash mark. Display location is derived
+            # from the parent at this action: a missing or trashed parent
+            # shows the item at the drive root, and a later parent restore
+            # does not move it back.
             node["trashed"] = False
+            # A prior restore that already placed the item at the root stays
+            # there across a later trash and restore. Otherwise detach when
+            # the parent is missing or not visible, including a trashed ancestor.
+            if node.get("detached"):
+                node["detached"] = True
+            else:
+                parent_id = node.get("parent_id") or ""
+                parent = items.get(parent_id) if parent_id else None
+                node["detached"] = bool(parent_id) and (
+                    parent is None or parent.get("kind") != "folder"
+                    or not _visible(items, parent))
             event["applied"] = True
     elif kind == "delete_forever":
         if item_id not in items:
             event["reason"] = "missing item"
         else:
-            del items[item_id]
+            for doomed in [item_id, *descendants_under(items, item_id)]:
+                items.pop(doomed, None)
             event["applied"] = True
     else:
         node = items.get(item_id)
@@ -217,7 +235,7 @@ def replay(actions):
                 field_write[(item_id, field)] = entry["action_id"]
             if kind == "delete_forever" and field == "existence":
                 for key in list(field_write):
-                    if key[0] == item_id:
+                    if key[0] not in items:
                         del field_write[key]
 
     def unfinished(event):
@@ -269,10 +287,54 @@ def replay(actions):
     return items, activity
 
 
+def shown_parent(node):
+    """Where a live item is listed. Detached items show at the drive root."""
+    if not isinstance(node, dict):
+        return ""
+    if node.get("detached"):
+        return ""
+    parent_id = node.get("parent_id")
+    return parent_id if isinstance(parent_id, str) else ""
+
+
+def descendants_under(items, ancestor_id):
+    """Ids still listed under ancestor_id, following shown parents."""
+    found = []
+    if not isinstance(ancestor_id, str) or not ancestor_id:
+        return found
+    for node in items.values():
+        if not isinstance(node, dict) or node.get("id") == ancestor_id:
+            continue
+        current = shown_parent(node)
+        seen = set()
+        while current:
+            if current == ancestor_id:
+                found.append(node["id"])
+                break
+            if current in seen:
+                break
+            seen.add(current)
+            parent = items.get(current)
+            if parent is None:
+                break
+            current = shown_parent(parent)
+    found.sort()
+    return found
+
+
+def in_trash(items, node):
+    """True when the item is trashed or hidden because an ancestor is trashed."""
+    if not isinstance(node, dict):
+        return False
+    if node.get("trashed"):
+        return True
+    return not _visible(items, node)
+
+
 def _visible(items, node):
     if node["trashed"]:
         return False
-    current = node["parent_id"]
+    current = shown_parent(node)
     seen = set()
     while current:
         if current in seen:
@@ -281,7 +343,7 @@ def _visible(items, node):
         parent = items.get(current)
         if parent is None or parent["trashed"]:
             return False
-        current = parent["parent_id"]
+        current = shown_parent(parent)
     return True
 
 
@@ -331,12 +393,12 @@ def list_folder(client, database, *, parent_id=""):
             raise AppError("no folder at that parent")
     children = []
     for node in items.values():
-        if node["parent_id"] == parent_id and _visible(items, node):
+        if shown_parent(node) == parent_id and _visible(items, node):
             children.append({
                 "id": node["id"],
                 "kind": node["kind"],
                 "name": node["name"],
-                "parent_id": node["parent_id"],
+                "parent_id": shown_parent(node),
             })
     from files import attach_thumbnails
     attach_thumbnails(

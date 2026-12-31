@@ -19,7 +19,10 @@ lists three versions of one file so each opens with its own hash. The same
 FileVersion set yields the same version list in any arrival order. Two
 devices replacing the same file from the same base keep both edits: the
 highest action id keeps the original name, and the other becomes a
-deterministic conflict copy, the same in any arrival order.
+deterministic conflict copy, the same in any arrival order. Trash, restore,
+and delete forever hide and remove items; a restore whose parent is gone
+shows the item at the drive root, and the same trash actions replay to the
+same tree in any arrival order.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -52,7 +55,7 @@ from files import (  # noqa: E402
     published_versions,
     versions_from_rows,
 )
-from tree import replay  # noqa: E402
+from tree import replay, shown_parent  # noqa: E402
 
 
 class ProofError(Exception):
@@ -543,7 +546,8 @@ def _action(action_id, **record):
 
 def _tree_fingerprint(items, activity):
     tree = tuple(sorted(
-        (node["id"], node["kind"], node["name"], node["parent_id"], node["trashed"])
+        (node["id"], node["kind"], node["name"], node["parent_id"], node["trashed"],
+         bool(node.get("detached")))
         for node in items.values()
     ))
     log = tuple(sorted(
@@ -1347,6 +1351,277 @@ def prove_replay_order_independence():
     print(f"replay order independence held across {len(orders)} arrival orders", flush=True)
 
 
+def _listed(items, parent_id=""):
+    rows = []
+    for node in items.values():
+        if shown_parent(node) == parent_id and not node.get("trashed"):
+            # Hidden when an ancestor is trashed, matching folder list.
+            current = shown_parent(node)
+            visible = True
+            seen = set()
+            while current:
+                if current in seen:
+                    visible = False
+                    break
+                seen.add(current)
+                ancestor = items.get(current)
+                if ancestor is None or ancestor.get("trashed"):
+                    visible = False
+                    break
+                current = shown_parent(ancestor)
+            if visible:
+                rows.append(node["id"])
+    rows.sort()
+    return rows
+
+
+def prove_trash_order_independence():
+    """Trash, restore, move, and delete forever replay the same in any arrival order."""
+    conflict = [
+        _action("20260301T000000000001Z-box", action="create_folder", item_id="box",
+                parent_id="", name="Box"),
+        _action("20260301T000000000002Z-note", action="add_file", item_id="note",
+                parent_id="box", name="note.txt"),
+        _action("20260301T000000000003Z-trash", action="trash", item_id="note",
+                parent_id="box", name="note.txt"),
+        _action("20260301T000000000004Z-restore", action="restore", item_id="note",
+                parent_id="box", name="note.txt"),
+        _action("20260301T000000000005Z-move", action="move", item_id="note",
+                parent_id="box", new_parent_id=""),
+        _action("20260301T000000000006Z-purge", action="delete_forever", item_id="note",
+                parent_id="", name="note.txt"),
+    ]
+    root_restore = [
+        _action("20260301T000000000011Z-bin", action="create_folder", item_id="bin",
+                parent_id="", name="Bin"),
+        _action("20260301T000000000012Z-doc", action="add_file", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+        _action("20260301T000000000013Z-trashdoc", action="trash", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+        _action("20260301T000000000014Z-trashbin", action="trash", item_id="bin",
+                parent_id="", name="Bin"),
+        _action("20260301T000000000015Z-restoredoc", action="restore", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+        _action("20260301T000000000016Z-restorebin", action="restore", item_id="bin",
+                parent_id="", name="Bin"),
+        _action("20260301T000000000017Z-trashdoc2", action="trash", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+        _action("20260301T000000000018Z-restoredoc2", action="restore", item_id="doc",
+                parent_id="bin", name="doc.txt"),
+    ]
+    nested_restore = [
+        _action("20260301T000000000031Z-outer", action="create_folder", item_id="outer",
+                parent_id="", name="Outer"),
+        _action("20260301T000000000032Z-inner", action="create_folder", item_id="inner",
+                parent_id="outer", name="Inner"),
+        _action("20260301T000000000033Z-deep", action="add_file", item_id="deep",
+                parent_id="inner", name="deep.txt"),
+        _action("20260301T000000000034Z-trashdeep", action="trash", item_id="deep",
+                parent_id="inner", name="deep.txt"),
+        _action("20260301T000000000035Z-trashouter", action="trash", item_id="outer",
+                parent_id="", name="Outer"),
+        _action("20260301T000000000036Z-restoredeep", action="restore", item_id="deep",
+                parent_id="inner", name="deep.txt"),
+    ]
+    detached_move = [
+        _action("20260301T000000000041Z-outer", action="create_folder", item_id="move-outer",
+                parent_id="", name="MoveOuter"),
+        _action("20260301T000000000042Z-inner", action="create_folder", item_id="move-inner",
+                parent_id="move-outer", name="MoveInner"),
+        _action("20260301T000000000043Z-trashouter", action="trash", item_id="move-outer",
+                parent_id="", name="MoveOuter"),
+        _action("20260301T000000000044Z-restoreinner", action="restore", item_id="move-inner",
+                parent_id="move-outer", name="MoveInner"),
+        _action("20260301T000000000045Z-restoreouter", action="restore", item_id="move-outer",
+                parent_id="", name="MoveOuter"),
+        _action("20260301T000000000046Z-moveouter", action="move", item_id="move-outer",
+                parent_id="", new_parent_id="move-inner"),
+    ]
+    folder_purge = [
+        _action("20260301T000000000021Z-nest", action="create_folder", item_id="nest",
+                parent_id="", name="Nest"),
+        _action("20260301T000000000022Z-leaf", action="add_file", item_id="leaf",
+                parent_id="nest", name="leaf.txt"),
+        _action("20260301T000000000023Z-trashnest", action="trash", item_id="nest",
+                parent_id="", name="Nest"),
+        _action("20260301T000000000024Z-purgenest", action="delete_forever", item_id="nest",
+                parent_id="", name="Nest"),
+    ]
+
+    def orders_for(actions):
+        found = [list(actions), list(reversed(actions))]
+        found.append(actions[1:] + actions[:1])
+        found.append(actions[::2] + actions[1::2])
+        found.append(actions[1::2] + actions[::2])
+        for sample in itertools.islice(itertools.permutations(actions), 12):
+            found.append(list(sample))
+        return found
+
+    for label, actions, check in (
+        ("conflict", conflict, "gone"),
+        ("root-restore", root_restore, "root"),
+        ("nested-restore", nested_restore, "nested"),
+        ("detached-move", detached_move, "move"),
+        ("folder-purge", folder_purge, "purged"),
+    ):
+        baseline = None
+        for order in orders_for(actions):
+            items, activity = replay(order)
+            fingerprint = _tree_fingerprint(items, activity)
+            if baseline is None:
+                baseline = fingerprint
+                if check == "gone":
+                    require("note" not in items and "box" in items,
+                            "conflicting trash set did not delete the file and keep the folder")
+                    require(_listed(items) == ["box"],
+                            "conflicting trash set listed the wrong root")
+                elif check == "root":
+                    doc = items.get("doc") or {}
+                    require(doc.get("detached") is True and doc.get("trashed") is False,
+                            "restore with a gone parent did not detach the file to the root")
+                    require(_listed(items) == ["bin", "doc"],
+                            "restored file did not stay at the root after the folder returned")
+                    require(_listed(items, "bin") == [],
+                            "restoring the folder moved the file back")
+                    require(_listed(items) == ["bin", "doc"],
+                            "a second trash and restore moved the file back into the folder")
+                elif check == "nested":
+                    deep = items.get("deep") or {}
+                    require(deep.get("detached") is True and deep.get("trashed") is False,
+                            "restore under a trashed ancestor did not detach the file to the root")
+                    require("deep" in _listed(items),
+                            "restore under a trashed ancestor left the file hidden")
+                elif check == "move":
+                    outer = items.get("move-outer") or {}
+                    inner = items.get("move-inner") or {}
+                    require(inner.get("detached") is True and outer.get("parent_id") == "move-inner",
+                            "move into a folder restored to the root was treated as a loop")
+                    events = {row["action_id"]: row for row in activity}
+                    moved = events.get("20260301T000000000046Z-moveouter") or {}
+                    require(moved.get("applied") is True,
+                            "detached folder move was not applied")
+                else:
+                    require("nest" not in items and "leaf" not in items,
+                            "folder delete forever left the folder or its file")
+            else:
+                require(fingerprint == baseline,
+                        f"trash replay changed for another arrival order ({label})")
+        print(f"trash {label} order independence held", flush=True)
+
+
+def _ids(listing):
+    rows = listing.get("items") if isinstance(listing.get("items"), list) else []
+    return sorted(
+        row.get("id") for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    )
+
+
+def prove_trash(lastdb_env, database, *, second_list):
+    """Trash, restore in place or at the root, folder trash, and delete forever."""
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-trash"
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / "trash.txt"
+    source.write_bytes(b"trash-proof\n")
+
+    box = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "TrashBox",
+    ]).get("folder") or {}
+    box_id = box.get("id")
+    require(isinstance(box_id, str) and box_id, "trash proof folder create returned no id")
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(source),
+        "--parent", box_id, "--name", "inplace.txt",
+    ]).get("file") or {}
+    file_id = added.get("id")
+    require(isinstance(file_id, str) and file_id, "trash proof file add returned no id")
+
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", file_id])
+    inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", box_id])
+    require(file_id not in _ids(inside), "trashed file stayed in the folder listing")
+    trashed = app_json(lastdb_env, ["trash", "list", "--db", database])
+    require(file_id in _ids(trashed), "trash list did not show the trashed file")
+
+    refused = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run", "lastdrive",
+        "lastdrive", "--json", "trash", "purge", "--db", database, "--item", box_id,
+    ], timeout=60, expect=None)
+    require(refused.returncode != 0, "purge of a live folder was not refused")
+    require("not in trash" in (refused.stderr or ""),
+            "purge of a live item did not say it is not in trash")
+
+    restored = app_json(lastdb_env, [
+        "trash", "restore", "--db", database, "--item", file_id,
+    ]).get("item") or {}
+    require(restored.get("parent_id") == box_id, "restore in place left the original folder")
+    inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", box_id])
+    require(file_id in _ids(inside), "restored file did not return to its folder")
+
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", file_id])
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", box_id])
+    root_restore = app_json(lastdb_env, [
+        "trash", "restore", "--db", database, "--item", file_id,
+    ]).get("item") or {}
+    require(root_restore.get("parent_id") == "",
+            "restore with a trashed parent did not show the file at the drive root")
+    root = app_json(lastdb_env, ["folder", "list", "--db", database])
+    require(file_id in _ids(root), "restored file was not listed at the drive root")
+    app_json(lastdb_env, ["trash", "restore", "--db", database, "--item", box_id])
+    inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", box_id])
+    require(file_id not in _ids(inside),
+            "restoring the folder moved the file back out of the drive root")
+    root = app_json(lastdb_env, ["folder", "list", "--db", database])
+    require(file_id in _ids(root) and box_id in _ids(root),
+            "folder restore did not leave the file at the drive root")
+
+    nest = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "TrashNest",
+    ]).get("folder") or {}
+    nest_id = nest.get("id")
+    require(isinstance(nest_id, str) and nest_id, "folder trash proof create returned no id")
+    leaf = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(source),
+        "--parent", nest_id, "--name", "nested.txt",
+    ]).get("file") or {}
+    leaf_id = leaf.get("id")
+    require(isinstance(leaf_id, str) and leaf_id, "folder trash proof file add returned no id")
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", nest_id])
+    root = app_json(lastdb_env, ["folder", "list", "--db", database])
+    require(nest_id not in _ids(root), "trashed folder stayed in the root listing")
+    app_json(lastdb_env, ["trash", "restore", "--db", database, "--item", nest_id])
+    inside = app_json(lastdb_env, ["folder", "list", "--db", database, "--parent", nest_id])
+    require(leaf_id in _ids(inside), "folder restore did not bring its file back")
+
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", nest_id])
+    purged = app_json(lastdb_env, ["trash", "purge", "--db", database, "--item", nest_id])
+    removed = purged.get("removed") if isinstance(purged.get("removed"), list) else []
+    require(nest_id in removed and leaf_id in removed,
+            "folder delete forever did not remove the folder and its file")
+    root = app_json(lastdb_env, ["folder", "list", "--db", database])
+    require(nest_id not in _ids(root), "purged folder stayed in the owner listing")
+
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", file_id])
+    app_json(lastdb_env, ["trash", "purge", "--db", database, "--item", file_id])
+    root = app_json(lastdb_env, ["folder", "list", "--db", database])
+    require(file_id not in _ids(root), "purged file stayed in the owner listing")
+
+    def second_gone():
+        try:
+            listing = second_list(["folder", "list", "--db", database])
+            nested = second_list(["trash", "list", "--db", database])
+        except ProofError:
+            return None
+        if file_id in _ids(listing) or nest_id in _ids(listing):
+            return None
+        if file_id in _ids(nested) or nest_id in _ids(nested):
+            return None
+        return listing
+
+    poll_until(time.monotonic() + 60, second_gone,
+               "the second device still listed a file after trash and delete forever")
+    print("trash, restore, and delete forever matched on both devices", flush=True)
+
+
 def folder_tree(list_folder, database):
     def walk(parent):
         args = ["folder", "list", "--db", database]
@@ -1702,6 +1977,9 @@ def check_manifest(*, stop=True, exercise=False):
             prove_file_conflicts(
                 lastdb_env, database,
                 second_replace=lambda args: app_on(binary, second_home, relay, args))
+            prove_trash(
+                lastdb_env, database,
+                second_list=lambda args: app_on(binary, second_home, relay, args))
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
@@ -1736,6 +2014,7 @@ def main():
     prove_replay_order_independence()
     prove_version_order_independence()
     prove_conflict_order_independence()
+    prove_trash_order_independence()
     check_manifest(exercise=True)
     return 0
 
