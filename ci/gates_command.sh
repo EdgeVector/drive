@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Product gate command for app-lastdb-gates (LastDB already on PATH).
-# M0-2: static checks, then lastdb dev check and install from the checkout.
-# The drive-database write/read proof lands in M0-3.
+# M0-3: static checks, then the disposable-node proof that creates a drive
+# database, writes one action, reads it back, and stops cleanly.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"
@@ -35,4 +35,4 @@ export LASTDB_CHANNEL="${LASTDB_CHANNEL:?}"
 
 lastdb --version
 python3 -B ci/proof.py --static
-python3 -B ci/proof.py --manifest
+python3 -B ci/proof.py

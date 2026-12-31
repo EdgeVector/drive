@@ -15,6 +15,29 @@ def parser():
     nouns.add_parser("check", parents=[shared],
                      help="Check that this app socket offers the databases and changes extensions")
 
+    drive = nouns.add_parser("drive", help="Drive databases").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    drive_create = drive.add_parser("create", parents=[shared], help="Create a drive database")
+    drive_create.add_argument("--name", required=True, help="Drive database name")
+
+    action = nouns.add_parser("action", help="Drive actions").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    action_write = action.add_parser("write", parents=[shared], help="Write one DriveAction")
+    action_write.add_argument("--db", required=True, help="Drive database name or id")
+    action_write.add_argument("--drive", required=True, help="Drive id. The hash coordinate")
+    action_write.add_argument("--id", help="Time-ordered action id. Default: a new id")
+    action_write.add_argument("--action", required=True, dest="drive_action",
+                              help="create_folder, add_file, rename, move, replace_contents, trash, restore, or delete_forever")
+    action_write.add_argument("--item", required=True, help="Folder or file id")
+    action_write.add_argument("--kind", required=True, choices=("folder", "file"), help="Item kind")
+    action_write.add_argument("--parent", default="", help="Parent folder id. Empty for the drive root")
+    action_write.add_argument("--name", default="", help="Item name after create, add, or rename")
+    action_write.add_argument("--new-parent", default="", help="Destination parent after a move")
+    action_show = action.add_parser("show", parents=[shared], help="Read one DriveAction")
+    action_show.add_argument("--db", required=True, help="Drive database name or id")
+    action_show.add_argument("--drive", required=True, help="Drive id. The hash coordinate")
+    action_show.add_argument("--id", required=True, help="Action id. The range coordinate")
+
     folder = nouns.add_parser("folder", help="Folders").add_subparsers(
         dest="verb", required=True, metavar="VERB")
     folder_create = folder.add_parser("create", parents=[shared], help="Create a folder")
