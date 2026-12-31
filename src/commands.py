@@ -4,6 +4,7 @@ from drive import create_drive, show_action, write_action
 from errors import AppError
 from files import add_file, get_file, get_version, list_files, list_versions, open_file, replace_file
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
+from share import create_shared_folder
 from trash import list_trash, purge_item, restore_item, trash_item
 from tree import create_folder, list_activity, list_folder
 
@@ -65,6 +66,11 @@ def dispatch(client, args):
         if args.verb == "show":
             return show_action(client, args.db, drive=args.drive, action_key=args.id)
         raise AppError("unknown command")
+    if args.noun == "share":
+        require_on(client)
+        if args.verb == "create":
+            return create_shared_folder(client, args.name)
+        return not_built("share " + args.verb)
     require_on(client)
     if args.noun == "activity":
         database_name(args.db)

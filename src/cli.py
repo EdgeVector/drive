@@ -117,4 +117,11 @@ def parser():
     trash_purge.add_argument("--db", required=True, help="Drive database name or id")
     trash_purge.add_argument("--item", required=True, help="Folder or file id")
 
+    share = nouns.add_parser("share", help="Shared folders through People").add_subparsers(
+        dest="verb", required=True, metavar="VERB")
+    share_create = share.add_parser(
+        "create", parents=[shared],
+        help="Create one shared folder database through People")
+    share_create.add_argument("--name", required=True, help="Shared folder and database name")
+
     return command
