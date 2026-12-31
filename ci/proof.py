@@ -1651,10 +1651,13 @@ def prove_preview_second_device(lastdb_env, database, *, second_open, second_run
     ])
     parent = (created.get("folder") or {}).get("id")
     require(isinstance(parent, str) and parent, "preview folder create did not return an id")
-    text_payload = "hello from LastDrive preview\n"
-    image_payload = _synthetic_png(32, 32, 5, compress=9)
-    pdf_payload = _synthetic_pdf("preview-page")
-    binary_payload = bytes(range(256)) * 8
+    # Fixtures must outsize the listing JSON (which includes base64 thumbnails),
+    # matching prove_folder_thumbnails: a large PNG over 64 KiB is enough.
+    text_payload = "hello from LastDrive preview\n" * 3000
+    image_payload = _synthetic_png(220, 220, 9, compress=0)
+    require(len(image_payload) > 65536, "the preview image is not larger than 64 KiB")
+    pdf_payload = _synthetic_pdf("preview-page") + (b"%" + b"P" * 80000)
+    binary_payload = b"B" * 70000
     samples = [
         ("hello.txt", text_payload.encode("utf-8"), "text"),
         ("photo.png", image_payload, "image"),
@@ -1693,9 +1696,12 @@ def prove_preview_second_device(lastdb_env, database, *, second_open, second_run
         time.monotonic() + 60, listed_on_second,
         "the second device did not list the preview folder")
     listing_json = json.dumps(listed, sort_keys=True)
-    total_bytes = sum(len(item["payload"]) for item in added.values())
-    require(len(listing_json) < total_bytes,
-            "the second-device listing was as large as the files it named")
+    require(len(listing_json) < len(image_payload),
+            "the second-device listing was as large as the image it named")
+    require(len(listing_json) < len(pdf_payload),
+            "the second-device listing was as large as the PDF it named")
+    require(len(listing_json) < len(binary_payload),
+            "the second-device listing was as large as the binary it named")
     for name in ("hello.txt", "photo.png", "page.pdf", "blob.bin"):
         require(rows[name].get("id") == added[name]["id"],
                 f"the second device listed the wrong id for {name}")
