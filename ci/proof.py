@@ -30,8 +30,8 @@ two devices: setting on, folders, add and get, thumbnails, versions, conflict
 copies, trash, restore, delete forever, and open, with both devices ending on
 the same tree. Offline replay of the same actions in any arrival order still
 reaches one tree. After that, `share create` asks People for one shared
-database, writes the first root folder there, and leaves the personal drive
-unchanged.
+database, writes the first root folder there, places a FolderLink at the
+personal drive root, and shows that shared folder in My Drive on both devices.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -254,14 +254,22 @@ def compile_sources():
 
     people_src = (ROOT / "src" / "people.py").read_text(encoding="utf-8")
     share_src = (ROOT / "src" / "share.py").read_text(encoding="utf-8")
-    require("owner.sock" not in people_src and "owner.sock" not in share_src,
+    links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
+    tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
+    require("owner.sock" not in people_src and "owner.sock" not in share_src
+            and "owner.sock" not in links_src,
             "shared-folder code must not name the owner socket path")
-    require("/api/v2/" not in people_src and "/api/v2/" not in share_src,
+    require("/api/v2/" not in people_src and "/api/v2/" not in share_src
+            and "/api/v2/" not in links_src,
             "shared-folder code must stay on the app public boundary")
     require("database_create" not in share_src,
             "share create must not create the database itself")
     require("create_app_database" in share_src and "create_folder" in share_src,
             "share create must ask People, then write the first folder")
+    require("write_folder_link" in share_src and "FolderLink" in links_src,
+            "share create must write a FolderLink in the personal drive")
+    require("folder_link" in tree_src and "linked_database" in tree_src,
+            "folder list must follow a FolderLink into the shared database")
     require('db", "create"' in people_src and "--app=" in people_src,
             "People invoke must run db create --app")
     require("LASTDB_SOCKET_PATH" in people_src and "pop" in people_src,
@@ -1950,8 +1958,25 @@ def prove_preview_second_device(lastdb_env, database, *, second_open, second_run
     print("second device opened text, image, and PDF with matching hashes", flush=True)
 
 
-def prove_shared_folder_create(lastdb_env, personal_database):
-    """M2-1: People creates one shared database; LastDrive writes the first folder."""
+def _shared_notes_link(items, shared_id):
+    require(isinstance(items, list), "folder list did not return items")
+    matches = [
+        item for item in items
+        if isinstance(item, dict) and item.get("name") == "SharedNotes"
+    ]
+    require(len(matches) == 1, "My Drive did not show exactly one SharedNotes folder")
+    link = matches[0]
+    require(link.get("kind") == "folder" and link.get("shared") is True,
+            "SharedNotes in My Drive is not a shared folder link")
+    require(link.get("database_id") == shared_id,
+            "SharedNotes FolderLink did not name the shared database")
+    require(isinstance(link.get("id"), str) and link.get("id"),
+            "SharedNotes FolderLink has no folder id")
+    return link
+
+
+def prove_shared_folder_create(lastdb_env, personal_database, *, second=None):
+    """M2-2: shared database plus FolderLink in My Drive on both devices."""
     before = database_snapshot(
         owner_json(lastdb_env, ["db", "list", "--json"]).get("databases"))
     personal = next(
@@ -1966,6 +1991,10 @@ def prove_shared_folder_create(lastdb_env, personal_database):
     before_items = before_personal_list.get("items")
     require(isinstance(before_items, list),
             "personal folder list before share create was not a list")
+    before_names = sorted(
+        item.get("name") for item in before_items if isinstance(item, dict))
+    require("SharedNotes" not in before_names,
+            "SharedNotes was already in My Drive before share create")
 
     created_run = lastdb_env(
         ["dev", "exec", "owner", "--", "lastdb", "app", "run",
@@ -1992,6 +2021,16 @@ def prove_shared_folder_create(lastdb_env, personal_database):
             "share create did not write a root create_folder named SharedNotes")
     require(isinstance(created.get("action_id"), str) and created.get("action_id"),
             "share create returned no action id")
+    link = created.get("link") if isinstance(created.get("link"), dict) else {}
+    link_folder = link.get("folder") if isinstance(link.get("folder"), dict) else {}
+    require(link_folder.get("kind") == "folder"
+            and link_folder.get("name") == "SharedNotes"
+            and link_folder.get("parent_id") == "",
+            "share create did not place SharedNotes at the personal drive root")
+    require(link.get("database_id") == shared_id,
+            "share create FolderLink did not name the shared database")
+    require(isinstance(link.get("action_id"), str) and link.get("action_id"),
+            "share create returned no personal create_folder action id")
     require(created.get("personal", {}).get("database") == personal_database,
             "share create did not leave the personal drive id unchanged")
 
@@ -2018,9 +2057,59 @@ def prove_shared_folder_create(lastdb_env, personal_database):
             "share create changed the personal drive")
     after_personal_list = app_json(
         lastdb_env, ["folder", "list", "--db", personal_database])
-    require(after_personal_list.get("items") == before_items,
-            "share create changed the personal drive folder tree")
-    print("People created one shared folder database; personal drive unchanged",
+    after_items = after_personal_list.get("items")
+    owner_link = _shared_notes_link(after_items, shared_id)
+    require(owner_link.get("id") == link_folder.get("id"),
+            "My Drive FolderLink id did not match share create")
+    kept = [
+        item for item in after_items
+        if isinstance(item, dict) and item.get("name") != "SharedNotes"
+    ]
+    require(kept == before_items,
+            "share create changed an existing personal folder")
+
+    followed = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", owner_link["id"],
+    ])
+    require(followed.get("linked_database") == shared_id,
+            "listing SharedNotes did not follow the FolderLink")
+    require(followed.get("items") == items,
+            "listing SharedNotes did not show the shared database root")
+    print("People created one shared folder; My Drive shows the FolderLink",
+          flush=True)
+
+    if second is None:
+        return
+    deadline = time.monotonic() + 60
+
+    def second_ready():
+        try:
+            listed_second = second(["folder", "list", "--db", personal_database])
+        except ProofError:
+            return None
+        try:
+            link_second = _shared_notes_link(listed_second.get("items"), shared_id)
+        except ProofError:
+            return None
+        try:
+            followed_second = second([
+                "folder", "list", "--db", personal_database,
+                "--parent", link_second["id"],
+            ])
+        except ProofError:
+            return None
+        if followed_second.get("linked_database") != shared_id:
+            return None
+        if followed_second.get("items") != items:
+            return None
+        return link_second
+
+    second_link = poll_until(
+        deadline, second_ready,
+        "the second device did not show SharedNotes in My Drive")
+    require(second_link.get("id") == owner_link.get("id"),
+            "the second device FolderLink id did not match the owner's")
+    print("SharedNotes FolderLink appeared in My Drive on both devices",
           flush=True)
 
 
@@ -2408,7 +2497,7 @@ def check_manifest(*, stop=True, exercise=False):
             measure_attached_files(lambda args: app_json(lastdb_env, args), database)
             measure_attached_files(second_app, database)
             print("full M1 story passed on two devices", flush=True)
-            prove_shared_folder_create(lastdb_env, database)
+            prove_shared_folder_create(lastdb_env, database, second=second_app)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")

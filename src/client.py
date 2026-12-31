@@ -128,13 +128,16 @@ class Client:
             raise AppError("LastDB returned an incomplete read batch")
         return results
 
-    def read_key(self, database, schema, hash_key, range_key, *, file=False):
-        """One HashRange record. file=True places only that attached file."""
+    def read_key(self, database, schema, hash_key, range_key=None, *, file=False):
+        """One record by hash, or by hash and range. file=True places only that attached file."""
+        key = {"hash": hash_key}
+        if range_key is not None:
+            key["range"] = range_key
         item = {
             "kind": "key",
             "database": database,
             "schema": schema,
-            "key": {"hash": hash_key, "range": range_key},
+            "key": key,
         }
         if file:
             item["file"] = True
@@ -150,6 +153,10 @@ class Client:
         if not rows:
             return None
         return rows[0]
+
+    def read_hash(self, database, schema, hash_key, *, file=False):
+        """One Hash-primary record."""
+        return self.read_key(database, schema, hash_key, file=file)
 
     def read_range(self, database, schema, hash_key, *, limit=100, file=False):
         """Every record under one hash, in range order, following next_cursor."""
