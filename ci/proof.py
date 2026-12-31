@@ -910,7 +910,7 @@ def prove_version_order_independence():
             )
             if published_baseline is None:
                 published_baseline = fingerprint
-                require([item[0] for item in fingerprint] == [row["key"]["range"] for row in rows],
+                require([item[0] for item in fingerprint] == sorted(row["key"]["range"] for row in rows),
                         "published version list included an unpublished FileVersion")
                 require(len(fingerprint) == len(rows),
                         "published version list dropped a committed FileVersion")
