@@ -50,10 +50,11 @@ and places a FolderLink folder of the same name at the personal drive root.
 `lastdrive share create --folder ID` copies a live personal folder and every
 published file version into a new shared database, keeps the private folder and
 its trash unchanged, and writes the FolderLink only after every copied hash
-matches. When NAME is already at the personal root, the link is named
-`NAME (shared)` within the 128-character name limit; if that name is taken too
-the command refuses. A retry resumes the same unfinished shared database from
-local progress. `lastdrive folder list` on the personal drive shows that folder,
+matches. Copied versions keep a separate local snapshot so the personal
+originals stay readable. When NAME is already at the personal root, the link
+is named `NAME (shared)` within the 128-character name limit; if that name is
+taken too the command refuses. A retry resumes the same unfinished shared
+database from local progress, including the personal-root link folder. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.

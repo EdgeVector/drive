@@ -279,7 +279,13 @@ def compile_sources():
             "share create --folder must copy an existing personal folder")
     require("_write_progress" in share_src and "_clear_progress" in share_src,
             "share create --folder must resume from local progress")
+    require("link_folder_id" in share_src and "_ensure_personal_link_folder" in share_src,
+            "share create --folder must reuse the same link folder on retry")
+    require("namespace=shared_database" in share_src and "namespace" in files_src,
+            "share create --folder must snapshot copied versions apart from personal originals")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
+    require("load_tree" in share_src.split("def share_existing_folder", 1)[1],
+            "share create --folder must confirm the private folder from the full tree")
     share_existing_src = share_src.split("def share_existing_folder", 1)[1]
     require("_verify_copied_hashes" in share_existing_src
             and "write_folder_link" in share_existing_src
@@ -2314,6 +2320,13 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
         ])
         require(got.get("sha256") == actual.get("sha256"),
                 "downloading a shared version failed the hash check")
+        personal_out = folder / ("personal-" + expected["version_id"] + ".txt")
+        personal_got = app_json(lastdb_env, [
+            "version", "get", file_id, expected["version_id"],
+            "--db", personal_database, "--out", str(personal_out),
+        ])
+        require(personal_got.get("sha256") == expected.get("sha256"),
+                "downloading a personal version after share failed the hash check")
 
     after_personal = app_json(
         lastdb_env, ["folder", "list", "--db", personal_database])
@@ -2354,6 +2367,46 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             "the second device ShareMe FolderLink id did not match the owner's")
     print("ShareMe (shared) appeared in My Drive on both devices",
           flush=True)
+
+    nest = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "Nest",
+    ]).get("folder") or {}
+    nest_id = nest.get("id")
+    require(isinstance(nest_id, str) and nest_id,
+            "nested share parent folder create returned no id")
+    inner = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "Inner",
+        "--parent", nest_id,
+    ]).get("folder") or {}
+    inner_id = inner.get("id")
+    require(isinstance(inner_id, str) and inner_id,
+            "nested share folder create returned no id")
+    inner_file = folder / "inner.txt"
+    inner_file.write_bytes(b"nested-share\n")
+    app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(inner_file),
+        "--parent", inner_id, "--name", "inner.txt",
+    ])
+    nested_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", inner_id],
+        timeout=240)
+    try:
+        nested = json.loads(nested_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create --folder for a nested folder did not print JSON") from error
+    require(isinstance(nested, dict),
+            "share create --folder for a nested folder did not print a JSON object")
+    nested_link = nested.get("link") if isinstance(nested.get("link"), dict) else {}
+    nested_link_folder = nested_link.get("folder") if isinstance(nested_link.get("folder"), dict) else {}
+    require(nested_link_folder.get("name") == "Inner"
+            and nested_link_folder.get("parent_id") == "",
+            "sharing a nested folder did not place Inner at the personal root")
+    nest_after = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database, "--parent", nest_id])
+    require(inner_id in _ids(nest_after),
+            "sharing a nested folder removed the private Inner folder")
+    print("share create --folder copied a nested personal folder", flush=True)
 
 
 def folder_tree(list_folder, database):

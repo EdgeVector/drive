@@ -30,7 +30,15 @@ from links import folder_link, write_folder_link
 from people import create_app_database
 from setting import data_dir, require_on, show_drive
 from trash import list_trash
-from tree import _visible, create_folder, list_actions, list_folder, load_tree, shown_parent
+from tree import (
+    _visible,
+    create_folder,
+    folder_id as mint_folder_id,
+    list_actions,
+    list_folder,
+    load_tree,
+    shown_parent,
+)
 
 
 _NAME_LIMIT = 128
@@ -110,19 +118,35 @@ def _read_progress(client, folder_id):
         return None
     if not isinstance(name, str) or not name:
         return None
-    return {"database_id": database, "name": name, "path": path}
+    out = {"database_id": database, "name": name, "path": path}
+    link_folder_id = body.get("link_folder_id")
+    link_name = body.get("link_name")
+    if isinstance(link_folder_id, str) and link_folder_id:
+        out["link_folder_id"] = link_folder_id
+    if isinstance(link_name, str) and link_name:
+        out["link_name"] = link_name
+    return out
 
 
-def _write_progress(client, folder_id, *, database_id, name):
+def _write_progress(client, folder_id, *, database_id, name,
+                    link_folder_id=None, link_name=None):
     path = _progress_path(client, folder_id)
-    path.write_text(
-        json.dumps({
-            "database_id": database_id,
-            "name": name,
-            "source_folder_id": folder_id,
-        }, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    body = {
+        "database_id": database_id,
+        "name": name,
+        "source_folder_id": folder_id,
+    }
+    existing = _read_progress(client, folder_id)
+    if existing is not None and existing.get("database_id") == database_id:
+        if isinstance(existing.get("link_folder_id"), str):
+            body["link_folder_id"] = existing["link_folder_id"]
+        if isinstance(existing.get("link_name"), str):
+            body["link_name"] = existing["link_name"]
+    if isinstance(link_folder_id, str) and link_folder_id:
+        body["link_folder_id"] = link_folder_id
+    if isinstance(link_name, str) and link_name:
+        body["link_name"] = link_name
+    path.write_text(json.dumps(body, sort_keys=True) + "\n", encoding="utf-8")
     return path
 
 
@@ -176,6 +200,39 @@ def _ensure_folder(client, database, *, item_id, name, parent_id):
     }
 
 
+def _ensure_personal_link_folder(client, personal_database, *, item_id, name):
+    """Create or reuse the personal-root folder that will hold the FolderLink."""
+    personal_database, drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    existing = items.get(item_id)
+    if existing is not None:
+        if existing.get("kind") != "folder" or not _visible(items, existing):
+            raise AppError("the personal drive already has that shared link folder id")
+        if shown_parent(existing) != "":
+            raise AppError("the shared link folder is not at the personal drive root")
+        return {
+            "folder": {
+                "id": item_id,
+                "kind": "folder",
+                "name": existing.get("name") or name,
+                "parent_id": "",
+            },
+            "action_id": None,
+        }
+    written = write_action(
+        client, personal_database, drive=drive, action="create_folder",
+        item_id=item_id, item_kind="folder", parent_id="", name=name)
+    return {
+        "folder": {
+            "id": item_id,
+            "kind": "folder",
+            "name": name,
+            "parent_id": "",
+        },
+        "action_id": written["action_id"],
+    }
+
+
 def _shared_version_row(client, database, file_id, version_id):
     for row in client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False):
         item = _version_fields(row)
@@ -222,7 +279,8 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
             source = staging / (version_id + ".bytes")
             source.write_bytes(loaded["payload"])
             prepared = _prepare_version(
-                source, item=file_id, version=version_id, stored_name=name)
+                source, item=file_id, version=version_id, stored_name=name,
+                namespace=shared_database)
             if index == 0 and existing is None and previous is None:
                 _database, _drive, _key, _record, action_mutation = prepare_action(
                     client, shared_database, drive=drive, action="add_file",
@@ -238,7 +296,10 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
             stored = _commit_version(
                 client, shared_database, item=file_id, version=version_id,
                 prepared=prepared, action_mutation=action_mutation)
-            if stored["sha256"] != version["sha256"] or stored["size"] != version["size"]:
+            if (prepared["sha256"] != version["sha256"]
+                    or prepared["size"] != version["size"]
+                    or stored["sha256"] != version["sha256"]
+                    or stored["size"] != version["size"]):
                 raise AppError("the shared file version failed the size or SHA-256 check")
             previous = version_id
             existing = {"id": file_id, "kind": "file"}
@@ -417,24 +478,40 @@ def share_existing_folder(client, folder_id):
     checked = _verify_copied_hashes(
         client, personal_database, database, source_id=folder_id)
 
-    taken = _personal_root_names(client, personal_database)
-    link_name = link_folder_name(source_name, taken)
-    personal_folder = create_folder(
-        client, personal_database, name=link_name, parent_id="")
-    link = write_folder_link(
-        client, personal_database,
-        folder_id=personal_folder["folder"]["id"],
-        linked_database=database)
+    progress = _read_progress(client, folder_id) or {}
+    link_folder_id = progress.get("link_folder_id")
+    link_name = progress.get("link_name")
+    if not (isinstance(link_folder_id, str) and link_folder_id
+            and isinstance(link_name, str) and link_name):
+        taken = _personal_root_names(client, personal_database)
+        link_name = link_folder_name(source_name, taken)
+        link_folder_id = mint_folder_id()
+        _write_progress(
+            client, folder_id, database_id=database, name=shared_name,
+            link_folder_id=link_folder_id, link_name=link_name)
+
+    personal_folder = _ensure_personal_link_folder(
+        client, personal_database, item_id=link_folder_id, name=link_name)
+    existing_link = folder_link(client, personal_database, link_folder_id)
+    if existing_link is not None:
+        if existing_link["database_id"] != database:
+            raise AppError("that shared link folder already points at another database")
+        link = existing_link
+    else:
+        link = write_folder_link(
+            client, personal_database,
+            folder_id=link_folder_id,
+            linked_database=database)
     _clear_progress(client, folder_id)
     _personal_unchanged(client, personal)
 
     after_personal = list_folder(client, personal_database)
     after_items = after_personal.get("items") or []
-    private = next(
-        (item for item in after_items
-         if isinstance(item, dict) and item.get("id") == folder_id),
-        None)
-    if private is None:
+    _personal_database, _drive, after_tree, _activity, _actions = load_tree(
+        client, personal_database)
+    private = after_tree.get(folder_id)
+    if (private is None or private.get("kind") != "folder"
+            or not _visible(after_tree, private)):
         raise AppError("sharing removed the private folder from My Drive")
     after_trash = list_trash(client, personal_database).get("items")
     if after_trash != before_trash:

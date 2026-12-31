@@ -232,13 +232,38 @@ def _version_absent(client, database, item, version):
     return True
 
 
-def _private_snapshot(source, *, item, version):
+def _snapshot_dir(item, version, *, namespace=None):
+    """Personal snapshots stay at file-versions/item/version.
+
+    A shared copy uses file-versions/database/item/version so the same ids can
+    be written without touching the personal originals. LastDB links the attach
+    path, so a successful write keeps that snapshot.
+    """
+    root = _app_data() / "file-versions"
+    if namespace:
+        return root / namespace / item / version
+    return root / item / version
+
+
+def _thumbnail_dir(item, version, *, namespace=None):
+    root = _app_data() / "thumbnails"
+    if namespace:
+        return root / namespace / item / version
+    return root / item / version
+
+
+def _private_snapshot(source, *, item, version, namespace=None):
     """Copy the source once under app data; hash and attach only that copy."""
-    folder = _app_data() / "file-versions" / item / version
-    if folder.exists():
-        raise AppError("a file version snapshot already exists")
-    folder.mkdir(parents=True, exist_ok=False)
+    folder = _snapshot_dir(item, version, namespace=namespace)
     target = folder / "bytes"
+    if folder.exists():
+        if namespace and target.is_file():
+            return folder, target
+        if namespace:
+            shutil.rmtree(folder, ignore_errors=True)
+        else:
+            raise AppError("a file version snapshot already exists")
+    folder.mkdir(parents=True, exist_ok=False)
     try:
         shutil.copyfile(source, target)
     except Exception:
@@ -247,11 +272,14 @@ def _private_snapshot(source, *, item, version):
     return folder, target
 
 
-def _thumbnail_path(item, version):
+def _thumbnail_path(item, version, *, namespace=None):
     """A fixed local basename. The display name is metadata only."""
-    folder = _app_data() / "thumbnails" / item / version
+    folder = _thumbnail_dir(item, version, namespace=namespace)
     if folder.exists():
-        raise AppError("a file thumbnail already exists")
+        if namespace:
+            shutil.rmtree(folder, ignore_errors=True)
+        else:
+            raise AppError("a file thumbnail already exists")
     folder.mkdir(parents=True, exist_ok=False)
     return folder, folder / "bytes"
 
@@ -265,11 +293,12 @@ def _version_row(client, database, item, version):
     return None
 
 
-def _prepare_version(source, *, item, version, stored_name):
+def _prepare_version(source, *, item, version, stored_name, namespace=None):
     """Snapshot, hash, and thumbnail one version. The caller writes it."""
     if source.stat().st_size > FILE_LIMIT:
         raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
-    folder, snapshot = _private_snapshot(source, item=item, version=version)
+    folder, snapshot = _private_snapshot(
+        source, item=item, version=version, namespace=namespace)
     thumb_folder = None
     try:
         size, digest = _digest(snapshot)
@@ -283,7 +312,8 @@ def _prepare_version(source, *, item, version, stored_name):
             raise AppError(str(error)) from error
         if not thumb_bytes or len(thumb_bytes) > THUMB_LIMIT:
             raise AppError("a thumbnail may be at most 65536 bytes")
-        thumb_folder, thumb_path = _thumbnail_path(item, version)
+        thumb_folder, thumb_path = _thumbnail_path(
+            item, version, namespace=namespace)
         thumb_path.write_bytes(thumb_bytes)
         thumb_hash = hashlib.sha256(thumb_bytes).hexdigest()
         mutation = {
