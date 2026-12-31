@@ -283,6 +283,10 @@ def compile_sources():
             "share create --folder must reuse the same link folder on retry")
     require("namespace=shared_database" in share_src and "namespace" in files_src,
             "share create --folder must snapshot copied versions apart from personal originals")
+    require("_reconcile_shared_tree" in share_src and "_assert_live_trees_match" in share_src,
+            "share create --folder must match the shared tree to the current live source")
+    require("kept_before" in share_src and "kept_after" in share_src,
+            "share create --folder must ignore a resumed link folder in both listings")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
     require("load_tree" in share_src.split("def share_existing_folder", 1)[1],
             "share create --folder must confirm the private folder from the full tree")

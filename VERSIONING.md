@@ -54,7 +54,9 @@ matches. Copied versions keep a separate local snapshot so the personal
 originals stay readable. When NAME is already at the personal root, the link
 is named `NAME (shared)` within the 128-character name limit; if that name is
 taken too the command refuses. A retry resumes the same unfinished shared
-database from local progress, including the personal-root link folder. `lastdrive folder list` on the personal drive shows that folder,
+database from local progress, including the personal-root link folder. Before
+the FolderLink is written, the unfinished shared tree is matched to the current
+live private source. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.

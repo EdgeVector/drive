@@ -29,11 +29,12 @@ from files import (
 from links import folder_link, write_folder_link
 from people import create_app_database
 from setting import data_dir, require_on, show_drive
-from trash import list_trash
+from trash import list_trash, restore_item, trash_item
 from tree import (
     _visible,
     create_folder,
     folder_id as mint_folder_id,
+    in_trash,
     list_actions,
     list_folder,
     load_tree,
@@ -342,6 +343,144 @@ def _copy_tree(client, personal_database, shared_database, *, source_id, source_
     return root, copied_files
 
 
+def _is_descendant(items, item_id, root_id):
+    if item_id == root_id:
+        return True
+    seen = set()
+    current = item_id
+    while current and current not in seen:
+        seen.add(current)
+        node = items.get(current)
+        if not isinstance(node, dict):
+            return False
+        parent = shown_parent(node)
+        if parent == root_id:
+            return True
+        current = parent
+    return False
+
+
+def _live_descendant_ids(items, root_id):
+    ids = set()
+    stack = [root_id]
+    while stack:
+        parent_id = stack.pop()
+        for child in _live_children(items, parent_id):
+            ids.add(child["id"])
+            if child.get("kind") == "folder":
+                stack.append(child["id"])
+    return ids
+
+
+def _restore_shared_chain(client, shared_database, items, item_id, source_id):
+    chain = []
+    current = item_id
+    seen = set()
+    while current and current != source_id and current not in seen:
+        seen.add(current)
+        node = items.get(current)
+        if not isinstance(node, dict):
+            break
+        if in_trash(items, node):
+            chain.append(current)
+        current = shown_parent(node)
+    for restore_id in reversed(chain):
+        restore_item(client, shared_database, item_id=restore_id)
+
+
+def _reconcile_shared_tree(client, personal_database, shared_database, *, source_id, source_name):
+    """Make the unfinished shared tree match the current live personal source."""
+    personal_database, _drive, personal_items, _activity, _actions = load_tree(
+        client, personal_database)
+    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    personal_live = _live_descendant_ids(personal_items, source_id)
+
+    extras = []
+    for item_id, node in shared_items.items():
+        if item_id == source_id or not isinstance(node, dict):
+            continue
+        if not _is_descendant(shared_items, item_id, source_id):
+            continue
+        if _visible(shared_items, node) and item_id not in personal_live:
+            extras.append(node)
+    extra_ids = {node["id"] for node in extras}
+    for node in extras:
+        if shown_parent(node) in extra_ids:
+            continue
+        trash_item(client, shared_database, item_id=node["id"])
+
+    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    for item_id in sorted(personal_live):
+        node = shared_items.get(item_id)
+        if isinstance(node, dict) and not _visible(shared_items, node):
+            _restore_shared_chain(
+                client, shared_database, shared_items, item_id, source_id)
+            shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+                client, shared_database)
+
+    shared_root = shared_items.get(source_id)
+    if isinstance(shared_root, dict) and shared_root.get("name") != source_name:
+        write_action(
+            client, shared_database, drive=drive, action="rename", item_id=source_id,
+            item_kind="folder", parent_id="", name=source_name)
+
+    personal_database, _drive, personal_items, _activity, _actions = load_tree(
+        client, personal_database)
+    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    for item_id in sorted(personal_live):
+        personal = personal_items.get(item_id)
+        shared = shared_items.get(item_id)
+        if not isinstance(personal, dict) or not isinstance(shared, dict):
+            continue
+        wanted_name = personal.get("name") or ""
+        wanted_parent = shown_parent(personal)
+        if shared.get("name") != wanted_name:
+            write_action(
+                client, shared_database, drive=drive, action="rename", item_id=item_id,
+                item_kind=shared.get("kind") or personal.get("kind"),
+                parent_id=shown_parent(shared), name=wanted_name)
+            shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+                client, shared_database)
+            shared = shared_items.get(item_id) or shared
+        if shown_parent(shared) != wanted_parent:
+            write_action(
+                client, shared_database, drive=drive, action="move", item_id=item_id,
+                item_kind=shared.get("kind") or personal.get("kind"),
+                parent_id=shown_parent(shared), name=shared.get("name") or wanted_name,
+                new_parent_id=wanted_parent)
+            shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+                client, shared_database)
+
+
+def _assert_live_trees_match(client, personal_database, shared_database, *, source_id, source_name):
+    personal_database, _drive, personal_items, _activity, _actions = load_tree(
+        client, personal_database)
+    shared_database, _shared_drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    shared_root = shared_items.get(source_id)
+    if (shared_root is None or shared_root.get("kind") != "folder"
+            or shared_root.get("name") != source_name or not _visible(shared_items, shared_root)):
+        raise AppError("the shared folder no longer matches the private source")
+    stack = [source_id]
+    while stack:
+        parent_id = stack.pop()
+        personal_children = _live_children(personal_items, parent_id)
+        shared_children = _live_children(shared_items, parent_id)
+        personal_ids = [child["id"] for child in personal_children]
+        shared_ids = [child["id"] for child in shared_children]
+        if personal_ids != shared_ids:
+            raise AppError("the shared folder no longer matches the private source")
+        for personal, shared in zip(personal_children, shared_children):
+            if (personal.get("kind") != shared.get("kind")
+                    or personal.get("name") != shared.get("name")):
+                raise AppError("the shared folder no longer matches the private source")
+            if personal.get("kind") == "folder":
+                stack.append(personal["id"])
+
+
 def _verify_copied_hashes(client, personal_database, shared_database, *, source_id):
     """Require every published personal version under source to match the shared copy."""
     personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
@@ -475,8 +614,17 @@ def share_existing_folder(client, folder_id):
     root, _copied_files = _copy_tree(
         client, personal_database, database,
         source_id=folder_id, source_name=source_name)
+    _reconcile_shared_tree(
+        client, personal_database, database,
+        source_id=folder_id, source_name=source_name)
+    root, _copied_files = _copy_tree(
+        client, personal_database, database,
+        source_id=folder_id, source_name=source_name)
     checked = _verify_copied_hashes(
         client, personal_database, database, source_id=folder_id)
+    _assert_live_trees_match(
+        client, personal_database, database,
+        source_id=folder_id, source_name=source_name)
 
     progress = _read_progress(client, folder_id) or {}
     link_folder_id = progress.get("link_folder_id")
@@ -516,11 +664,16 @@ def share_existing_folder(client, folder_id):
     after_trash = list_trash(client, personal_database).get("items")
     if after_trash != before_trash:
         raise AppError("sharing changed trash in the personal drive")
-    kept = [
-        item for item in after_items
-        if isinstance(item, dict) and item.get("id") != personal_folder["folder"]["id"]
+    link_id = personal_folder["folder"]["id"]
+    kept_before = [
+        item for item in (before_items or [])
+        if not (isinstance(item, dict) and item.get("id") == link_id)
     ]
-    if kept != before_items:
+    kept_after = [
+        item for item in after_items
+        if not (isinstance(item, dict) and item.get("id") == link_id)
+    ]
+    if kept_after != kept_before:
         raise AppError("sharing changed an existing personal folder")
 
     shared_list = list_folder(client, database)
