@@ -188,6 +188,7 @@ def _delete_absent_versions(client, database, actions, live_items):
         record = entry.get("record") if isinstance(entry, dict) else None
         if isinstance(record, dict) and record.get("action") == "replace_contents":
             source_of[entry.get("action_id")] = record.get("item_id")
+    deleted_births = set()
     for loser in sorted(conflict_losers(actions)):
         copy_id = conflict_item_id(loser)
         source = source_of.get(loser)
@@ -195,6 +196,7 @@ def _delete_absent_versions(client, database, actions, live_items):
             continue
         if loser in keep.get(source, set()):
             continue
+        deleted_births.add((source, loser))
         for row in client.read_range(database, FILE_SCHEMA_NAME, source, file=False):
             if _version_key(row) == loser:
                 enqueue(source, row)
@@ -202,23 +204,27 @@ def _delete_absent_versions(client, database, actions, live_items):
 
     for start in range(0, len(mutations), _WRITE_LIMIT):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
-    _drop_gone_snapshots(client, database, doomed, keep, actions)
+    _drop_gone_snapshots(client, database, doomed, keep, deleted_births)
     return len(mutations), removed
 
 
-def _drop_gone_snapshots(client, database, doomed, keep, actions):
-    """Remove local snapshots for versions whose FileVersion records are gone."""
+def _drop_snapshot(file_id, version):
     root = _app_data() / "file-versions"
-    targets = set(doomed)
-    source_of = {}
-    for entry in actions:
-        record = entry.get("record") if isinstance(entry, dict) else None
-        if isinstance(record, dict) and record.get("action") == "replace_contents":
-            source = record.get("item_id")
-            if isinstance(source, str) and source:
-                source_of[entry.get("action_id")] = source
-                targets.add(source)
-    for file_id in sorted(targets):
+    folder = root / file_id / version
+    shutil.rmtree(folder, ignore_errors=True)
+    parent = root / file_id
+    if parent.is_dir() and not any(parent.iterdir()):
+        parent.rmdir()
+
+
+def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
+    """Remove snapshots only for versions this purge deleted.
+
+    A replacement in progress has a snapshot before its FileVersion exists.
+    Leave every snapshot that purge did not confirm deleted.
+    """
+    root = _app_data() / "file-versions"
+    for file_id in sorted(doomed):
         folder = root / file_id
         if not folder.is_dir():
             continue
@@ -229,9 +235,17 @@ def _drop_gone_snapshots(client, database, doomed, keep, actions):
         for child in list(folder.iterdir()):
             if child.name in kept or child.name in present:
                 continue
-            shutil.rmtree(child, ignore_errors=True)
-        if folder.is_dir() and not any(folder.iterdir()):
-            folder.rmdir()
+            _drop_snapshot(file_id, child.name)
+    for source, version in sorted(deleted_births):
+        if version in keep.get(source, set()):
+            continue
+        present = False
+        for row in client.read_range(database, FILE_SCHEMA_NAME, source, file=False):
+            if _version_key(row) == version:
+                present = True
+                break
+        if not present:
+            _drop_snapshot(source, version)
 
 
 def purge_item(client, database, *, item_id):
