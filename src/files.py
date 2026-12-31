@@ -210,6 +210,14 @@ def _require_attach(client, database):
         raise AppError("only a write grant can attach files")
 
 
+def _database_namespace(client, database):
+    """Personal writes stay unscoped. A shared database keeps its own snapshots."""
+    from setting import show_drive
+    if database == show_drive(client).get("database"):
+        return None
+    return database
+
+
 def _app_data():
     configured = os.environ.get("LASTDB_APP_DATA")
     if not configured:
@@ -407,7 +415,9 @@ def add_file(client, database, *, path, parent_id="", name=None):
                                "file name with --name")
     item = file_id()
     version = _next_contents_id(client, database, drive)
-    prepared = _prepare_version(source, item=item, version=version, stored_name=stored_name)
+    prepared = _prepare_version(
+        source, item=item, version=version, stored_name=stored_name,
+        namespace=_database_namespace(client, database))
     _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="add_file", item_id=item,
         item_kind="file", parent_id=parent_id, name=stored_name, action_key=version)
@@ -462,7 +472,8 @@ def replace_file(client, database, *, file_id, path, version=None):
     # Birth bytes of a conflict copy stay under the source file id.
     version_id = _next_contents_id(client, database, drive, item=file_id)
     prepared = _prepare_version(
-        source, item=file_id, version=version_id, stored_name=node["name"])
+        source, item=file_id, version=version_id, stored_name=node["name"],
+        namespace=_database_namespace(client, database))
     _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="replace_contents", item_id=file_id,
         item_kind="file", parent_id=node["parent_id"], name="", action_key=version_id,

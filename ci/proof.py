@@ -293,11 +293,14 @@ def compile_sources():
             "share create --folder must copy a legacy initial FileVersion")
     require("source_storage_id" in share_src and "_conflict_source_in_folder" in share_src,
             "share create --folder must copy a conflict file whose original left the folder")
-    require("_purged_conflict_replace" in share_src,
-            "share create --folder must skip a conflict replace whose bytes were purged")
+    require("_private_conflict_replace" in share_src,
+            "share create --folder must skip a conflict copy that is not live in the folder")
     trash_src = (ROOT / "src" / "trash.py").read_text(encoding="utf-8")
-    require("_snapshot_base" in trash_src and "show_drive" in trash_src,
+    files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
+    require("_snapshot_base" in trash_src and "_drop_unscoped_shared_snapshots" in trash_src,
             "purge must drop shared snapshots without removing personal originals")
+    require("_database_namespace" in files_src,
+            "a shared database write must keep its snapshot apart from personal originals")
     require("_refuse_nested_links" in share_src,
             "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
@@ -2650,6 +2653,122 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     require(purge_file in _ids(shared_purged) and purge_conflict not in _ids(shared_purged),
             "sharing after a purged conflict recreated the deleted conflict copy")
     print("share create --folder stayed shareable after a purged conflict copy", flush=True)
+
+    held = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "HeldTrash",
+    ]).get("folder") or {}
+    held_id = held.get("id")
+    require(isinstance(held_id, str) and held_id,
+            "trashed-conflict share folder create returned no id")
+    held_base = folder / "held-base.txt"
+    held_left = folder / "held-left.txt"
+    held_right = folder / "held-right.txt"
+    held_base.write_bytes(b"held-base\n")
+    held_left.write_bytes(b"held-left\n")
+    held_right.write_bytes(b"held-right\n")
+    held_added = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(held_base),
+        "--parent", held_id, "--name", "notes.txt",
+    ]).get("file") or {}
+    held_file = held_added.get("id")
+    held_version = held_added.get("version_id")
+    require(isinstance(held_file, str) and held_file
+            and isinstance(held_version, str) and held_version,
+            "trashed-conflict file add returned no id")
+
+    def second_sees_held_base():
+        try:
+            listed = second(["version", "list", held_file, "--db", personal_database])
+        except ProofError:
+            return None
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("version_id") == held_version for row in rows):
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, second_sees_held_base,
+               "the second device did not see the HeldTrash base version")
+    held_left_run = app_json(lastdb_env, [
+        "file", "replace", held_file, "--db", personal_database,
+        "--path", str(held_left), "--version", held_version,
+    ])
+    held_right_run = second([
+        "file", "replace", held_file, "--db", personal_database,
+        "--path", str(held_right), "--version", held_version,
+    ])
+    held_left_id = (held_left_run.get("file") or {}).get("version_id") or held_left_run.get("action_id")
+    held_right_id = (held_right_run.get("file") or {}).get("version_id") or held_right_run.get("action_id")
+    require(isinstance(held_left_id, str) and isinstance(held_right_id, str)
+            and held_left_id != held_right_id,
+            "HeldTrash conflict replaces did not return two version ids")
+    held_loser = min(held_left_id, held_right_id)
+    held_conflict = conflict_item_id(held_loser)
+
+    def held_conflict_ready():
+        try:
+            listed = app_json(lastdb_env, [
+                "folder", "list", "--db", personal_database, "--parent", held_id,
+            ])
+            other = second(["folder", "list", "--db", personal_database, "--parent", held_id])
+        except ProofError:
+            return None
+        if listed.get("items") != other.get("items"):
+            return None
+        ids = _ids(listed)
+        if held_file in ids and held_conflict in ids:
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, held_conflict_ready,
+               "both devices did not show the HeldTrash conflict copy")
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", held_conflict])
+    held_after_trash = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", held_id,
+    ])
+    require(held_file in _ids(held_after_trash) and held_conflict not in _ids(held_after_trash),
+            "trashing the conflict copy did not hide it from HeldTrash")
+    held_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", held_id],
+        timeout=240)
+    try:
+        held_shared = json.loads(held_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create --folder with a trashed conflict did not print JSON") from error
+    require(isinstance(held_shared, dict),
+            "share create --folder with a trashed conflict did not print a JSON object")
+    held_shared_id = held_shared.get("database")
+    require(isinstance(held_shared_id, str) and len(held_shared_id) == 64,
+            "share create --folder with a trashed conflict returned no database id")
+    shared_held = app_json(lastdb_env, [
+        "folder", "list", "--db", held_shared_id, "--parent", held_id,
+    ])
+    require(held_file in _ids(shared_held) and held_conflict not in _ids(shared_held),
+            "sharing HeldTrash published the trashed conflict copy")
+    shared_held_trash = app_json(lastdb_env, ["trash", "list", "--db", held_shared_id])
+    require(held_conflict not in _ids(shared_held_trash),
+            "sharing HeldTrash placed the private conflict copy in shared trash")
+    personal_held_trash = app_json(lastdb_env, ["trash", "list", "--db", personal_database])
+    require(held_conflict in _ids(personal_held_trash),
+            "sharing HeldTrash removed the private trashed conflict copy")
+    print("share create --folder left a trashed conflict copy only in private trash",
+          flush=True)
+
+    shared_only = folder / "shared-only.txt"
+    shared_only.write_bytes(b"shared-only\n")
+    shared_added = app_json(lastdb_env, [
+        "file", "add", "--db", held_shared_id, "--path", str(shared_only),
+        "--name", "shared-only.txt",
+    ]).get("file") or {}
+    shared_only_id = shared_added.get("id")
+    require(isinstance(shared_only_id, str) and shared_only_id,
+            "adding a file directly to the shared database returned no id")
+    app_json(lastdb_env, ["trash", "put", "--db", held_shared_id, "--item", shared_only_id])
+    app_json(lastdb_env, ["trash", "purge", "--db", held_shared_id, "--item", shared_only_id])
+    shared_after_purge = app_json(lastdb_env, ["trash", "list", "--db", held_shared_id])
+    require(shared_only_id not in _ids(shared_after_purge),
+            "purging a file added in the shared database left it in trash")
+    print("a file added in the shared database was purged", flush=True)
 
 
 def folder_tree(list_folder, database):

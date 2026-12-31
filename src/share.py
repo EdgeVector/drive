@@ -296,13 +296,18 @@ def _resolved_contents_history(client, database, file_id, actions):
     return history
 
 
-def _purged_conflict_replace(client, database, actions, items, file_id, version_id):
-    """A losing replace whose conflict copy was purged no longer has bytes."""
-    if _shared_version_row(client, database, file_id, version_id) is not None:
-        return False
+def _private_conflict_replace(actions, items, source_id, version_id):
+    """Skip a losing replace unless its conflict copy is live inside the shared folder."""
     if version_id not in conflict_losers(actions):
         return False
-    return conflict_item_id(version_id) not in items
+    copy_id = conflict_item_id(version_id)
+    node = items.get(copy_id)
+    return not (
+        isinstance(node, dict)
+        and node.get("kind") == "file"
+        and _visible(items, node)
+        and _is_descendant(items, copy_id, source_id)
+    )
 
 
 def _conflict_source_in_folder(items, source_id, folder_id):
@@ -439,6 +444,9 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
                 raise AppError("a conflict copy could not be reproduced in the shared database")
             history = _contents_history(personal_actions, file_id)
             for row in history:
+                if row["action"] == "replace_contents" and _private_conflict_replace(
+                        personal_actions, personal_items, source_id, row["version_id"]):
+                    continue
                 _write_copied_version(
                     client, personal_database, shared_database, file_id=file_id, name=name,
                     parent_id=parent_id, version_id=row["version_id"], action=row["action"],
@@ -460,6 +468,9 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
             source_storage_id=conflict_source)
         history = _contents_history(personal_actions, file_id)
         for row in history:
+            if row["action"] == "replace_contents" and _private_conflict_replace(
+                    personal_actions, personal_items, source_id, row["version_id"]):
+                continue
             _write_copied_version(
                 client, personal_database, shared_database, file_id=file_id, name=name,
                 parent_id=parent_id, version_id=row["version_id"], action=row["action"],
@@ -493,9 +504,8 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
     if existing is not None and existing.get("kind") != "file":
         raise AppError("the shared database already has a non-file at that id")
     for row in history:
-        if row["action"] == "replace_contents" and _purged_conflict_replace(
-                client, personal_database, personal_actions, personal_items,
-                file_id, row["version_id"]):
+        if row["action"] == "replace_contents" and _private_conflict_replace(
+                personal_actions, personal_items, source_id, row["version_id"]):
             continue
         _write_copied_version(
             client, personal_database, shared_database, file_id=file_id, name=name,

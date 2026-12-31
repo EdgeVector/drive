@@ -59,10 +59,11 @@ the FolderLink is written, the unfinished shared tree is matched to the current
 live private source. An older add whose FileVersion id differs from the
 `add_file` action is copied under that FileVersion id. A conflict copy stays in
 the shared folder when its original file has moved out; the original's other
-private versions are not copied. A conflict replace whose bytes were deleted
-with a purged conflict copy is not copied, and that deleted conflict copy is
-not recreated. Purging a shared copy removes that shared snapshot and leaves
-the private original readable. `lastdrive folder list` on the personal drive shows that folder,
+private versions are not copied. A conflict replace is copied only when its conflict copy is still a live file
+inside the shared folder. A trashed or purged conflict copy stays out of the
+shared database, including shared trash. Purging a shared copy removes that
+shared snapshot and leaves the private original readable. A file added or
+replaced in the shared database keeps its snapshot under that database. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.
