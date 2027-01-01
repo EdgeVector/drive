@@ -412,9 +412,8 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
         raise AppError("a personal file version is missing")
     rewrite_record = False
     if present is not None:
-        if present["sha256"] != meta["sha256"] or present["size"] != meta["size"]:
-            raise AppError("a shared file version no longer matches the personal copy")
-        if present.get("media_type") == meta.get("media_type"):
+        if (present["sha256"] == meta["sha256"] and present["size"] == meta["size"]
+                and present.get("media_type") == meta.get("media_type")):
             return
         _delete_shared_version(client, shared_database, storage_id, version_id)
         rewrite_record = True
@@ -430,6 +429,17 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
         prepared = _prepare_version(
             source, item=storage_id, version=version_id, stored_name=name,
             namespace=shared_database, media_type=meta.get("media_type") or "")
+        if (prepared["sha256"] != meta["sha256"] or prepared["size"] != meta["size"]
+                or prepared.get("media_type") != meta.get("media_type")):
+            shutil.rmtree(prepared["folder"], ignore_errors=True)
+            if prepared.get("thumb_folder") is not None:
+                shutil.rmtree(prepared["thumb_folder"], ignore_errors=True)
+            prepared = _prepare_version(
+                source, item=storage_id, version=version_id, stored_name=name,
+                namespace=shared_database, media_type=meta.get("media_type") or "")
+        if (prepared["sha256"] != meta["sha256"] or prepared["size"] != meta["size"]
+                or prepared.get("media_type") != meta.get("media_type")):
+            raise AppError("the shared file version failed the size or SHA-256 check")
         if rewrite_record:
             client.write(shared_database, [prepared["mutation"]])
             stored = _shared_version_row(client, shared_database, storage_id, version_id)
@@ -454,9 +464,7 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
         stored = _commit_version(
             client, shared_database, item=storage_id, version=version_id,
             prepared=prepared, action_mutation=action_mutation)
-        if (prepared["sha256"] != meta["sha256"] or prepared["size"] != meta["size"]
-                or prepared.get("media_type") != meta.get("media_type")
-                or stored["sha256"] != meta["sha256"] or stored["size"] != meta["size"]
+        if (stored["sha256"] != meta["sha256"] or stored["size"] != meta["size"]
                 or stored.get("media_type") != meta.get("media_type")):
             raise AppError("the shared file version failed the size or SHA-256 check")
     finally:

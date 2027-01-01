@@ -51,7 +51,8 @@ and places a FolderLink folder of the same name at the personal drive root.
 published file version into a new shared database, keeps the private folder and
 its trash unchanged, and writes the FolderLink only after every copied hash
 matches. Copied versions keep a separate local snapshot so the personal
-originals stay readable. When NAME is already at the personal root, the link
+originals stay readable. A shared snapshot is written atomically, and a retry
+reuses it only when its size and SHA-256 still match the source. When NAME is already at the personal root, the link
 is named `NAME (shared)` within the 128-character name limit; if that name is
 taken too the command refuses. A retry resumes the same unfinished shared
 database from local progress, including the personal-root link folder. Before

@@ -321,6 +321,15 @@ def compile_sources():
             "a shared database write must keep its snapshot apart from personal originals")
     require("media_type=None" in files_src,
             "copied FileVersions must be able to keep a stored media type")
+    require("bytes.partial" in files_src and "os.replace" in files_src,
+            "shared snapshots must be written atomically before a retry reuses them")
+    write_copied_src = share_src.split("def _write_copied_version", 1)[1].split(
+        "def _ensure_file_versions", 1)[0]
+    require(write_copied_src.index("prepared[\"sha256\"] != meta[\"sha256\"]")
+            < write_copied_src.index("_commit_version"),
+            "share create --folder must check a copied snapshot hash before publishing it")
+    require("_delete_shared_version" in write_copied_src,
+            "share create --folder must replace a shared version that no longer matches")
     require("_refuse_nested_links" in share_src,
             "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")

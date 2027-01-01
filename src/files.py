@@ -261,19 +261,28 @@ def _thumbnail_dir(item, version, *, namespace=None):
 
 
 def _private_snapshot(source, *, item, version, namespace=None):
-    """Copy the source once under app data; hash and attach only that copy."""
+    """Copy the source once under app data; hash and attach only that copy.
+
+    Shared copies write `bytes.partial` first, then rename. A retry reuses a
+    namespaced snapshot only when its size and SHA-256 still match the source.
+    """
     folder = _snapshot_dir(item, version, namespace=namespace)
     target = folder / "bytes"
     if folder.exists():
         if namespace and target.is_file():
-            return folder, target
+            source_size, source_hash = _digest(source)
+            snap_size, snap_hash = _digest(target)
+            if snap_size == source_size and snap_hash == source_hash:
+                return folder, target
         if namespace:
             shutil.rmtree(folder, ignore_errors=True)
         else:
             raise AppError("a file version snapshot already exists")
     folder.mkdir(parents=True, exist_ok=False)
+    partial = folder / "bytes.partial"
     try:
-        shutil.copyfile(source, target)
+        shutil.copyfile(source, partial)
+        os.replace(partial, target)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
