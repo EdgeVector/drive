@@ -3405,6 +3405,25 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
     shared_id = shared.get("database")
     require(isinstance(shared_id, str) and len(shared_id) == 64,
             "share create for MoveBox did not return a shared database id")
+    movebox_link = ((shared.get("link") or {}).get("folder") or {}).get("id")
+    require(isinstance(movebox_link, str) and movebox_link,
+            "share create for MoveBox did not return a FolderLink id")
+
+    def second_movebox():
+        try:
+            listed = second(["folder", "list", "--db", personal_database])
+            link = next(
+                (item for item in listed.get("items") or []
+                 if isinstance(item, dict) and item.get("id") == movebox_link
+                 and item.get("database_id") == shared_id),
+                None)
+            if link is None:
+                return None
+            return second([
+                "folder", "list", "--db", personal_database, "--parent", movebox_link,
+            ])
+        except ProofError:
+            return None
 
     folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-file-move"
     folder.mkdir(parents=True, exist_ok=True)
@@ -3480,11 +3499,14 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
             "file move into MoveBox did not keep the current bytes")
 
     def second_sees_shared():
+        listed = second_movebox()
+        if listed is None:
+            return None
         try:
-            listed = second(["folder", "list", "--db", shared_id])
+            personal = second(["folder", "list", "--db", personal_database])
         except ProofError:
             return None
-        if file_id in _ids(listed):
+        if file_id in _ids(listed) and file_id not in _ids(personal):
             return listed
         return None
 
@@ -3548,7 +3570,9 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
             listed = second([
                 "folder", "list", "--db", personal_database, "--parent", back_parent_id,
             ])
-            missing = second(["folder", "list", "--db", shared_id])
+            missing = second_movebox()
+            if missing is None:
+                return None
         except ProofError:
             return None
         if file_id in _ids(listed) and file_id not in _ids(missing):
@@ -3558,6 +3582,34 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
     poll_until(time.monotonic() + 60, second_sees_returned,
                "the second device did not see the file returned under Returned")
     print("file move returned carry.txt to personal under Returned", flush=True)
+
+    app_json(lastdb_env, [
+        "trash", "purge", "--db", shared_id, "--item", file_id,
+    ])
+    moved_again = app_json(lastdb_env, [
+        "file", "move", file_id, "--db", personal_database, "--to-db", shared_id,
+    ])
+    require((moved_again.get("file") or {}).get("id") == file_id
+            and isinstance(moved_again.get("copied"), list)
+            and len(moved_again.get("copied")) == 3,
+            "file move after the return did not copy all three versions again")
+    versions_again = app_json(lastdb_env, [
+        "version", "list", file_id, "--db", shared_id,
+    ]).get("items")
+    require(
+        [(row.get("version_id"), row.get("sha256"), row.get("media_type"))
+         for row in versions_again or []]
+        == [(row.get("version_id"), row.get("sha256"), row.get("media_type"))
+            for row in versions_before],
+        "file move after the return changed version ids, hashes, or media types")
+    again_out = folder / "shared-carry-again.txt"
+    again_got = app_json(lastdb_env, [
+        "file", "get", file_id, "--db", shared_id, "--out", str(again_out),
+    ])
+    require(again_out.read_bytes() == b"move-three\n"
+            and again_got.get("sha256") == hashlib.sha256(b"move-three\n").hexdigest(),
+            "file move after the return lost the current bytes")
+    print("file move copied the returned carry.txt into MoveBox again", flush=True)
 
     retry_path = folder / "retry-move.txt"
     retry_path.write_bytes(b"retry-move-bytes\n")
@@ -3691,11 +3743,8 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
             "file move of the conflict copy lost the losing edit")
 
     def second_sees_conflict():
-        try:
-            listed = second(["folder", "list", "--db", shared_id])
-        except ProofError:
-            return None
-        if conflict_id in _ids(listed):
+        listed = second_movebox()
+        if listed is not None and conflict_id in _ids(listed):
             return listed
         return None
 

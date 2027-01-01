@@ -152,12 +152,20 @@ def _published_add_version(client, database, file_id, add_id, actions):
 
 
 def _resolved_contents_history(client, database, file_id, actions):
+    """Return the add version first, even when its action id sorts last."""
     history = _contents_history(actions, file_id)
-    if history and history[0]["action"] == "add_file":
-        history[0] = dict(history[0])
-        history[0]["version_id"] = _published_add_version(
-            client, database, file_id, history[0]["version_id"], actions)
-    return history
+    add = None
+    rest = []
+    for row in history:
+        if row["action"] == "add_file":
+            add = dict(row)
+            continue
+        rest.append(row)
+    if add is None:
+        return history
+    add["version_id"] = _published_add_version(
+        client, database, file_id, add["version_id"], actions)
+    return [add] + rest
 
 
 def _losing_replace(actions, version_id):
