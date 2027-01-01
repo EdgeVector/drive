@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.20 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.21 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -72,11 +72,30 @@ readable, including a personal replacement snapshot that has not published a
 FileVersion yet. A file added or replaced in the shared database keeps its
 snapshot under that database. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
+Pairing copies shared databases that already exist. A second device paired
+after the shared folder exists can list that folder through the FolderLink.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.
-Existing personal folders stay unchanged. The app is experimental. Increment
-the minor version on an incompatible change and the patch version on a
-compatible fix.
+`lastdrive file move FILE_ID --db SOURCE --to-db DEST [--parent DEST_PARENT]`
+copies one live file's published versions into another drive database, checks
+every hash, then trashes the original. Move works in both directions between
+the personal drive and a shared folder. The destination keeps the same file id
+and each version's stored media type. A destination parent that already has
+that name is refused with a message to rename first. A destination that already
+holds that file id live, or only in trash, is refused unless local progress
+marks an unfinished move of that same file. An interrupted move leaves the
+source file live. A retry clears any unfinished destination copy of that file
+and copies the current source again, including after the source was renamed.
+If the source history or name changes before the original is trashed, the move
+stops and leaves the source live. A conflict copy moves with the same file id. Returning a purged original
+keeps a live conflict copy's birth version and the actions that still make
+that copy a loser.
+After that id was purged on the destination, the prior delete-forever stays and
+the copied add uses a new action id so the same version ids publish again.
+Same-database moves stay on `action write --action move`. Existing personal
+folders stay unchanged. The app
+is experimental. Increment the minor version on an incompatible change and the
+patch version on a compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
 keys. DriveAction is HashRange: drive, then a time-ordered action id.

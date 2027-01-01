@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Product gate command for app-lastdb-gates (LastDB already on PATH).
-# M2-3: static checks, the disposable-node M1 story on two devices, then shared
+# M2-4: static checks, the disposable-node M1 story on two devices, then shared
 # folders through People: LastDrive stays off until it is turned on, creates one
 # personal drive, writes one action, finds that same drive after a restart,
-# rebuilds the folder tree, pairs a second local device, replays crossed moves,
+# rebuilds the folder tree, creates MoveBox, pairs a second local device, replays crossed moves,
 # round-trips files, lists thumbnails, lists three versions, keeps both offline
 # edits, trashes, restores, deletes forever, opens text, images and PDFs after
 # listings appear without downloading, requires the same tree on both devices,
@@ -15,7 +15,10 @@
 # and a retry that clears the unfinished shared database and recopies the live
 # source after a file was trashed, a file was moved out, and a conflict copy's
 # original moved out, matching a clean share of that live source. A renamed
-# conflict copy moved into a subfolder keeps that name and parent.
+# conflict copy moved into a subfolder keeps that name and parent. Then file
+# move copies a file both ways between personal and shared, verifies hashes,
+# trashes the original only after those checks, and retries after an interrupted
+# move by clearing the unfinished destination copy.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

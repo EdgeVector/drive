@@ -3,6 +3,7 @@
 from drive import create_drive, show_action, write_action
 from errors import AppError
 from files import add_file, get_file, get_version, list_files, list_versions, open_file, replace_file
+from move import move_file
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
 from share import create_shared_folder, share_existing_folder
 from trash import list_trash, purge_item, restore_item, trash_item
@@ -106,6 +107,10 @@ def dispatch(client, args):
                 version=getattr(args, "version", None))
         if args.verb == "list":
             return list_files(client, args.db, parent_id=args.parent or "")
+        if args.verb == "move":
+            return move_file(
+                client, args.file_id, source_database=args.db,
+                dest_database=args.to_db, parent_id=args.parent or "")
         return not_built("file " + args.verb)
     if args.noun == "version":
         if args.verb == "list":

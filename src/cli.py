@@ -91,6 +91,14 @@ def parser():
     file_list = file_cmd.add_parser("list", parents=[shared], help="List files in a parent, with thumbnails")
     file_list.add_argument("--db", required=True, help="Drive database name or id")
     file_list.add_argument("--parent", help="Parent folder id. Omit for the drive root")
+    file_move = file_cmd.add_parser(
+        "move", parents=[shared],
+        help="Copy a file into another drive database, then trash the original")
+    file_move.add_argument("file_id", help="File id")
+    file_move.add_argument("--db", required=True, help="Source drive database name or id")
+    file_move.add_argument("--to-db", required=True, dest="to_db",
+                           help="Destination drive database name or id")
+    file_move.add_argument("--parent", help="Destination parent folder id. Omit for that drive root")
 
     version = nouns.add_parser("version", help="File versions").add_subparsers(
         dest="verb", required=True, metavar="VERB")
