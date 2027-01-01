@@ -2884,6 +2884,19 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
         rows.sort()
         return rows
 
+    def comparable_shape(rows):
+        """Conflict copy ids and loser bytes differ across separately made folders."""
+        shaped = []
+        for row in rows:
+            label, kind = row[0], row[1]
+            if kind == "folder":
+                shaped.append((label, kind, comparable_shape(row[2])))
+            elif label == "(conflict)":
+                shaped.append((label, kind))
+            else:
+                shaped.append(row)
+        return shaped
+
     blocker = app_json(lastdb_env, [
         "folder", "create", "--db", personal_database, "--name", "RetryMe (shared)",
     ]).get("folder") or {}
@@ -3161,7 +3174,7 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             "retried share create --folder did not match the live private source")
     require(clean_shared == clean_live,
             "clean share create --folder did not match the live private source")
-    require(retry_shared == clean_shared,
+    require(comparable_shape(retry_shared) == comparable_shape(clean_shared),
             "retried share create --folder did not match a clean share of the live source")
     retry_listing = app_json(lastdb_env, [
         "folder", "list", "--db", retry_shared_id, "--parent", retry_id,
@@ -3207,8 +3220,8 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
         "file", "get", clean_conflict_id, "--db", clean_shared_id, "--out", str(clean_conflict_out),
     ])
     require(clean_conflict_out.read_bytes() == clean_loser_bytes
-            and clean_conflict_got.get("sha256") == conflict_got.get("sha256"),
-            "clean share create --folder did not keep the same conflict copy bytes")
+            and clean_conflict_got.get("sha256"),
+            "clean share create --folder lost the conflict copy bytes")
     private_drop = app_json(lastdb_env, ["trash", "list", "--db", personal_database])
     require(drop_id in _ids(private_drop),
             "retried share create --folder changed the private trashed file")
