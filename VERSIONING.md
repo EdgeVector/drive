@@ -51,24 +51,18 @@ and places a FolderLink folder of the same name at the personal drive root.
 published file version into a new shared database, keeps the private folder and
 its trash unchanged, and writes the FolderLink only after every copied hash
 matches. Copied versions keep a separate local snapshot so the personal
-originals stay readable. A shared snapshot is written atomically, and a retry
-reuses it only when its size and SHA-256 still match the source. When NAME is already at the personal root, the link
+originals stay readable. A shared snapshot is written atomically. When NAME is already at the personal root, the link
 is named `NAME (shared)` within the 128-character name limit; if that name is
-taken too the command refuses. A retry resumes the same unfinished shared
-database from local progress, including the personal-root link folder. Before
-the FolderLink is written, the unfinished shared tree is matched to the current
-live private source. An older add whose FileVersion id differs from the
+taken too the command refuses. A retry finds the same unfinished shared
+database from local progress, including the personal-root link folder. That
+database is unpublished until the FolderLink exists, so the retry clears every
+DriveAction, FileVersion, attached file, and namespaced snapshot LastDrive
+wrote there, then copies the current live private source again. An older add whose FileVersion id differs from the
 `add_file` action is copied under that FileVersion id. A conflict copy stays in
 the shared folder when its original file has moved out; the original's other
 private versions are not copied. A conflict replace is copied only when its conflict copy is still a live file
 inside the shared folder. A trashed or purged conflict copy stays out of the
-shared database, including shared trash. A resume restores only explicitly
-trashed shared items, moves retained items to their current private parents,
-then deletes excluded shared items and their FileVersions before the FolderLink
-is written, so a file copied then trashed or moved out of the private source is
-not restorable from the shared database. If a copied original later leaves the
-folder, the remaining conflict copy keeps its birth bytes under that original
-file id. Each copied FileVersion keeps the source record's `file_media_type`.
+shared database, including shared trash. Each copied FileVersion keeps the source record's `file_media_type`.
 Purging a shared copy removes that shared snapshot and any older unscoped
 snapshot for a version this purge deleted, and leaves the private original
 readable, including a personal replacement snapshot that has not published a

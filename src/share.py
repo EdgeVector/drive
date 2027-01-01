@@ -6,8 +6,9 @@ root create_folder there, then places a FolderLink at the personal drive root.
 share create --folder copies a live personal folder and its published file
 versions into a new shared database. The private folder stays until the owner
 removes it. The FolderLink is written only after every copied hash matches, so
-an interrupted run never shows two copies in My Drive. A retry resumes the same
-unfinished shared database from a local progress file.
+an interrupted run never shows two copies in My Drive. A retry finds the same
+unfinished shared database from a local progress file, clears every LastDrive
+record and namespaced snapshot there, and copies the current live source again.
 """
 
 from __future__ import annotations
@@ -15,14 +16,13 @@ from __future__ import annotations
 import json
 import shutil
 
-from drive import DRIVE_SCHEMAS, prepare_action, require_name, write_action
+from drive import DRIVE_SCHEMA, DRIVE_SCHEMAS, prepare_action, require_name, write_action
 from errors import AppError
 from files import (
     FILE_SCHEMA_NAME,
     _commit_version,
     _contents_action_ids,
     _digest,
-    _load_version,
     _placed_path,
     _prepare_version,
     _published_for_file,
@@ -40,15 +40,11 @@ from trash import (
     _revision,
     _version_key,
     list_trash,
-    purge_item,
-    restore_item,
-    trash_item,
 )
 from tree import (
     _visible,
     create_folder,
     folder_id as mint_folder_id,
-    in_trash,
     list_actions,
     list_folder,
     load_tree,
@@ -59,6 +55,7 @@ from tree import (
 _NAME_LIMIT = 128
 _SHARED_MARKER = " (shared)"
 _PROGRESS_DIR = "share-existing"
+_WRITE_LIMIT = 1024
 
 
 def _personal_unchanged(client, before):
@@ -175,6 +172,84 @@ def _database_present(client, database_id):
         if isinstance(row, dict) and row.get("id") == database_id:
             return True
     return False
+
+
+def _namespace_storage_ids(client, database):
+    """File and folder ids that still have a namespaced snapshot or thumbnail."""
+    found = set()
+    root = data_dir(client)
+    for kind in ("file-versions", "thumbnails"):
+        base = root / kind / database
+        if not base.is_dir():
+            continue
+        for child in base.iterdir():
+            if child.is_dir() and child.name:
+                found.add(child.name)
+    return found
+
+
+def _write_deletes(client, database, mutations):
+    for start in range(0, len(mutations), _WRITE_LIMIT):
+        client.write(database, mutations[start:start + _WRITE_LIMIT])
+
+
+def _personal_links_database(client, personal_database, shared_database):
+    """True when a personal-root FolderLink already publishes this shared database."""
+    listed = list_folder(client, personal_database)
+    for item in listed.get("items") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        link = folder_link(client, personal_database, item["id"])
+        if link is not None and link.get("database_id") == shared_database:
+            return True
+    return False
+
+
+def _clear_unpublished_shared(client, shared_database, personal_database):
+    """Wipe LastDrive records and snapshots in an unpublished shared database.
+
+    The database id stays the same so a retry does not leave an orphan. Private
+    drive records and personal snapshots are not touched.
+    """
+    if shared_database == personal_database:
+        raise AppError("share progress points at the personal drive")
+    actions = list_actions(client, shared_database, shared_database)
+    storage_ids = _namespace_storage_ids(client, shared_database)
+    for entry in actions:
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        item_id = record.get("item_id")
+        if isinstance(item_id, str) and item_id:
+            storage_ids.add(item_id)
+    version_deletes = []
+    for storage_id in sorted(storage_ids):
+        for row in client.read_range(
+                shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
+            version_id = _version_key(row)
+            version_deletes.append({
+                "schema": FILE_SCHEMA_NAME,
+                "op": "delete",
+                "key": {"hash": storage_id, "range": version_id},
+                "revision": _revision(row),
+            })
+    _write_deletes(client, shared_database, version_deletes)
+    action_deletes = []
+    for entry in actions:
+        action_deletes.append({
+            "schema": DRIVE_SCHEMA,
+            "op": "delete",
+            "key": {"hash": shared_database, "range": entry["action_id"]},
+            "revision": entry["revision"],
+        })
+    _write_deletes(client, shared_database, action_deletes)
+    root = data_dir(client)
+    shutil.rmtree(root / "file-versions" / shared_database, ignore_errors=True)
+    shutil.rmtree(root / "thumbnails" / shared_database, ignore_errors=True)
+    shutil.rmtree(root / "share-copy", ignore_errors=True)
+    if list_actions(client, shared_database, shared_database):
+        raise AppError("the unfinished shared database could not be cleared")
+    for storage_id in sorted(storage_ids):
+        if client.read_range(shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
+            raise AppError("the unfinished shared database could not be cleared")
 
 
 def _live_children(items, parent_id):
@@ -511,25 +586,6 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
         existing = shared_items.get(file_id)
         if existing is not None and existing.get("kind") != "file":
             raise AppError("the shared database already has a non-file at that id")
-        birth_on_source = _shared_version_row(
-            client, shared_database, conflict_source, birth_id)
-        # A retry after the original left the folder may already have the
-        # conflict copy from the original's losing replace. That action key
-        # is occupied, and the birth bytes stay under the original file id.
-        if existing is not None and birth_on_source is not None:
-            history = _contents_history(personal_actions, file_id)
-            for row in history:
-                if row["version_id"] == birth_id:
-                    continue
-                if row["action"] == "replace_contents" and _private_conflict_replace(
-                        personal_actions, personal_items, source_id, row["version_id"]):
-                    continue
-                _write_copied_version(
-                    client, personal_database, shared_database, file_id=file_id, name=name,
-                    parent_id=parent_id, version_id=row["version_id"], action=row["action"],
-                    expected_version=row["expected_version"], storage_id=file_id,
-                    existing=existing)
-            return
         _write_copied_version(
             client, personal_database, shared_database, file_id=file_id, name=name,
             parent_id=parent_id, version_id=birth_id, action="add_file",
@@ -658,56 +714,6 @@ def _live_descendant_ids(items, root_id):
     return ids
 
 
-def _restore_shared_chain(client, shared_database, items, item_id, source_id):
-    chain = []
-    current = item_id
-    seen = set()
-    while current and current != source_id and current not in seen:
-        seen.add(current)
-        node = items.get(current)
-        if not isinstance(node, dict):
-            break
-        if node.get("trashed"):
-            chain.append(current)
-        current = shown_parent(node)
-    for restore_id in reversed(chain):
-        shared_database, _drive, items, _activity, _actions = load_tree(
-            client, shared_database)
-        node = items.get(restore_id)
-        if not isinstance(node, dict) or not node.get("trashed"):
-            continue
-        restore_item(client, shared_database, item_id=restore_id)
-
-
-def _purge_excluded_shared_items(client, shared_database, shared_items, *, source_id,
-                                 personal_live):
-    """Delete forever every shared item that is not a live personal source descendant."""
-    extras = []
-    for item_id, node in shared_items.items():
-        if item_id == source_id or not isinstance(node, dict):
-            continue
-        if not _is_descendant(shared_items, item_id, source_id):
-            continue
-        if item_id in personal_live and _visible(shared_items, node):
-            continue
-        if item_id in personal_live:
-            continue
-        extras.append(node)
-    extra_ids = {node["id"] for node in extras}
-    roots = [node for node in extras if shown_parent(node) not in extra_ids]
-    roots.sort(key=lambda node: node["id"])
-    for node in roots:
-        item_id = node["id"]
-        current = shared_items.get(item_id)
-        if current is None:
-            continue
-        if not in_trash(shared_items, current):
-            trash_item(client, shared_database, item_id=item_id)
-        purge_item(client, shared_database, item_id=item_id)
-        shared_database, _drive, shared_items, _activity, _actions = load_tree(
-            client, shared_database)
-
-
 def _expected_shared_versions(client, personal_database, *, file_node, personal_items,
                               personal_actions, source_id):
     """Version ids and storage ids that a live personal file may keep in the shared DB."""
@@ -719,7 +725,6 @@ def _expected_shared_versions(client, personal_database, *, file_node, personal_
             birth_id = file_node.get("conflict_version_id")
             if isinstance(birth_id, str) and birth_id:
                 expected[(file_id, birth_id)] = file_id
-                expected[(conflict_source, birth_id)] = conflict_source
             history = _contents_history(personal_actions, file_id)
             for row in history:
                 if row["action"] == "replace_contents" and _private_conflict_replace(
@@ -771,128 +776,6 @@ def _shared_file_storage_ids(shared_items, shared_actions, *, source_id):
         if isinstance(item_id, str) and item_id:
             scanned.add(item_id)
     return scanned
-
-
-def _drop_excluded_shared_versions(client, personal_database, shared_database, *, source_id):
-    """Remove leftover FileVersions that are not part of the live personal source."""
-    personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
-        client, personal_database)
-    shared_database, _shared_drive, shared_items, _shared_activity, shared_actions = load_tree(
-        client, shared_database)
-    personal_live = _live_descendant_ids(personal_items, source_id)
-    keep = {}
-    for item_id in sorted(personal_live):
-        node = personal_items.get(item_id)
-        if not isinstance(node, dict) or node.get("kind") != "file":
-            continue
-        for (storage_id, version_id), _storage in _expected_shared_versions(
-                client, personal_database, file_node=node, personal_items=personal_items,
-                personal_actions=personal_actions, source_id=source_id).items():
-            keep.setdefault(storage_id, set()).add(version_id)
-
-    scanned = set(keep)
-    scanned.update(_shared_file_storage_ids(shared_items, shared_actions, source_id=source_id))
-
-    doomed = set()
-    deleted_births = set()
-    deleted_by_file = {}
-    for storage_id in sorted(scanned):
-        kept = keep.get(storage_id, set())
-        for row in client.read_range(shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
-            version_id = _version_key(row)
-            if version_id in kept:
-                continue
-            client.write(shared_database, [{
-                "schema": FILE_SCHEMA_NAME,
-                "op": "delete",
-                "key": {"hash": storage_id, "range": version_id},
-                "revision": _revision(row),
-            }])
-            doomed.add(storage_id)
-            deleted_births.add((storage_id, version_id))
-            deleted_by_file.setdefault(storage_id, set()).add(version_id)
-    if doomed:
-        _drop_gone_snapshots(
-            client, shared_database, doomed, keep, deleted_births, deleted_by_file)
-
-
-def _restore_live_shared_items(client, shared_database, *, source_id, personal_live):
-    for item_id in sorted(personal_live):
-        shared_database, _drive, shared_items, _activity, _actions = load_tree(
-            client, shared_database)
-        node = shared_items.get(item_id)
-        if isinstance(node, dict) and not _visible(shared_items, node):
-            _restore_shared_chain(
-                client, shared_database, shared_items, item_id, source_id)
-
-
-def _match_live_shared_items(client, personal_database, shared_database, *, source_id):
-    """Move retained shared items to the current live personal parents."""
-    personal_database, _drive, personal_items, _activity, _actions = load_tree(
-        client, personal_database)
-    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
-        client, shared_database)
-    personal_live = _live_descendant_ids(personal_items, source_id)
-    for item_id in sorted(personal_live):
-        personal = personal_items.get(item_id)
-        shared = shared_items.get(item_id)
-        if not isinstance(personal, dict) or not isinstance(shared, dict):
-            continue
-        if not _visible(shared_items, shared):
-            continue
-        wanted_name = personal.get("name") or ""
-        wanted_parent = shown_parent(personal)
-        if shared.get("name") != wanted_name:
-            write_action(
-                client, shared_database, drive=drive, action="rename", item_id=item_id,
-                item_kind=shared.get("kind") or personal.get("kind"),
-                parent_id=shown_parent(shared), name=wanted_name)
-            shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
-                client, shared_database)
-            shared = shared_items.get(item_id) or shared
-        if shown_parent(shared) != wanted_parent:
-            write_action(
-                client, shared_database, drive=drive, action="move", item_id=item_id,
-                item_kind=shared.get("kind") or personal.get("kind"),
-                parent_id=shown_parent(shared), name=shared.get("name") or wanted_name,
-                new_parent_id=wanted_parent)
-            shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
-                client, shared_database)
-
-
-def _reconcile_shared_tree(client, personal_database, shared_database, *, source_id, source_name):
-    """Make the unfinished shared tree match the current live personal source."""
-    personal_database, _drive, personal_items, _activity, _actions = load_tree(
-        client, personal_database)
-    personal_live = _live_descendant_ids(personal_items, source_id)
-
-    _restore_live_shared_items(
-        client, shared_database, source_id=source_id, personal_live=personal_live)
-    _match_live_shared_items(
-        client, personal_database, shared_database, source_id=source_id)
-
-    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
-        client, shared_database)
-    personal_database, _drive, personal_items, _activity, _actions = load_tree(
-        client, personal_database)
-    personal_live = _live_descendant_ids(personal_items, source_id)
-    _purge_excluded_shared_items(
-        client, shared_database, shared_items, source_id=source_id,
-        personal_live=personal_live)
-
-    _restore_live_shared_items(
-        client, shared_database, source_id=source_id, personal_live=personal_live)
-
-    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
-        client, shared_database)
-    shared_root = shared_items.get(source_id)
-    if isinstance(shared_root, dict) and shared_root.get("name") != source_name:
-        write_action(
-            client, shared_database, drive=drive, action="rename", item_id=source_id,
-            item_kind="folder", parent_id="", name=source_name)
-
-    _match_live_shared_items(
-        client, personal_database, shared_database, source_id=source_id)
 
 
 def _assert_live_trees_match(client, personal_database, shared_database, *, source_id, source_name):
@@ -1100,22 +983,27 @@ def share_existing_folder(client, folder_id):
         shared_name = created_meta["name"] or source_name
         _write_progress(client, folder_id, database_id=database, name=shared_name)
 
-    root, _copied_files = _copy_tree(
-        client, personal_database, database,
-        source_id=folder_id, source_name=source_name)
-    _reconcile_shared_tree(
-        client, personal_database, database,
-        source_id=folder_id, source_name=source_name)
-    root, _copied_files = _copy_tree(
-        client, personal_database, database,
-        source_id=folder_id, source_name=source_name)
-    _drop_excluded_shared_versions(
-        client, personal_database, database, source_id=folder_id)
-    checked = _verify_copied_hashes(
-        client, personal_database, database, source_id=folder_id)
-    _assert_live_trees_match(
-        client, personal_database, database,
-        source_id=folder_id, source_name=source_name)
+    published = _personal_links_database(client, personal_database, database)
+    if progress is not None and database == progress["database_id"] and not published:
+        _clear_unpublished_shared(client, database, personal_database)
+
+    if published:
+        checked = []
+        root = {
+            "id": folder_id,
+            "kind": "folder",
+            "name": source_name,
+            "parent_id": "",
+        }
+    else:
+        root, _copied_files = _copy_tree(
+            client, personal_database, database,
+            source_id=folder_id, source_name=source_name)
+        checked = _verify_copied_hashes(
+            client, personal_database, database, source_id=folder_id)
+        _assert_live_trees_match(
+            client, personal_database, database,
+            source_id=folder_id, source_name=source_name)
 
     progress = _read_progress(client, folder_id) or {}
     link_folder_id = progress.get("link_folder_id")
