@@ -72,6 +72,8 @@ readable, including a personal replacement snapshot that has not published a
 FileVersion yet. A file added or replaced in the shared database keeps its
 snapshot under that database. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
+Pairing copies shared databases that already exist. A second device paired
+after the shared folder exists can list that folder through the FolderLink.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.
 `lastdrive file move FILE_ID --db SOURCE --to-db DEST [--parent DEST_PARENT]`
@@ -85,7 +87,9 @@ marks an unfinished move of that same file. An interrupted move leaves the
 source file live. A retry clears any unfinished destination copy of that file
 and copies the current source again, including after the source was renamed.
 If the source history or name changes before the original is trashed, the move
-stops and leaves the source live. A conflict copy moves with the same file id.
+stops and leaves the source live. A conflict copy moves with the same file id. Returning a purged original
+keeps a live conflict copy's birth version and the actions that still make
+that copy a loser.
 After that id was purged on the destination, the prior delete-forever stays and
 the copied add uses a new action id so the same version ids publish again.
 Same-database moves stay on `action write --action move`. Existing personal

@@ -209,15 +209,94 @@ def _delete_dest_version(client, dest_database, storage_id, version_id):
         client, dest_database, {storage_id}, {}, set(), {storage_id: {version_id}})
 
 
+def _conflict_keep(client, dest_database, file_id):
+    """Birth versions and actions a conflict copy of this file still needs.
+
+    Purge of the original keeps those birth versions. A later return must not
+    delete them, or the losing replace and the winning replace that still make
+    the copy a loser. Actions at or before the birth keep the original present
+    when that losing replace applies.
+    """
+    dest_database, _drive, items, _activity, actions = load_tree(client, dest_database)
+    births = set()
+    keep_actions = set()
+    groups = {}
+    for node in items.values():
+        if not isinstance(node, dict) or node.get("kind") != "file":
+            continue
+        if node.get("conflict_source_id") != file_id:
+            continue
+        birth = node.get("conflict_version_id")
+        if isinstance(birth, str) and birth:
+            births.add(birth)
+    for entry in actions:
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        if record.get("item_id") != file_id:
+            continue
+        action_key = entry.get("action_id")
+        if record.get("action") == "delete_forever" and isinstance(action_key, str):
+            keep_actions.add(action_key)
+        if record.get("action") != "replace_contents":
+            continue
+        expected = record.get("expected_version")
+        if isinstance(expected, str) and expected and isinstance(action_key, str):
+            groups.setdefault(expected, []).append(action_key)
+    for birth in births:
+        keep_actions.add(birth)
+        expected = ""
+        for entry in actions:
+            if entry.get("action_id") != birth:
+                continue
+            record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+            value = record.get("expected_version")
+            if isinstance(value, str):
+                expected = value
+            break
+        for action_key in groups.get(expected, []):
+            keep_actions.add(action_key)
+        for entry in actions:
+            record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+            action_key = entry.get("action_id")
+            if record.get("item_id") == file_id and isinstance(action_key, str) and action_key <= birth:
+                keep_actions.add(action_key)
+    return births, keep_actions
+
+
+def _drop_unkept_snapshots(client, dest_database, file_id, kept):
+    root = data_dir(client)
+    namespace = _database_namespace(client, dest_database)
+    bases = []
+    if namespace:
+        bases.append(root / "file-versions" / namespace / file_id)
+        bases.append(root / "thumbnails" / namespace / file_id)
+    else:
+        bases.append(root / "file-versions" / file_id)
+        bases.append(root / "thumbnails" / file_id)
+    for folder in bases:
+        if not folder.is_dir():
+            continue
+        for child in list(folder.iterdir()):
+            if child.name in kept:
+                continue
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink(missing_ok=True)
+
+
 def _clear_unfinished_dest(client, dest_database, file_id):
     """Remove one unfinished destination copy so a retry can start clean."""
+    births, keep_actions = _conflict_keep(client, dest_database, file_id)
     actions = list_actions(client, dest_database, dest_database)
     version_deletes = []
     for row in client.read_range(dest_database, FILE_SCHEMA_NAME, file_id, file=False):
+        version_id = _version_key(row)
+        if version_id in births:
+            continue
         version_deletes.append({
             "schema": FILE_SCHEMA_NAME,
             "op": "delete",
-            "key": {"hash": file_id, "range": _version_key(row)},
+            "key": {"hash": file_id, "range": version_id},
             "revision": _revision(row),
         })
     _write_deletes(client, dest_database, version_deletes)
@@ -228,7 +307,7 @@ def _clear_unfinished_dest(client, dest_database, file_id):
             continue
         # A prior delete-forever must stay, or replay can rebirth a conflict copy
         # and an older add id would sort before that purge.
-        if record.get("action") == "delete_forever":
+        if entry.get("action_id") in keep_actions or record.get("action") == "delete_forever":
             continue
         action_deletes.append({
             "schema": DRIVE_SCHEMA,
@@ -237,27 +316,35 @@ def _clear_unfinished_dest(client, dest_database, file_id):
             "revision": entry["revision"],
         })
     _write_deletes(client, dest_database, action_deletes)
-    root = data_dir(client)
-    namespace = _database_namespace(client, dest_database)
-    if namespace:
-        shutil.rmtree(root / "file-versions" / namespace / file_id, ignore_errors=True)
-        shutil.rmtree(root / "thumbnails" / namespace / file_id, ignore_errors=True)
-    else:
-        shutil.rmtree(root / "file-versions" / file_id, ignore_errors=True)
-        shutil.rmtree(root / "thumbnails" / file_id, ignore_errors=True)
-    shutil.rmtree(root / _STAGING / file_id, ignore_errors=True)
-    if client.read_range(dest_database, FILE_SCHEMA_NAME, file_id, file=False):
-        raise AppError("the unfinished destination copy could not be cleared")
+    _drop_unkept_snapshots(client, dest_database, file_id, births)
+    shutil.rmtree(data_dir(client) / _STAGING / file_id, ignore_errors=True)
+    for row in client.read_range(dest_database, FILE_SCHEMA_NAME, file_id, file=False):
+        if _version_key(row) not in births:
+            raise AppError("the unfinished destination copy could not be cleared")
     for entry in list_actions(client, dest_database, dest_database):
         record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
-        if record.get("item_id") == file_id and record.get("action") != "delete_forever":
-            raise AppError("the unfinished destination copy could not be cleared")
+        if record.get("item_id") != file_id:
+            continue
+        if entry.get("action_id") in keep_actions or record.get("action") == "delete_forever":
+            continue
+        raise AppError("the unfinished destination copy could not be cleared")
 
 
 def _action_taken(client, database, action_key):
     for entry in list_actions(client, database, database):
         if entry.get("action_id") == action_key:
             return True
+    return False
+
+
+def _kept_replace(client, database, file_id, version_id):
+    """The kept replace that already publishes this version id, if it is still there."""
+    for entry in list_actions(client, database, database):
+        if entry.get("action_id") != version_id:
+            continue
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        return (record.get("item_id") == file_id
+                and record.get("action") == "replace_contents")
     return False
 
 
@@ -324,6 +411,15 @@ def _write_copied_version(client, source_database, dest_database, *, file_id, na
                 or prepared.get("media_type") != meta.get("media_type")):
             raise AppError("the destination file version failed the size or SHA-256 check")
         if rewrite_record:
+            client.write(dest_database, [prepared["mutation"]])
+            stored = _version_row(client, dest_database, file_id, version_id)
+            if (stored is None or stored["sha256"] != meta["sha256"]
+                    or stored["size"] != meta["size"]
+                    or stored.get("media_type") != meta.get("media_type")):
+                raise AppError("the destination file version failed the size or SHA-256 check")
+            return
+        if action == "replace_contents" and _kept_replace(
+                client, dest_database, file_id, version_id):
             client.write(dest_database, [prepared["mutation"]])
             stored = _version_row(client, dest_database, file_id, version_id)
             if (stored is None or stored["sha256"] != meta["sha256"]
@@ -521,6 +617,8 @@ def _verify_copied_hashes(client, source_database, dest_database, *, file_node,
             "media_type": meta.get("media_type") or "",
         })
     kept = {version_id for (_storage, version_id) in expected}
+    births, _keep_actions = _conflict_keep(client, dest_database, file_id)
+    kept.update(births)
     for row in client.read_range(dest_database, FILE_SCHEMA_NAME, file_id, file=False):
         if _version_key(row) not in kept:
             raise AppError("the destination still holds an excluded file version")

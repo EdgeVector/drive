@@ -42,7 +42,10 @@ database and copies the current live source again. `file move` then copies a
 file between the personal drive and a shared folder both ways, checks every
 hash, trashes the original only after those checks, and a retry after an
 interrupted move clears the unfinished destination copy. A conflict copy moves
-the same way, including back after its destination trash is purged.
+the same way, including back after its destination trash is purged. Returning
+a purged original leaves that original's live conflict copy readable. MoveBox
+is created before the second device is paired, so pairing copies that shared
+database and both devices can list the moved file inside it.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -1484,6 +1487,7 @@ def prove_file_conflicts(lastdb_env, database, *, second_replace):
         f"original={listing['notes.txt']['name']} conflict={listing[want_name]['name']}",
         flush=True,
     )
+    return file_id, want_id
 
 
 def prove_replay_order_independence():
@@ -1786,31 +1790,33 @@ def measure_attached_files(list_cmd, database):
     files = []
     seen = set()
 
-    def walk(parent):
-        args = ["folder", "list", "--db", database]
+    def walk(current, parent):
+        args = ["folder", "list", "--db", current]
         if parent:
             args.extend(["--parent", parent])
         listing = list_cmd(args)
+        linked = listing.get("linked_database")
+        child_db = linked if isinstance(linked, str) and linked else current
         for row in listing.get("items") or []:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
             if row.get("kind") == "folder":
-                walk(row["id"])
+                walk(child_db, row["id"])
             elif row.get("kind") == "file" and row["id"] not in seen:
                 seen.add(row["id"])
-                files.append(row["id"])
+                files.append((child_db, row["id"]))
 
-    walk("")
+    walk(database, "")
     trash = list_cmd(["trash", "list", "--db", database])
     for row in trash.get("items") or []:
         if isinstance(row, dict) and row.get("kind") == "file" and isinstance(row.get("id"), str):
             if row["id"] not in seen:
                 seen.add(row["id"])
-                files.append(row["id"])
+                files.append((database, row["id"]))
     versions = 0
     total = 0
-    for file_id in files:
-        listed = list_cmd(["version", "list", file_id, "--db", database])
+    for file_db, file_id in files:
+        listed = list_cmd(["version", "list", file_id, "--db", file_db])
         rows = listed.get("items") if isinstance(listed.get("items"), list) else []
         for row in rows:
             size = row.get("size") if isinstance(row, dict) else None
@@ -3396,18 +3402,20 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
           flush=True)
 
 
-def prove_file_move_across(lastdb_env, personal_database, *, second=None):
+def prove_file_move_across(lastdb_env, personal_database, *, second=None,
+                          shared_id=None, movebox_link=None,
+                          notes_id=None, conflict_id=None):
     """Move one file both ways between personal and shared; retry after interrupt."""
     require(second is not None, "cross-database file move proof needs the second device")
     import hashlib
 
-    shared = app_json(lastdb_env, ["share", "create", "--name", "MoveBox"])
-    shared_id = shared.get("database")
     require(isinstance(shared_id, str) and len(shared_id) == 64,
-            "share create for MoveBox did not return a shared database id")
-    movebox_link = ((shared.get("link") or {}).get("folder") or {}).get("id")
+            "file move proof needs the MoveBox database created before pairing")
     require(isinstance(movebox_link, str) and movebox_link,
-            "share create for MoveBox did not return a FolderLink id")
+            "file move proof needs the MoveBox FolderLink created before pairing")
+    require(isinstance(notes_id, str) and notes_id
+            and isinstance(conflict_id, str) and conflict_id,
+            "file move proof needs the original notes file and its conflict copy")
 
     def second_movebox():
         try:
@@ -3684,21 +3692,16 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
           flush=True)
 
     personal_root = app_json(lastdb_env, ["folder", "list", "--db", personal_database])
-    conflict = None
-    notes_id = None
-    for item in personal_root.get("items") or []:
-        if not isinstance(item, dict) or item.get("kind") != "file":
-            continue
-        if item.get("name") == "notes.txt":
-            notes_id = item.get("id")
-        if (isinstance(item.get("id"), str) and item["id"].startswith("c-")
-                and isinstance(item.get("name"), str)
-                and item["name"].startswith("notes (conflict")):
-            conflict = item
-    require(isinstance(conflict, dict) and isinstance(notes_id, str) and notes_id,
+    conflict = next(
+        (item for item in personal_root.get("items") or []
+         if isinstance(item, dict) and item.get("id") == conflict_id),
+        None)
+    require(isinstance(conflict, dict) and conflict.get("kind") == "file"
+            and notes_id in _ids(personal_root),
             "file move proof found no live notes conflict copy")
-    conflict_id = conflict["id"]
-    conflict_name = conflict["name"]
+    conflict_name = conflict.get("name")
+    require(isinstance(conflict_name, str) and conflict_name,
+            "the notes conflict copy had no name")
     conflict_versions = app_json(lastdb_env, [
         "version", "list", conflict_id, "--db", personal_database,
     ]).get("items")
@@ -3709,6 +3712,74 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
         "file", "get", conflict_id, "--db", personal_database, "--out", str(conflict_before),
     ])
     conflict_bytes = conflict_before.read_bytes()
+    notes_versions = app_json(lastdb_env, [
+        "version", "list", notes_id, "--db", personal_database,
+    ]).get("items")
+    require(isinstance(notes_versions, list) and notes_versions,
+            "the original notes file had no published version")
+    moved_notes = app_json(lastdb_env, [
+        "file", "move", notes_id, "--db", personal_database, "--to-db", shared_id,
+    ])
+    require((moved_notes.get("file") or {}).get("id") == notes_id,
+            "file move did not place the original notes file in MoveBox")
+    app_json(lastdb_env, [
+        "trash", "purge", "--db", personal_database, "--item", notes_id,
+    ])
+    personal_after_notes_purge = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    require(conflict_id in _ids(personal_after_notes_purge)
+            and notes_id not in _ids(personal_after_notes_purge),
+            "purging the moved notes file removed its live conflict copy")
+    notes_conflict_after_purge = folder / "conflict-after-notes-purge.txt"
+    notes_conflict_purge_got = app_json(lastdb_env, [
+        "file", "get", conflict_id, "--db", personal_database,
+        "--out", str(notes_conflict_after_purge),
+    ])
+    require(notes_conflict_after_purge.read_bytes() == conflict_bytes
+            and notes_conflict_purge_got.get("sha256") == conflict_got.get("sha256"),
+            "purging the moved notes file lost the conflict copy bytes")
+    # Share proofs leave other files named notes.txt at the personal root.
+    # Returning into an empty folder keeps the approved name-clash refusal.
+    notes_back = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "NotesBack",
+    ]).get("folder") or {}
+    notes_back_id = notes_back.get("id")
+    require(isinstance(notes_back_id, str) and notes_back_id,
+            "NotesBack folder create returned no id")
+    returned_notes = app_json(lastdb_env, [
+        "file", "move", notes_id, "--db", shared_id, "--to-db", personal_database,
+        "--parent", notes_back_id,
+    ])
+    require((returned_notes.get("file") or {}).get("id") == notes_id
+            and (returned_notes.get("file") or {}).get("parent_id") == notes_back_id,
+            "file move back did not return the original notes file")
+    personal_after_notes_return = app_json(
+        lastdb_env, ["folder", "list", "--db", personal_database])
+    notes_back_list = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", notes_back_id,
+    ])
+    require(notes_id in _ids(notes_back_list)
+            and conflict_id in _ids(personal_after_notes_return),
+            "returning the notes file removed its conflict copy")
+    notes_versions_back = app_json(lastdb_env, [
+        "version", "list", notes_id, "--db", personal_database,
+    ]).get("items")
+    require(
+        [(row.get("version_id"), row.get("sha256"), row.get("media_type"))
+         for row in notes_versions_back or []]
+        == [(row.get("version_id"), row.get("sha256"), row.get("media_type"))
+            for row in notes_versions],
+        "returning the notes file changed version ids, hashes, or media types")
+    conflict_after_notes_return = folder / "conflict-after-notes-return.txt"
+    conflict_return_got = app_json(lastdb_env, [
+        "file", "get", conflict_id, "--db", personal_database,
+        "--out", str(conflict_after_notes_return),
+    ])
+    require(conflict_after_notes_return.read_bytes() == conflict_bytes
+            and conflict_return_got.get("sha256") == conflict_got.get("sha256"),
+            "returning the notes file lost the conflict copy bytes")
+    print("file move returned the original notes file and kept its conflict copy",
+          flush=True)
     moved_conflict = app_json(lastdb_env, [
         "file", "move", conflict_id, "--db", personal_database, "--to-db", shared_id,
     ])
@@ -3717,8 +3788,11 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
             "file move did not place the notes conflict copy in MoveBox")
     personal_after_conflict = app_json(
         lastdb_env, ["folder", "list", "--db", personal_database])
+    notes_after_conflict = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", notes_back_id,
+    ])
     require(conflict_id not in _ids(personal_after_conflict)
-            and notes_id in _ids(personal_after_conflict),
+            and notes_id in _ids(notes_after_conflict),
             "file move of the conflict copy removed the original notes file or left the copy live")
     shared_conflict = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
     require(any(isinstance(item, dict) and item.get("id") == conflict_id
@@ -3761,8 +3835,11 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
             "file move back did not return the notes conflict copy")
     personal_conflict_back = app_json(
         lastdb_env, ["folder", "list", "--db", personal_database])
-    require(conflict_id in _ids(personal_conflict_back) and notes_id in _ids(personal_conflict_back),
-            "file move back did not list the conflict copy beside the original notes file")
+    notes_conflict_back = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", notes_back_id,
+    ])
+    require(conflict_id in _ids(personal_conflict_back) and notes_id in _ids(notes_conflict_back),
+            "file move back did not list the conflict copy while the original notes file stayed")
     back_conflict_versions = app_json(lastdb_env, [
         "version", "list", conflict_id, "--db", personal_database,
     ]).get("items")
@@ -3784,13 +3861,15 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None):
 
 
 def folder_tree(list_folder, database):
-    def walk(parent):
-        args = ["folder", "list", "--db", database]
+    def walk(current, parent):
+        args = ["folder", "list", "--db", current]
         if parent:
             args.extend(["--parent", parent])
         body = list_folder(args)
         items = body.get("items")
         require(isinstance(items, list), "folder list did not return items")
+        linked = body.get("linked_database")
+        child_db = linked if isinstance(linked, str) and linked else current
         rows = []
         for item in items:
             require(isinstance(item, dict) and isinstance(item.get("id"), str),
@@ -3802,10 +3881,10 @@ def folder_tree(list_folder, database):
                 "parent_id": item.get("parent_id"),
             }
             if item.get("kind") == "folder":
-                row["children"] = walk(item["id"])
+                row["children"] = walk(child_db, item["id"])
             rows.append(row)
         return rows
-    return walk("")
+    return walk(database, "")
 
 
 def check_manifest(*, stop=True, exercise=False):
@@ -4008,6 +4087,21 @@ def check_manifest(*, stop=True, exercise=False):
                     "folder list after restart did not rebuild the same tree")
             print("folder tree rebuilt from actions after restart", flush=True)
 
+            # Pairing copies databases that exist then, so MoveBox is created first.
+            movebox = app_json(lastdb_env, ["share", "create", "--name", "MoveBox"])
+            movebox_id = movebox.get("database")
+            movebox_link = ((movebox.get("link") or {}).get("folder") or {}).get("id")
+            require(isinstance(movebox_id, str) and len(movebox_id) == 64,
+                    "share create for MoveBox did not return a shared database id")
+            require(isinstance(movebox_link, str) and movebox_link,
+                    "share create for MoveBox did not return a FolderLink id")
+            owner_movebox = app_json(lastdb_env, [
+                "folder", "list", "--db", database, "--parent", movebox_link,
+            ])
+            require(owner_movebox.get("linked_database") == movebox_id,
+                    "listing MoveBox did not follow the FolderLink before pairing")
+            print("MoveBox created before the second device is paired", flush=True)
+
             session = json.loads(lastdb_env(["dev", "status", "--json"], timeout=30).stdout)
             nodes = session.get("nodes") if isinstance(session, dict) else None
             relay = (session.get("relay") or {}).get("url") if isinstance(session, dict) else None
@@ -4072,8 +4166,8 @@ def check_manifest(*, stop=True, exercise=False):
 
             before = poll_until(time.monotonic() + 60, trees,
                                 "the two devices did not show the same tree before the crossed moves")
-            require(sorted(row["name"] for row in before) == ["Alpha", "Beta", "FromB", "Proof"],
-                    "the shared tree did not list Alpha, Beta, FromB, and Proof")
+            require(sorted(row["name"] for row in before) == ["Alpha", "Beta", "FromB", "MoveBox", "Proof"],
+                    "the shared tree did not list Alpha, Beta, FromB, MoveBox, and Proof")
 
             move_a = "99991231T235959000001Z-movea"
             move_b = "99991231T235959000002Z-moveb"
@@ -4098,7 +4192,7 @@ def check_manifest(*, stop=True, exercise=False):
                     return None
                 roots = {row["name"]: row for row in left}
                 beta_row = roots.get("Beta")
-                if set(roots) != {"Beta", "FromB", "Proof"} or not isinstance(beta_row, dict):
+                if set(roots) != {"Beta", "FromB", "MoveBox", "Proof"} or not isinstance(beta_row, dict):
                     return None
                 children = beta_row.get("children") or []
                 if [row.get("name") for row in children] != ["Alpha"]:
@@ -4149,7 +4243,7 @@ def check_manifest(*, stop=True, exercise=False):
             prove_file_round_trip(lastdb_env, database, second=second_app)
             prove_folder_thumbnails(lastdb_env, database, second=second_app)
             prove_file_versions(lastdb_env, database, second=second_app)
-            prove_file_conflicts(
+            notes_id, conflict_id = prove_file_conflicts(
                 lastdb_env, database,
                 second_replace=second_app)
             prove_trash(
@@ -4169,7 +4263,10 @@ def check_manifest(*, stop=True, exercise=False):
             print("full M1 story passed on two devices", flush=True)
             prove_shared_folder_create(lastdb_env, database, second=second_app)
             prove_share_existing_folder(lastdb_env, database, second=second_app)
-            prove_file_move_across(lastdb_env, database, second=second_app)
+            prove_file_move_across(
+                lastdb_env, database, second=second_app,
+                shared_id=movebox_id, movebox_link=movebox_link,
+                notes_id=notes_id, conflict_id=conflict_id)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
