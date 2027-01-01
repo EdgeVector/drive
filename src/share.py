@@ -35,7 +35,15 @@ from files import (
     published_versions,
 )
 from links import folder_link, write_folder_link
-from people import create_app_database
+from people import (
+    accept_consent,
+    create_app_database,
+    grant_role,
+    list_grants,
+    mint_consent,
+    show_database,
+)
+from roles import require_grant
 from setting import data_dir, require_on, show_drive
 from trash import (
     _drop_gone_snapshots,
@@ -1157,4 +1165,151 @@ def share_existing_folder(client, folder_id):
             "items": after_items,
         },
         "shared_items": shared_list.get("items"),
+    }
+
+
+_HEX32 = frozenset("0123456789abcdef")
+_ROLES = frozenset({"read", "submit", "write"})
+
+
+def _is_database_id(value):
+    return (
+        isinstance(value, str) and len(value) == 64
+        and all(ch in _HEX32 for ch in value)
+    )
+
+
+def resolve_shared_folder(client, folder):
+    """Resolve a shared folder id, FolderLink id/name, or database name to its database id."""
+    if not isinstance(folder, str) or not folder.strip():
+        raise AppError("name the shared folder")
+    folder = folder.strip()
+    if _is_database_id(folder):
+        return folder
+    try:
+        return client.database_id(folder)
+    except AppError:
+        pass
+    personal = show_drive(client)
+    personal_database = personal["database"]
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    by_id = None
+    by_name = None
+    for item_id, node in items.items():
+        if not isinstance(node, dict) or node.get("kind") != "folder":
+            continue
+        if not _visible(items, node):
+            continue
+        link = folder_link(client, personal_database, item_id)
+        if link is None:
+            continue
+        if item_id == folder:
+            by_id = link["database_id"]
+            break
+        if node.get("name") == folder:
+            by_name = link["database_id"]
+    if by_id is not None:
+        return by_id
+    if by_name is not None:
+        return by_name
+    raise AppError("no shared folder at that name or id")
+
+
+def grant_access(client, folder, *, person, role, out):
+    """Grant one saved contact a role and write the consent file."""
+    require_on(client)
+    if role not in _ROLES:
+        raise AppError("role must be read, submit, or write")
+    if not isinstance(person, str) or not person.strip():
+        raise AppError("name the person with --person")
+    person = person.strip()
+    if not isinstance(out, str) or not out:
+        raise AppError("write the consent file with --out")
+    database = resolve_shared_folder(client, folder)
+    require_grant(client, database)
+    applied = grant_role(database, person, role)
+    receipt = mint_consent(database, person, out)
+    return {
+        "database": database,
+        "person": person,
+        "role": role,
+        "out": out,
+        "consent": receipt.get("consent"),
+        "grant": applied,
+        "owner_key": client.node_public_key(),
+    }
+
+
+def accept_share(client, consent, *, owner_key, name=None):
+    """Accept a consent file from the verified owner key."""
+    require_on(client)
+    if not isinstance(consent, str) or not consent:
+        raise AppError("pass the consent file to share accept")
+    body = accept_consent(consent, owner_key, name=name)
+    database = body.get("database")
+    if not _is_database_id(database):
+        raise AppError("People did not return the shared database id")
+    return {
+        "database": database,
+        "name": body.get("name") if isinstance(body.get("name"), str) else name,
+        "owner_key": owner_key,
+        "accepted": body,
+    }
+
+
+def list_members(client, folder):
+    """List who has access and whether this node's proposals wait on the owner."""
+    require_on(client)
+    database = resolve_shared_folder(client, folder)
+    waiting = client.pending_proposal_count(database)
+    self_key = client.node_public_key()
+    members = []
+    seen = set()
+
+    def add_member(key, role, name=None):
+        if not isinstance(key, str) or key in seen or role not in _ROLES:
+            return
+        seen.add(key)
+        label = name if isinstance(name, str) and name else key
+        members.append({
+            "person": label,
+            "node_key": key,
+            "role": role,
+            "proposals_waiting": waiting if key == self_key else 0,
+        })
+
+    try:
+        shown = show_database(database)
+    except AppError:
+        shown = {}
+    roster = shown.get("members") if isinstance(shown.get("members"), list) else []
+    for row in roster:
+        if not isinstance(row, dict):
+            continue
+        add_member(
+            row.get("nodeKey") or row.get("node_key") or row.get("signer"),
+            row.get("role"),
+            row.get("name") or row.get("user") or row.get("person"))
+    try:
+        grants = list_grants(database)
+    except AppError:
+        grants = []
+    for row in grants:
+        if not isinstance(row, dict):
+            continue
+        add_member(
+            row.get("nodeKey") or row.get("node_key") or row.get("signer"),
+            row.get("role"),
+            row.get("user") or row.get("name") or row.get("person"))
+    row = client.database_row(database)
+    if isinstance(row, dict):
+        add_member(row.get("owner"), row.get("role"),
+                   "owner" if row.get("owner") == self_key else None)
+        add_member(self_key, row.get("role"),
+                   "me" if row.get("role") in _ROLES else None)
+    members.sort(key=lambda item: (item["person"], item["node_key"]))
+    return {
+        "database": database,
+        "members": members,
     }

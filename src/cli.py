@@ -136,5 +136,38 @@ def parser():
     share_create.add_argument(
         "--folder",
         help="Copy this live personal folder into a new shared database")
+    share_grant = share.add_parser(
+        "grant", parents=[shared],
+        help="Grant one person a role on a shared folder and write a consent file")
+    share_grant.add_argument(
+        "folder",
+        help="Shared folder name, FolderLink id, or database id")
+    share_grant.add_argument(
+        "--person", required=True,
+        help="Saved People contact name")
+    share_grant.add_argument(
+        "--role", required=True, choices=("read", "submit", "write"),
+        help="People role: read, submit, or write")
+    share_grant.add_argument(
+        "--out", required=True,
+        help="Where to write the consent file")
+    share_accept = share.add_parser(
+        "accept", parents=[shared],
+        help="Accept a shared-folder consent file from the owner")
+    share_accept.add_argument(
+        "consent",
+        help="Consent file from share grant")
+    share_accept.add_argument(
+        "--from", required=True, dest="owner_key",
+        help="Owner node key, verified independently of the consent file")
+    share_accept.add_argument(
+        "--name",
+        help="Local database name")
+    share_members = share.add_parser(
+        "members", parents=[shared],
+        help="List who has access and whether proposals wait on the owner")
+    share_members.add_argument(
+        "folder",
+        help="Shared folder name, FolderLink id, or database id")
 
     return command

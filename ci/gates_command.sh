@@ -18,7 +18,10 @@
 # conflict copy moved into a subfolder keeps that name and parent. Then file
 # move copies a file both ways between personal and shared, verifies hashes,
 # trashes the original only after those checks, and retries after an interrupted
-# move by clearing the unfinished destination copy.
+# move by clearing the unfinished destination copy. Then RolesBox grants read,
+# submit, and write to three synthetic people on the local relay, checks each
+# allowed and refused action, and shows a waiting submit proposal without a
+# second-device re-list in that section.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

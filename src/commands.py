@@ -5,7 +5,13 @@ from errors import AppError
 from files import add_file, get_file, get_version, list_files, list_versions, open_file, replace_file
 from move import move_file
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
-from share import create_shared_folder, share_existing_folder
+from share import (
+    accept_share,
+    create_shared_folder,
+    grant_access,
+    list_members,
+    share_existing_folder,
+)
 from trash import list_trash, purge_item, restore_item, trash_item
 from tree import create_folder, list_activity, list_folder
 
@@ -79,6 +85,15 @@ def dispatch(client, args):
             if name:
                 return create_shared_folder(client, name)
             raise AppError("name the shared folder with --name or share one with --folder")
+        if args.verb == "grant":
+            return grant_access(
+                client, args.folder, person=args.person, role=args.role, out=args.out)
+        if args.verb == "accept":
+            return accept_share(
+                client, args.consent, owner_key=args.owner_key,
+                name=getattr(args, "name", None))
+        if args.verb == "members":
+            return list_members(client, args.folder)
         return not_built("share " + args.verb)
     require_on(client)
     if args.noun == "activity":

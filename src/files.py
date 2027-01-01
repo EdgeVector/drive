@@ -206,8 +206,8 @@ def _media_type(name):
 
 
 def _require_attach(client, database):
-    if not client.may_attach_files(database):
-        raise AppError("only a write grant can attach files")
+    from roles import require_attach
+    require_attach(client, database)
 
 
 def _database_namespace(client, database):

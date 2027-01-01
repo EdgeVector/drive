@@ -53,6 +53,40 @@ def _child_env():
     return env
 
 
+def _people_failure(result, fallback):
+    detail = ""
+    for line in (result.stderr or "").splitlines():
+        if line.startswith("people: "):
+            detail = line[len("people: "):].strip()
+            break
+    if not detail:
+        detail = (result.stderr or result.stdout or fallback).strip().splitlines()
+        detail = detail[-1] if detail else fallback
+    raise AppError(detail)
+
+
+def _run_people(argv, *, timeout=180, stdin=None):
+    people = _people_command()
+    home = _home()
+    full = [people, "--data-dir", home, "--json", *argv]
+    try:
+        result = subprocess.run(
+            full, capture_output=True, text=True, timeout=timeout,
+            env=_child_env(), input=stdin)
+    except subprocess.TimeoutExpired as error:
+        raise AppError("People did not finish in time") from error
+    if result.returncode != 0:
+        _people_failure(result, "People failed")
+    text = (result.stdout or "").strip()
+    if not text:
+        return None
+    try:
+        body = json.loads(text)
+    except ValueError as error:
+        raise AppError("People did not print JSON") from error
+    return body
+
+
 def create_app_database(name):
     """Ask People to create a whole-database share and place LastDrive schemas."""
     if not isinstance(name, str) or not name.strip():
@@ -65,33 +99,8 @@ def create_app_database(name):
     if name == "lastdrive" or name == "personal":
         raise AppError("choose a shared folder name other than the personal drive")
 
-    people = _people_command()
-    home = _home()
     # Same argv shape as people-client createAppDatabase(name, appId).
-    argv = [
-        people, "--data-dir", home, "--json",
-        "db", "create", f"--app={APP_ID}", "--", name,
-    ]
-    try:
-        result = subprocess.run(
-            argv, capture_output=True, text=True, timeout=180, env=_child_env())
-    except subprocess.TimeoutExpired as error:
-        raise AppError("People did not finish creating the shared database") from error
-    if result.returncode != 0:
-        detail = ""
-        for line in (result.stderr or "").splitlines():
-            if line.startswith("people: "):
-                detail = line[len("people: "):].strip()
-                break
-        if not detail:
-            detail = (result.stderr or result.stdout or "People failed").strip().splitlines()
-            detail = detail[-1] if detail else "People failed"
-        raise AppError(detail)
-
-    try:
-        body = json.loads(result.stdout)
-    except ValueError as error:
-        raise AppError("People did not print JSON for the shared database") from error
+    body = _run_people(["db", "create", f"--app={APP_ID}", "--", name], timeout=180)
     if not isinstance(body, dict):
         raise AppError("People did not return a shared database object")
 
@@ -112,3 +121,149 @@ def create_app_database(name):
         "app_version": body.get("appVersion"),
         "schemas": list(schemas),
     }
+
+
+_ROLES = frozenset({"read", "submit", "write"})
+
+
+def _database_id(value, label="database id"):
+    if not isinstance(value, str) or len(value) != 64:
+        raise AppError(f"{label} is not a database id")
+    if any(ch not in HEX32 for ch in value):
+        raise AppError(f"{label} is not a database id")
+    return value
+
+
+def _grant_confirmed(body, database):
+    if not isinstance(body, dict) or body.get("applied") is not True:
+        return False
+    if body.get("pending"):
+        return False
+    rows = body.get("databases") or []
+    if not isinstance(rows, list) or not rows:
+        return True
+    matched = [row for row in rows if isinstance(row, dict)
+               and row.get("databaseId") == database]
+    if not matched:
+        return True
+    return all(row.get("status") == "confirmed" for row in matched)
+
+
+def grant_role(database, person, role):
+    """Preview then apply one person's chain grant on a shared database."""
+    database = _database_id(database)
+    if not isinstance(person, str) or not person.strip():
+        raise AppError("name the person with --person")
+    person = person.strip()
+    if role not in _ROLES:
+        raise AppError("role must be read, submit, or write")
+    applied = None
+    for _attempt in range(4):
+        if applied is None:
+            preview = _run_people(
+                ["grant", "set", database, person, "--role", role], timeout=120)
+            if not isinstance(preview, dict):
+                raise AppError("People did not preview the grant")
+            token = preview.get("token")
+            if not isinstance(token, str) or not token:
+                raise AppError("People did not return a grant preview token")
+            try:
+                applied = _run_people(
+                    ["grant", "set", database, person, "--role", role,
+                     "--apply", "--token", token],
+                    timeout=180)
+            except AppError as error:
+                if "sharing changed since the preview" in str(error):
+                    applied = None
+                    continue
+                raise
+        else:
+            applied = _run_people(["db", "retry", database], timeout=180)
+        if _grant_confirmed(applied, database):
+            return applied
+    raise AppError("People did not confirm the grant")
+
+
+def mint_consent(database, person, out_path):
+    """Mint a hand-off consent file after a chain grant."""
+    database = _database_id(database)
+    if not isinstance(person, str) or not person.strip():
+        raise AppError("name the person with --person")
+    person = person.strip()
+    if not isinstance(out_path, str) or not out_path:
+        raise AppError("write the consent file with --out")
+    body = _run_people(
+        ["invite", database, person, "--out", out_path], timeout=120)
+    if not isinstance(body, dict):
+        raise AppError("People did not mint a consent code")
+    consent = body.get("consent")
+    if not isinstance(consent, str) or not consent.startswith("people-consent-v1."):
+        # Invite with --out may only write the file.
+        try:
+            text = open(out_path, encoding="utf-8").read().strip()
+        except OSError as error:
+            raise AppError("People did not write the consent file") from error
+        if not text.startswith("people-consent-v1."):
+            raise AppError("People did not mint a consent code")
+        consent = text
+        body = dict(body)
+        body["consent"] = consent
+    return body
+
+
+def accept_consent(consent_path, publisher_key, *, name=None):
+    """Accept a People consent code from a verified publisher key."""
+    if not isinstance(consent_path, str) or not consent_path:
+        raise AppError("pass the consent file to share accept")
+    if not isinstance(publisher_key, str) or len(publisher_key) != 64:
+        raise AppError("pass the owner's node key with --from")
+    if any(ch not in HEX32 for ch in publisher_key):
+        raise AppError("pass the owner's node key with --from")
+    argv = ["db", "accept", consent_path, "--publisher", publisher_key]
+    if isinstance(name, str) and name.strip():
+        argv.extend(["--name", name.strip()])
+    body = _run_people(argv, timeout=180)
+    if not isinstance(body, dict):
+        raise AppError("People did not accept the consent code")
+    database_id = body.get("id") or body.get("databaseId") or body.get("database")
+    if isinstance(database_id, str) and len(database_id) == 64:
+        body = dict(body)
+        body["database"] = database_id
+    return body
+
+
+def list_grants(database):
+    """List active People grants on one database."""
+    database = _database_id(database)
+    body = _run_people(["grant", "list", database], timeout=60)
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        rows = body.get("grants") or body.get("members") or body.get("items")
+        if isinstance(rows, list):
+            return rows
+    raise AppError("People did not list grants")
+
+
+def show_database(database):
+    """Show one People database, its roster, and any pending change."""
+    database = _database_id(database)
+    body = _run_people(["db", "show", database], timeout=60)
+    if not isinstance(body, dict):
+        raise AppError("People did not show the database")
+    return body
+
+
+def own_contact_key(out_path):
+    """Write this node's contact file and return its node key."""
+    if not isinstance(out_path, str) or not out_path:
+        raise AppError("write the contact file with --out")
+    body = _run_people(["contact", "--out", out_path], timeout=60)
+    if not isinstance(body, dict):
+        raise AppError("People did not make a contact")
+    key = body.get("nodeKey")
+    if not isinstance(key, str) or len(key) != 64:
+        raise AppError("People did not return a node key")
+    if any(ch not in HEX32 for ch in key):
+        raise AppError("People returned an invalid node key")
+    return key

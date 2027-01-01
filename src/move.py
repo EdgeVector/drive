@@ -627,6 +627,7 @@ def _verify_copied_hashes(client, source_database, dest_database, *, file_node,
 
 def move_file(client, file_id, *, source_database, dest_database, parent_id=""):
     """Copy one live file into another drive database, then trash the original."""
+    from roles import require_attach, require_write
     require_on(client)
     personal = show_drive(client)
     file_id = require_name(file_id, "file id")
@@ -635,6 +636,9 @@ def move_file(client, file_id, *, source_database, dest_database, parent_id=""):
     parent_id = parent_id if isinstance(parent_id, str) else ""
     if source_database == dest_database:
         raise AppError("use action write --action move to move inside one database")
+    # Crossing databases copies bytes into the destination, then trashes the source.
+    require_attach(client, dest_database)
+    require_write(client, source_database, "move a file across databases")
 
     source_database, _drive, source_items, _activity, source_actions = load_tree(
         client, source_database)

@@ -45,7 +45,11 @@ interrupted move clears the unfinished destination copy. A conflict copy moves
 the same way, including back after its destination trash is purged. Returning
 a purged original leaves that original's live conflict copy readable. MoveBox
 is created before the second device is paired, so pairing copies that shared
-database and both devices can list the moved file inside it.
+database and both devices can list the moved file inside it. Then one RolesBox
+folder and file are shared with three synthetic people on the local relay at
+read, submit, and write. Each allowed action works; each refusal names the role
+needed. share members shows a submit proposal waiting while the owner is
+stopped. The roles section does not re-list on the paired second device.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -266,9 +270,24 @@ def compile_sources():
             require("move" in help_text, "lastdrive file --help does not list move")
         if noun == "share":
             require("create" in help_text, "lastdrive share --help does not list create")
+            require("grant" in help_text, "lastdrive share --help does not list grant")
+            require("accept" in help_text, "lastdrive share --help does not list accept")
+            require("members" in help_text, "lastdrive share --help does not list members")
 
     people_src = (ROOT / "src" / "people.py").read_text(encoding="utf-8")
     share_src = (ROOT / "src" / "share.py").read_text(encoding="utf-8")
+    roles_src = (ROOT / "src" / "roles.py").read_text(encoding="utf-8")
+    require("grant_role" in people_src and "mint_consent" in people_src
+            and "accept_consent" in people_src and "list_grants" in people_src,
+            "People helpers must wrap grant, invite, accept, and grant list")
+    require("grant_access" in share_src and "accept_share" in share_src
+            and "list_members" in share_src and "proposals_waiting" in share_src,
+            "share grant/accept/members must list members and waiting proposals")
+    require("a write role is needed to attach files" in roles_src,
+            "role refusals must say a write role is needed to attach files")
+    require("write_status" in client and "pending_proposal_count" in client
+            and "_await_published" in client,
+            "client.write must poll write_status for submit proposals")
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
     files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
@@ -3860,6 +3879,401 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None,
           flush=True)
 
 
+def _init_person_home(binary, home):
+    home = Path(home)
+    if home.exists():
+        raise ProofError(f"person home already exists: {home}")
+    home.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    phrase = home / "recovery-phrase.txt"
+    argv = [
+        binary, "admin", "backup", "init", "--into", str(home),
+        "--recovery-phrase-out", str(phrase), "--json",
+    ]
+    shown = " ".join(shlex.quote(part) for part in argv)
+    print("+ " + shown, flush=True)
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        show(result.stdout)
+        show(result.stderr)
+        raise ProofError(f"admin backup init failed for {home.name}")
+    show(result.stdout)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("admin backup init did not print JSON") from error
+    require(isinstance(body, dict) and isinstance(body.get("account_id"), str),
+            "admin backup init did not return an account id")
+    return body
+
+
+def _start_person(daemon, binary, home, relay, apps_root, log_path):
+    home = Path(home)
+    apps_root = Path(apps_root)
+    apps_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    log = open(log_path, "w", encoding="utf-8")
+    env = device_env(home, relay)
+    env["LASTDB_APPS_ROOT"] = str(apps_root)
+    proc = subprocess.Popen(
+        [daemon, "--data-dir", str(home)],
+        stdout=log, stderr=log, env=env)
+    try:
+        deadline = time.monotonic() + 30
+
+        def ready():
+            result = subprocess.run(
+                [binary, "--data-dir", str(home), "status", "--json", "--timeout", "2"],
+                capture_output=True, text=True, timeout=10, env=env)
+            if result.returncode == 0:
+                return True
+            return None
+
+        poll_until(deadline, ready, f"{home.name} did not become ready")
+    except Exception:
+        stop_node(proc)
+        log.close()
+        raise
+    return proc, log, env
+
+
+def _person_run(binary, home, relay, apps_root, args, *, timeout, expect=0):
+    env = device_env(home, relay)
+    env["LASTDB_APPS_ROOT"] = str(apps_root)
+    argv = [binary, "--data-dir", str(home), *args]
+    shown = " ".join(shlex.quote(part) for part in argv)
+    print("+ " + shown, flush=True)
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
+    if expect is not None and result.returncode != expect:
+        show(result.stdout)
+        show(result.stderr)
+        raise ProofError(f"command failed ({result.returncode}): lastdb {' '.join(args)}")
+    show(result.stdout)
+    return result
+
+
+def _person_json(binary, home, relay, apps_root, args, *, timeout=60):
+    result = _person_run(binary, home, relay, apps_root, args, timeout=timeout)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("person command did not print JSON") from error
+    require(isinstance(body, dict), "person command did not print a JSON object")
+    return body
+
+
+def _person_app(binary, home, relay, apps_root, args, *, timeout=60, expect=0):
+    result = _person_run(
+        binary, home, relay, apps_root,
+        ["app", "run", "lastdrive", "lastdrive", "--json", *args],
+        timeout=timeout, expect=expect)
+    if expect != 0:
+        return result
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("lastdrive on a person home did not print JSON") from error
+    require(isinstance(body, dict), "lastdrive on a person home did not print a JSON object")
+    return body
+
+
+def _person_people(binary, home, relay, apps_root, args, *, timeout=120):
+    return _person_json(
+        binary, home, relay, apps_root,
+        ["app", "run", "people", "people", "--json", *args],
+        timeout=timeout)
+
+
+def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
+                       owner_home, people_checkout, work):
+    """M2-5: three synthetic people, one shared folder and file, role refusals."""
+    import hashlib
+    import threading
+
+    roles_root = Path(work) / "roles"
+    roles_root.mkdir(parents=True, exist_ok=True)
+    sample = roles_root / "roles-note.txt"
+    sample.write_bytes(b"roles-shared-v1\n")
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+
+    created = app_json(lastdb_env, ["share", "create", "--name", "RolesBox"])
+    shared_id = created.get("database")
+    link_folder = ((created.get("link") or {}).get("folder") or {})
+    link_id = link_folder.get("id")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create for RolesBox did not return a shared database id")
+    require(isinstance(link_id, str) and link_id,
+            "share create for RolesBox did not return a FolderLink id")
+    members_before = app_json(lastdb_env, ["share", "members", "RolesBox"])
+    require(isinstance(members_before.get("members"), list),
+            "share members before grants did not return a members list")
+    require(
+        all(isinstance(row, dict) and row.get("role") == "write"
+            for row in members_before["members"])
+        or members_before["members"] == []
+        or all(row.get("node_key") == app_json(lastdb_env, ["check"]).get("signer")
+               for row in members_before["members"]),
+        "an existing shared folder granted access before share grant")
+    print("RolesBox stayed owner-only before any grant", flush=True)
+
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--path", str(sample), "--name", "roles-note.txt",
+    ])
+    file_item = added.get("file") if isinstance(added.get("file"), dict) else {}
+    file_id = file_item.get("id")
+    require(isinstance(file_id, str) and file_id,
+            "owner did not add roles-note.txt to RolesBox")
+    require(file_item.get("sha256") == digest,
+            "owner add of roles-note.txt lost its hash")
+
+    owner_key = app_json(lastdb_env, ["check"]).get("signer")
+    require(isinstance(owner_key, str) and len(owner_key) == 64,
+            "lastdrive check did not return the owner node key")
+
+    people = {}
+    try:
+        for role, label in (("read", "Reader"), ("submit", "Submitter"), ("write", "Writer")):
+            home = roles_root / label.lower()
+            apps = roles_root / (label.lower() + "-apps")
+            _init_person_home(binary, home)
+            proc, log, _env = _start_person(
+                daemon, binary, home, relay, apps, roles_root / (label.lower() + ".log"))
+            people[role] = {
+                "home": home, "apps": apps, "proc": proc, "log": log, "label": label,
+            }
+            _person_run(
+                binary, home, relay, apps,
+                ["app", "install", "--from-checkout", str(people_checkout), "--accept-install"],
+                timeout=240)
+            _person_run(
+                binary, home, relay, apps,
+                ["app", "install", "--from-checkout", str(ROOT), "--accept-install"],
+                timeout=120)
+            turned = _person_app(binary, home, relay, apps, ["setting", "on"])
+            require(turned.get("enabled") is True,
+                    f"{label} setting on did not enable LastDrive")
+            contact = roles_root / (label.lower() + ".contact")
+            made = _person_people(
+                binary, home, relay, apps,
+                ["contact", "--out", str(contact)])
+            key = made.get("nodeKey")
+            require(isinstance(key, str) and len(key) == 64,
+                    f"{label} contact did not return a node key")
+            people[role]["key"] = key
+            people[role]["contact"] = contact
+            saved = lastdb_env([
+                "dev", "exec", "owner", "--", "lastdb", "app", "run", "people", "people",
+                "--json", "person", "add", label, "--node-key", key,
+                "--contact", str(contact),
+            ], timeout=60)
+            try:
+                body = json.loads(saved.stdout)
+            except ValueError as error:
+                raise ProofError(f"person add for {label} did not print JSON") from error
+            require(body.get("name") == label and body.get("nodeKey") == key,
+                    f"owner did not save contact {label}")
+
+            consent = roles_root / (label.lower() + ".consent")
+            granted = app_json(lastdb_env, [
+                "share", "grant", "RolesBox", "--person", label, "--role", role,
+                "--out", str(consent),
+            ])
+            require(granted.get("database") == shared_id and granted.get("role") == role,
+                    f"share grant did not give {label} the {role} role")
+            require(consent.is_file() and consent.read_text(encoding="utf-8").startswith(
+                "people-consent-v1."),
+                f"share grant did not write a consent file for {label}")
+            accepted = _person_app(
+                binary, home, relay, apps,
+                ["share", "accept", str(consent), "--from", owner_key])
+            require(accepted.get("database") == shared_id,
+                    f"{label} share accept did not join RolesBox")
+
+            def has_db():
+                body = _person_json(
+                    binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+                rows = body.get("databases") if isinstance(body, dict) else None
+                if isinstance(rows, list) and any(
+                        isinstance(row, dict) and row.get("id") == shared_id for row in rows):
+                    return True
+                return None
+
+            poll_until(time.monotonic() + 60, has_db,
+                       f"{label} did not receive the RolesBox database")
+            print(f"{label} accepted the {role} grant on RolesBox", flush=True)
+
+        reader = people["read"]
+        submitter = people["submit"]
+        writer = people["write"]
+
+        listed = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["folder", "list", "--db", shared_id])
+        require(any(isinstance(row, dict) and row.get("id") == file_id
+                    for row in (listed.get("items") or [])),
+                "read member did not list roles-note.txt")
+        out = roles_root / "reader-out.txt"
+        got = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "get", file_id, "--db", shared_id, "--out", str(out)])
+        require(out.read_bytes() == sample.read_bytes() and got.get("sha256") == digest,
+                "read member download did not match the owner file")
+        refused_add = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(sample), "--name", "nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_add.stderr or ""),
+                "read member add did not ask for a write role to attach files")
+        refused_rename = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["action", "write", "--db", shared_id, "--drive", shared_id,
+             "--action", "rename", "--item", file_id, "--kind", "file",
+             "--parent", "", "--name", "nope.txt"],
+            expect=1)
+        require("a submit role is needed to rename" in (refused_rename.stderr or ""),
+                "read member rename did not ask for a submit role")
+
+        refused_submit_add = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(sample), "--name", "submit.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_submit_add.stderr or ""),
+                "submit member add did not ask for a write role to attach files")
+
+        lastdb_env(["dev", "stop", "owner"], timeout=60)
+        pending_box = {"done": False, "error": None, "result": None}
+
+        def submit_rename():
+            try:
+                pending_box["result"] = _person_app(
+                    binary, submitter["home"], relay, submitter["apps"],
+                    ["action", "write", "--db", shared_id, "--drive", shared_id,
+                     "--action", "rename", "--item", file_id, "--kind", "file",
+                     "--parent", "", "--name", "roles-renamed.txt"],
+                    timeout=180)
+            except Exception as error:  # noqa: BLE001 - proof thread boundary
+                pending_box["error"] = error
+            pending_box["done"] = True
+
+        thread = threading.Thread(target=submit_rename, daemon=True)
+        thread.start()
+
+        def submitter_waiting():
+            if pending_box["done"] and pending_box["error"] is not None:
+                raise pending_box["error"]
+            try:
+                body = _person_app(
+                    binary, submitter["home"], relay, submitter["apps"],
+                    ["share", "members", shared_id], timeout=30)
+            except ProofError:
+                return None
+            for row in body.get("members") or []:
+                if (isinstance(row, dict) and row.get("node_key") == submitter["key"]
+                        and row.get("proposals_waiting", 0) > 0):
+                    return body
+            return None
+
+        waiting = poll_until(
+            time.monotonic() + 60, submitter_waiting,
+            "share members did not show the submitter's proposal waiting on the owner")
+        require(any(row.get("proposals_waiting", 0) > 0 for row in waiting.get("members") or []),
+                "share members returned no waiting proposal count")
+        print("share members showed a submit proposal waiting on the owner", flush=True)
+
+        lastdb_env(["dev", "start", "owner"], timeout=60)
+        require_ready_owner(lastdb_env(["dev", "status", "--json"], timeout=30))
+        thread.join(timeout=180)
+        require(pending_box["done"], "submit rename did not finish after the owner returned")
+        if pending_box["error"] is not None:
+            raise pending_box["error"]
+        require(isinstance(pending_box["result"], dict),
+                "submit rename did not return JSON after publish")
+
+        def renamed():
+            try:
+                body = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+            except ProofError:
+                return None
+            names = [row.get("name") for row in body.get("items") or [] if isinstance(row, dict)]
+            if "roles-renamed.txt" in names:
+                return body
+            return None
+
+        poll_until(time.monotonic() + 60, renamed,
+                   "the owner did not see the submitter's published rename")
+        trashed = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["trash", "put", "--db", shared_id, "--item", file_id])
+        require(trashed.get("item", {}).get("id") == file_id,
+                "submit member could not trash the renamed file")
+        restored = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["trash", "restore", "--db", shared_id, "--item", file_id])
+        require(restored.get("item", {}).get("id") == file_id,
+                "submit member could not restore the trashed file")
+
+        writer_add = roles_root / "writer-note.txt"
+        writer_add.write_bytes(b"roles-writer-v1\n")
+        writer_digest = hashlib.sha256(writer_add.read_bytes()).hexdigest()
+        written = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(writer_add),
+             "--name", "writer-note.txt"])
+        writer_file = written.get("file") if isinstance(written.get("file"), dict) else {}
+        writer_id = writer_file.get("id")
+        require(isinstance(writer_id, str) and writer_file.get("sha256") == writer_digest,
+                "write member did not add writer-note.txt")
+        replaced = roles_root / "writer-note-v2.txt"
+        replaced.write_bytes(b"roles-writer-v2\n")
+        replace_digest = hashlib.sha256(replaced.read_bytes()).hexdigest()
+        replaced_body = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "replace", writer_id, "--db", shared_id, "--path", str(replaced)])
+        require((replaced_body.get("file") or {}).get("sha256") == replace_digest,
+                "write member replace did not keep the new hash")
+        # Confirm the new bytes on the owner without a second-device re-list.
+        def writer_visible():
+            try:
+                body = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+            except ProofError:
+                return None
+            ids = {row.get("id") for row in body.get("items") or [] if isinstance(row, dict)}
+            if writer_id in ids:
+                return body
+            return None
+
+        poll_until(time.monotonic() + 60, writer_visible,
+                   "the owner did not see the write member's new file")
+        owner_out = roles_root / "owner-writer-out.txt"
+        owner_got = app_json(lastdb_env, [
+            "file", "get", writer_id, "--db", shared_id, "--out", str(owner_out),
+        ])
+        require(owner_out.read_bytes() == replaced.read_bytes()
+                and owner_got.get("sha256") == replace_digest,
+                "owner download of the write member file lost the replaced bytes")
+
+        roster = app_json(lastdb_env, ["share", "members", "RolesBox"])
+        roles_by_person = {
+            row.get("person"): row.get("role")
+            for row in roster.get("members") or [] if isinstance(row, dict)
+        }
+        for label, role in (("Reader", "read"), ("Submitter", "submit"), ("Writer", "write")):
+            require(roles_by_person.get(label) == role,
+                    f"share members did not list {label} as {role}")
+        print("three roles on RolesBox: allowed actions worked and refusals named the role needed",
+              flush=True)
+    finally:
+        for row in people.values():
+            stop_node(row.get("proc"))
+            log = row.get("log")
+            if log is not None:
+                log.close()
+
+
 def folder_tree(list_folder, database):
     def walk(current, parent):
         args = ["folder", "list", "--db", current]
@@ -4267,6 +4681,10 @@ def check_manifest(*, stop=True, exercise=False):
                 lastdb_env, database, second=second_app,
                 shared_id=movebox_id, movebox_link=movebox_link,
                 notes_id=notes_id, conflict_id=conflict_id)
+            prove_shared_roles(
+                lastdb_env, database,
+                binary=binary, daemon=daemon, relay=relay,
+                owner_home=owner_home, people_checkout=people, work=work)
     finally:
         stop_node(second.get("proc"))
         log = second.get("log")
