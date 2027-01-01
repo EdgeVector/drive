@@ -65,8 +65,12 @@ that folder. When the folder name is already at the personal root, the link is
 named `NAME (shared)`. `folder list` on the personal drive shows the link, and
 listing it follows into the shared database. A create, add, or move into that
 link folder is refused; write in the shared database with `--db NAME`. It grants
-nobody. Existing personal folders stay unchanged. `lastdrive --help` lists the
-commands. The schemas are DriveAction, FileVersion and FolderLink.
+nobody. `lastdrive file move FILE_ID --db SOURCE --to-db DEST` copies a live file
+into another drive database, checks every hash, then trashes the original, in
+both directions between the personal drive and a shared folder. An interrupted
+move leaves the original in place. Existing personal folders stay unchanged.
+`lastdrive --help` lists the commands. The schemas are DriveAction, FileVersion
+and FolderLink.
 
 ## Layout
 
@@ -75,5 +79,5 @@ commands. The schemas are DriveAction, FileVersion and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder create and share-existing proofs: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder create, share-existing, and cross-database file-move proofs: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |
