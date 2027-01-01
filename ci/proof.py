@@ -37,22 +37,25 @@ in My Drive. `share create --folder` then copies a live personal folder with
 subfolders and published versions into a new shared database, keeps the private
 copy and trash unchanged, writes the FolderLink only after every hash matches,
 and shows that link on both devices. A renamed conflict copy moved into a
-subfolder keeps that name and parent. A retry clears the unfinished shared
-database and copies the current live source again. `file move` then copies a
-file between the personal drive and a shared folder both ways, checks every
-hash, trashes the original only after those checks, and a retry after an
-interrupted move clears the unfinished destination copy. A conflict copy moves
-the same way, including back after its destination trash is purged. Returning
-a purged original leaves that original's live conflict copy readable. MoveBox
-is created before the second device is paired, so pairing copies that shared
-database and both devices can list the moved file inside it. Then one RolesBox
-folder and file are shared with three synthetic people on the local relay at
-read, submit, and write. Each allowed action works; each refusal names the role
-needed. share members shows a submit proposal waiting while the owner is
-stopped. The three person homes install People while the earlier M1 and M2
-story runs, so the roles section does not spend the gate budget on those
-installs. After each accept the proof polls until that person's granted role
-is live. The roles section does not re-list on the paired second device.
+subfolder keeps that name and parent. The main share-existing path shows the
+ShareMe FolderLink on both devices. A retry then clears the unfinished shared
+database and copies the current live source again; that retry is checked on
+the owner, and does not wait for the second device to re-list the shared
+folder. `file move` then copies a file between the personal drive and a shared
+folder both ways, checks every hash, trashes the original only after those
+checks, and a retry after an interrupted move clears the unfinished
+destination copy. A conflict copy moves the same way, including back after
+its destination trash is purged. Returning a purged original leaves that
+original's live conflict copy readable. MoveBox is created before the second
+device is paired, so pairing copies that shared database and both devices can
+list the moved file inside it. Then one RolesBox folder and file are shared
+with three synthetic people on the local relay at read, submit, and write.
+Each allowed action works; each refusal names the role needed. share members
+shows a submit proposal waiting while the owner is stopped. The three person
+homes install People while the earlier M1 and M2 story runs, so the roles
+section does not spend the gate budget on those installs. After each accept
+the proof polls until that person's granted role is live. The roles section
+does not re-list on the paired second device.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -390,6 +393,13 @@ def compile_sources():
             and share_existing_src.index("write_folder_link")
             < share_existing_src.index("_clear_progress"),
             "share create --folder must clear progress only after the FolderLink")
+    require("ShareMe (shared) appeared in My Drive on both devices" in proof,
+            "share-existing must still prove the FolderLink on the second device")
+    require(("both devices did not show the " + "RetryMe conflict copy") not in proof
+            and ("both devices did not show the " + "CleanMe conflict copy") not in proof
+            and ("the second device did not see the " + "RetryMe base version") not in proof
+            and ("the second device did not see the " + "CleanMe base version") not in proof,
+            "share-existing retry must not wait for a second-device re-list")
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
     require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
@@ -3160,26 +3170,27 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             and isinstance(retry_base_version, str) and retry_base_version,
             "retry notes file add returned no id")
 
-    def retry_second_sees_base():
-        try:
-            listed = second(["version", "list", retry_notes_id, "--db", personal_database])
-        except ProofError:
-            return None
-        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
-        if any(isinstance(row, dict) and row.get("version_id") == retry_base_version for row in rows):
-            return listed
-        return None
-
-    poll_until(time.monotonic() + 60, retry_second_sees_base,
-               "the second device did not see the RetryMe base version")
+    # Second-device visibility of a folder shared from existing content is already
+    # proven on ShareMe above. The retry section only needs a real conflict copy
+    # for the owner-side clear-and-recopy check, so wait on the second replace
+    # itself and on the owner's listing, not on a second-device re-list.
     retry_left_replace = app_json(lastdb_env, [
         "file", "replace", retry_notes_id, "--db", personal_database,
         "--path", str(retry_left), "--version", retry_base_version,
     ])
-    retry_right_replace = second([
-        "file", "replace", retry_notes_id, "--db", personal_database,
-        "--path", str(retry_right), "--version", retry_base_version,
-    ])
+
+    def retry_second_replace():
+        try:
+            return second([
+                "file", "replace", retry_notes_id, "--db", personal_database,
+                "--path", str(retry_right), "--version", retry_base_version,
+            ])
+        except ProofError:
+            return None
+
+    retry_right_replace = poll_until(
+        time.monotonic() + 60, retry_second_replace,
+        "the second device did not replace the RetryMe base version")
     retry_left_vid = (retry_left_replace.get("file") or {}).get("version_id") or retry_left_replace.get("action_id")
     retry_right_vid = (retry_right_replace.get("file") or {}).get("version_id") or retry_right_replace.get("action_id")
     require(isinstance(retry_left_vid, str) and isinstance(retry_right_vid, str)
@@ -3189,23 +3200,20 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     retry_loser_bytes = b"retry-right\n" if retry_loser == retry_right_vid else b"retry-left\n"
     retry_conflict_id = conflict_item_id(retry_loser)
 
-    def retry_conflict_ready():
+    def retry_owner_conflict_ready():
         try:
             listed = app_json(lastdb_env, [
                 "folder", "list", "--db", personal_database, "--parent", retry_id,
             ])
-            other = second(["folder", "list", "--db", personal_database, "--parent", retry_id])
         except ProofError:
-            return None
-        if listed.get("items") != other.get("items"):
             return None
         ids = _ids(listed)
         if retry_notes_id in ids and retry_conflict_id in ids:
             return listed
         return None
 
-    poll_until(time.monotonic() + 60, retry_conflict_ready,
-               "both devices did not show the RetryMe conflict copy")
+    poll_until(time.monotonic() + 60, retry_owner_conflict_ready,
+               "the owner did not show the RetryMe conflict copy")
     interrupted = lastdb_env(
         ["dev", "exec", "owner", "--", "lastdb", "app", "run",
          "lastdrive", "lastdrive", "--json", "share", "create", "--folder", retry_id],
@@ -3286,26 +3294,23 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             and isinstance(clean_base_version, str) and clean_base_version,
             "clean notes file add returned no id")
 
-    def clean_second_sees_base():
-        try:
-            listed = second(["version", "list", clean_notes_id, "--db", personal_database])
-        except ProofError:
-            return None
-        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
-        if any(isinstance(row, dict) and row.get("version_id") == clean_base_version for row in rows):
-            return listed
-        return None
-
-    poll_until(time.monotonic() + 60, clean_second_sees_base,
-               "the second device did not see the CleanMe base version")
     clean_left_replace = app_json(lastdb_env, [
         "file", "replace", clean_notes_id, "--db", personal_database,
         "--path", str(clean_left), "--version", clean_base_version,
     ])
-    clean_right_replace = second([
-        "file", "replace", clean_notes_id, "--db", personal_database,
-        "--path", str(clean_right), "--version", clean_base_version,
-    ])
+
+    def clean_second_replace():
+        try:
+            return second([
+                "file", "replace", clean_notes_id, "--db", personal_database,
+                "--path", str(clean_right), "--version", clean_base_version,
+            ])
+        except ProofError:
+            return None
+
+    clean_right_replace = poll_until(
+        time.monotonic() + 60, clean_second_replace,
+        "the second device did not replace the CleanMe base version")
     clean_left_vid = (clean_left_replace.get("file") or {}).get("version_id") or clean_left_replace.get("action_id")
     clean_right_vid = (clean_right_replace.get("file") or {}).get("version_id") or clean_right_replace.get("action_id")
     require(isinstance(clean_left_vid, str) and isinstance(clean_right_vid, str)
@@ -3315,23 +3320,20 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     clean_loser_bytes = b"retry-right\n" if clean_loser == clean_right_vid else b"retry-left\n"
     clean_conflict_id = conflict_item_id(clean_loser)
 
-    def clean_conflict_ready():
+    def clean_owner_conflict_ready():
         try:
             listed = app_json(lastdb_env, [
                 "folder", "list", "--db", personal_database, "--parent", clean_id,
             ])
-            other = second(["folder", "list", "--db", personal_database, "--parent", clean_id])
         except ProofError:
-            return None
-        if listed.get("items") != other.get("items"):
             return None
         ids = _ids(listed)
         if clean_notes_id in ids and clean_conflict_id in ids:
             return listed
         return None
 
-    poll_until(time.monotonic() + 60, clean_conflict_ready,
-               "both devices did not show the CleanMe conflict copy")
+    poll_until(time.monotonic() + 60, clean_owner_conflict_ready,
+               "the owner did not show the CleanMe conflict copy")
     app_json(lastdb_env, [
         "action", "write", "--db", personal_database, "--drive", personal_database,
         "--action", "move", "--item", clean_notes_id, "--kind", "file",
@@ -4325,14 +4327,18 @@ def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
 
         poll_until(time.monotonic() + 60, renamed,
                    "the owner did not see the submitter's published rename")
+        # Submit trash/restore await publish the same way as rename; keep the
+        # person-app timeout at least as long as _await_published (120s).
         trashed = _person_app(
             binary, submitter["home"], relay, submitter["apps"],
-            ["trash", "put", "--db", shared_id, "--item", file_id])
+            ["trash", "put", "--db", shared_id, "--item", file_id],
+            timeout=180)
         require(trashed.get("item", {}).get("id") == file_id,
                 "submit member could not trash the renamed file")
         restored = _person_app(
             binary, submitter["home"], relay, submitter["apps"],
-            ["trash", "restore", "--db", shared_id, "--item", file_id])
+            ["trash", "restore", "--db", shared_id, "--item", file_id],
+            timeout=180)
         require(restored.get("item", {}).get("id") == file_id,
                 "submit member could not restore the trashed file")
 
