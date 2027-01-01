@@ -49,7 +49,10 @@ database and both devices can list the moved file inside it. Then one RolesBox
 folder and file are shared with three synthetic people on the local relay at
 read, submit, and write. Each allowed action works; each refusal names the role
 needed. share members shows a submit proposal waiting while the owner is
-stopped. The roles section does not re-list on the paired second device.
+stopped. The three person homes install People while the earlier M1 and M2
+story runs, so the roles section does not spend the gate budget on those
+installs. After each accept the proof polls until that person's granted role
+is live. The roles section does not re-list on the paired second device.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
 and the second node are polled until ready.
@@ -3988,8 +3991,124 @@ def _person_people(binary, home, relay, apps_root, args, *, timeout=120):
         timeout=timeout)
 
 
+_ROLE_PEOPLE = (("read", "Reader"), ("submit", "Submitter"), ("write", "Writer"))
+_ROLE_MAY = {
+    "read": ("read",),
+    "submit": ("read", "propose"),
+    # LastDB's write role attaches files and writes directly; propose is a
+    # submit flag and stays false on a write grant.
+    "write": ("read", "write", "attach_files"),
+}
+
+
+def _prepare_role_person(binary, daemon, relay, people_checkout, roles_root, role, label, holder):
+    home = roles_root / label.lower()
+    apps = roles_root / (label.lower() + "-apps")
+    _init_person_home(binary, home)
+    proc, log, _env = _start_person(
+        daemon, binary, home, relay, apps, roles_root / (label.lower() + ".log"))
+    row = {
+        "home": home, "apps": apps, "proc": proc, "log": log, "label": label, "role": role,
+    }
+    with holder["lock"]:
+        holder["people"][role] = row
+    _person_run(
+        binary, home, relay, apps,
+        ["app", "install", "--from-checkout", str(people_checkout), "--accept-install"],
+        timeout=240)
+    _person_run(
+        binary, home, relay, apps,
+        ["app", "install", "--from-checkout", str(ROOT), "--accept-install"],
+        timeout=120)
+    turned = _person_app(binary, home, relay, apps, ["setting", "on"])
+    require(turned.get("enabled") is True,
+            f"{label} setting on did not enable LastDrive")
+    contact = roles_root / (label.lower() + ".contact")
+    made = _person_people(
+        binary, home, relay, apps,
+        ["contact", "--out", str(contact)])
+    key = made.get("nodeKey")
+    require(isinstance(key, str) and len(key) == 64,
+            f"{label} contact did not return a node key")
+    row["key"] = key
+    row["contact"] = contact
+    return row
+
+
+def _stop_role_people(holder):
+    if not holder:
+        return
+    holder["stop"] = True
+    with holder["lock"]:
+        rows = list(holder["people"].values())
+    for row in rows:
+        stop_node(row.get("proc"))
+        row["proc"] = None
+        log = row.get("log")
+        if log is not None:
+            log.close()
+            row["log"] = None
+    thread = holder.get("thread")
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join()
+        with holder["lock"]:
+            rows = list(holder["people"].values())
+        for row in rows:
+            stop_node(row.get("proc"))
+            row["proc"] = None
+            log = row.get("log")
+            if log is not None:
+                log.close()
+                row["log"] = None
+
+
+def _start_role_people_prep(binary, daemon, relay, people_checkout, work):
+    """Install the three person homes on one background thread.
+
+    People prepare rebuilds the shared checkout, so the installs stay
+    sequential. They overlap the rest of the proof instead of the roles
+    section.
+    """
+    roles_root = Path(work) / "roles"
+    roles_root.mkdir(parents=True, exist_ok=True)
+    holder = {"people": {}, "error": None, "lock": threading.Lock(), "thread": None}
+
+    def worker():
+        try:
+            for role, label in _ROLE_PEOPLE:
+                if holder.get("stop"):
+                    return
+                _prepare_role_person(
+                    binary, daemon, relay, people_checkout, roles_root, role, label, holder)
+            print("three role people are ready on the local relay", flush=True)
+        except Exception as error:  # noqa: BLE001 - proof thread boundary
+            holder["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    holder["thread"] = thread
+    thread.start()
+    print("preparing three role people on the local relay", flush=True)
+    return holder
+
+
+def _await_role_people_prep(holder):
+    thread = holder.get("thread")
+    if thread is not None:
+        thread.join()
+    if holder.get("error") is not None:
+        raise holder["error"]
+    people = holder.get("people") or {}
+    require(set(people) == {role for role, _label in _ROLE_PEOPLE},
+            "role person setup did not finish for read, submit, and write")
+    for role, label in _ROLE_PEOPLE:
+        row = people[role]
+        require(isinstance(row.get("key"), str) and len(row["key"]) == 64,
+                f"{label} was not ready before share grant")
+    return people
+
+
 def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
-                       owner_home, people_checkout, work):
+                       owner_home, people_checkout, work, prepared=None):
     """M2-5: three synthetic people, one shared folder and file, role refusals."""
     import hashlib
     import threading
@@ -4034,37 +4153,17 @@ def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
     require(isinstance(owner_key, str) and len(owner_key) == 64,
             "lastdrive check did not return the owner node key")
 
+    if prepared is None:
+        prepared = _start_role_people_prep(
+            binary, daemon, relay, people_checkout, work)
     people = {}
     try:
-        for role, label in (("read", "Reader"), ("submit", "Submitter"), ("write", "Writer")):
-            home = roles_root / label.lower()
-            apps = roles_root / (label.lower() + "-apps")
-            _init_person_home(binary, home)
-            proc, log, _env = _start_person(
-                daemon, binary, home, relay, apps, roles_root / (label.lower() + ".log"))
-            people[role] = {
-                "home": home, "apps": apps, "proc": proc, "log": log, "label": label,
-            }
-            _person_run(
-                binary, home, relay, apps,
-                ["app", "install", "--from-checkout", str(people_checkout), "--accept-install"],
-                timeout=240)
-            _person_run(
-                binary, home, relay, apps,
-                ["app", "install", "--from-checkout", str(ROOT), "--accept-install"],
-                timeout=120)
-            turned = _person_app(binary, home, relay, apps, ["setting", "on"])
-            require(turned.get("enabled") is True,
-                    f"{label} setting on did not enable LastDrive")
-            contact = roles_root / (label.lower() + ".contact")
-            made = _person_people(
-                binary, home, relay, apps,
-                ["contact", "--out", str(contact)])
-            key = made.get("nodeKey")
-            require(isinstance(key, str) and len(key) == 64,
-                    f"{label} contact did not return a node key")
-            people[role]["key"] = key
-            people[role]["contact"] = contact
+        people = _await_role_people_prep(prepared)
+        for role, label in _ROLE_PEOPLE:
+            home = people[role]["home"]
+            apps = people[role]["apps"]
+            key = people[role]["key"]
+            contact = people[role]["contact"]
             saved = lastdb_env([
                 "dev", "exec", "owner", "--", "lastdb", "app", "run", "people", "people",
                 "--json", "person", "add", label, "--node-key", key,
@@ -4093,26 +4192,45 @@ def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
             require(accepted.get("database") == shared_id,
                     f"{label} share accept did not join RolesBox")
 
-            def has_db():
+            needed = _ROLE_MAY[role]
+
+            def role_ready():
                 body = _person_json(
                     binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
                 rows = body.get("databases") if isinstance(body, dict) else None
-                if isinstance(rows, list) and any(
-                        isinstance(row, dict) and row.get("id") == shared_id for row in rows):
-                    return True
+                if not isinstance(rows, list):
+                    return None
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("id") != shared_id:
+                        continue
+                    may = row.get("may") if isinstance(row.get("may"), dict) else {}
+                    if row.get("role") == role and all(
+                            may.get(flag) is True for flag in needed):
+                        return row
                 return None
 
-            poll_until(time.monotonic() + 60, has_db,
-                       f"{label} did not receive the RolesBox database")
+            poll_until(time.monotonic() + 60, role_ready,
+                       f"{label} did not receive the {role} role on RolesBox")
             print(f"{label} accepted the {role} grant on RolesBox", flush=True)
 
         reader = people["read"]
         submitter = people["submit"]
         writer = people["write"]
 
-        listed = _person_app(
-            binary, reader["home"], relay, reader["apps"],
-            ["folder", "list", "--db", shared_id])
+        def reader_lists_file():
+            try:
+                body = _person_app(
+                    binary, reader["home"], relay, reader["apps"],
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == file_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        listed = poll_until(time.monotonic() + 60, reader_lists_file,
+                            "read member did not list roles-note.txt")
         require(any(isinstance(row, dict) and row.get("id") == file_id
                     for row in (listed.get("items") or [])),
                 "read member did not list roles-note.txt")
@@ -4267,11 +4385,7 @@ def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
         print("three roles on RolesBox: allowed actions worked and refusals named the role needed",
               flush=True)
     finally:
-        for row in people.values():
-            stop_node(row.get("proc"))
-            log = row.get("log")
-            if log is not None:
-                log.close()
+        _stop_role_people(prepared)
 
 
 def folder_tree(list_folder, database):
@@ -4332,6 +4446,7 @@ def check_manifest(*, stop=True, exercise=False):
 
     started = False
     second = {}
+    role_prep = None
     try:
         checked = lastdb_env(["dev", "check", "--json"], timeout=180)
         payload = json.loads(checked.stdout)
@@ -4561,6 +4676,8 @@ def check_manifest(*, stop=True, exercise=False):
             require(turned_b.get("database") == database and turned_b.get("drive") == drive,
                     "the second device did not open the same personal drive")
             print("second device opened the same personal drive", flush=True)
+            role_prep = _start_role_people_prep(
+                binary, daemon, relay, people, work)
             from_b = app_on(binary, second_home, relay, [
                 "folder", "create", "--db", database, "--name", "FromB",
             ])
@@ -4684,8 +4801,10 @@ def check_manifest(*, stop=True, exercise=False):
             prove_shared_roles(
                 lastdb_env, database,
                 binary=binary, daemon=daemon, relay=relay,
-                owner_home=owner_home, people_checkout=people, work=work)
+                owner_home=owner_home, people_checkout=people, work=work,
+                prepared=role_prep)
     finally:
+        _stop_role_people(role_prep)
         stop_node(second.get("proc"))
         log = second.get("log")
         if log is not None:

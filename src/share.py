@@ -1304,10 +1304,17 @@ def list_members(client, folder):
             row.get("user") or row.get("name") or row.get("person"))
     row = client.database_row(database)
     if isinstance(row, dict):
-        add_member(row.get("owner"), row.get("role"),
-                   "owner" if row.get("owner") == self_key else None)
-        add_member(self_key, row.get("role"),
-                   "me" if row.get("role") in _ROLES else None)
+        owner = row.get("owner")
+        self_role = row.get("role")
+        if isinstance(owner, str) and owner:
+            if owner == self_key:
+                add_member(owner, self_role if self_role in _ROLES else "write", "owner")
+            else:
+                # The databases-list role is this node's grant, not the owner's.
+                add_member(owner, "write", None)
+        if self_key != owner:
+            add_member(self_key, self_role,
+                       "me" if self_role in _ROLES else None)
     members.sort(key=lambda item: (item["person"], item["node_key"]))
     return {
         "database": database,
