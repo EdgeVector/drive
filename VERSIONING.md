@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.19 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.20 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -47,12 +47,36 @@ files' version records. Trash keeps items until they are deleted forever.
 per shared folder (`people db create NAME --app lastdrive`), places LastDrive
 schemas there, writes one root `create_folder` named NAME in that database,
 and places a FolderLink folder of the same name at the personal drive root.
-`lastdrive folder list` on the personal drive shows that folder, and listing
-it follows the FolderLink and shows the shared database root. Creating,
-adding, or moving an item into that FolderLink folder is refused; open the
-shared database with `--db NAME` and write there. It grants nobody. Existing
-personal folders stay unchanged. The app is experimental. Increment the minor
-version on an incompatible change and the patch version on a compatible fix.
+`lastdrive share create --folder ID` copies a live personal folder and every
+published file version into a new shared database, keeps the private folder and
+its trash unchanged, and writes the FolderLink only after every copied hash
+matches. Copied versions keep a separate local snapshot so the personal
+originals stay readable. A shared snapshot is written atomically. When NAME is already at the personal root, the link
+is named `NAME (shared)` within the 128-character name limit; if that name is
+taken too the command refuses. A retry finds the same unfinished shared
+database from local progress, including the personal-root link folder. That
+database is unpublished until the FolderLink exists, so the retry clears every
+DriveAction, FileVersion, attached file, and namespaced snapshot LastDrive
+wrote there, then copies the current live private source again. A FolderLink
+anywhere in the personal drive, including one moved off the root, means the
+database is already published and the retry does not clear it. A copied
+conflict copy keeps its current name and parent. An older add whose FileVersion id differs from the
+`add_file` action is copied under that FileVersion id. A conflict copy stays in
+the shared folder when its original file has moved out; the original's other
+private versions are not copied. A conflict replace is copied only when its conflict copy is still a live file
+inside the shared folder. A trashed or purged conflict copy stays out of the
+shared database, including shared trash. Each copied FileVersion keeps the source record's `file_media_type`.
+Purging a shared copy removes that shared snapshot and any older unscoped
+snapshot for a version this purge deleted, and leaves the private original
+readable, including a personal replacement snapshot that has not published a
+FileVersion yet. A file added or replaced in the shared database keeps its
+snapshot under that database. `lastdrive folder list` on the personal drive shows that folder,
+and listing it follows the FolderLink and shows the shared database root.
+Creating, adding, or moving an item into that FolderLink folder is refused;
+open the shared database with `--db NAME` and write there. It grants nobody.
+Existing personal folders stay unchanged. The app is experimental. Increment
+the minor version on an incompatible change and the patch version on a
+compatible fix.
 
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
 keys. DriveAction is HashRange: drive, then a time-ordered action id.

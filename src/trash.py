@@ -162,6 +162,7 @@ def _delete_absent_versions(client, database, actions, live_items):
     }
     mutations = []
     seen = set()
+    deleted_by_file = {}
 
     def enqueue(hash_key, row):
         version = _version_key(row)
@@ -169,6 +170,7 @@ def _delete_absent_versions(client, database, actions, live_items):
         if marker in seen:
             return
         seen.add(marker)
+        deleted_by_file.setdefault(hash_key, set()).add(version)
         mutations.append({
             "schema": FILE_SCHEMA_NAME,
             "op": "delete",
@@ -204,38 +206,85 @@ def _delete_absent_versions(client, database, actions, live_items):
 
     for start in range(0, len(mutations), _WRITE_LIMIT):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
-    _drop_gone_snapshots(client, database, doomed, keep, deleted_births)
+    _drop_gone_snapshots(client, database, doomed, keep, deleted_births, deleted_by_file)
     return len(mutations), removed
 
 
-def _drop_snapshot(file_id, version):
+def _snapshot_base(client, database):
+    """Personal snapshots stay unscoped. A shared copy is under its database id."""
+    from setting import show_drive
     root = _app_data() / "file-versions"
-    folder = root / file_id / version
+    if database == show_drive(client).get("database"):
+        return root
+    return root / database
+
+
+def _drop_snapshot(base, file_id, version):
+    folder = base / file_id / version
     shutil.rmtree(folder, ignore_errors=True)
-    parent = root / file_id
+    parent = base / file_id
     if parent.is_dir() and not any(parent.iterdir()):
         parent.rmdir()
 
 
-def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
+def _personal_has_version(client, personal_database, file_id, version):
+    """True when the personal drive still holds this FileVersion, or the read failed."""
+    try:
+        rows = client.read_range(
+            personal_database, FILE_SCHEMA_NAME, file_id, file=False)
+    except Exception:
+        return True
+    for row in rows:
+        if _version_key(row) == version:
+            return True
+    return False
+
+
+def _drop_unscoped_shared_snapshots(client, personal_database, keep, deleted_by_file, deleted_births):
+    """Drop older shared snapshots that were written before namespacing.
+
+    Only versions this purge deleted from the shared database are removed.
+    Leave an unscoped snapshot when the personal drive still holds that version,
+    and leave a personal replacement snapshot that this purge never deleted.
+    """
+    root = _app_data() / "file-versions"
+    for file_id, versions in sorted((deleted_by_file or {}).items()):
+        kept = set(keep.get(file_id, set()))
+        for version in sorted(versions):
+            if version in kept:
+                continue
+            if _personal_has_version(client, personal_database, file_id, version):
+                continue
+            _drop_snapshot(root, file_id, version)
+    for source, version in sorted(deleted_births):
+        if version in keep.get(source, set()):
+            continue
+        if _personal_has_version(client, personal_database, source, version):
+            continue
+        _drop_snapshot(root, source, version)
+
+
+def _drop_gone_snapshots(client, database, doomed, keep, deleted_births, deleted_by_file=None):
     """Remove snapshots only for versions this purge deleted.
 
     A replacement in progress has a snapshot before its FileVersion exists.
-    Leave every snapshot that purge did not confirm deleted.
+    Leave every snapshot that purge did not confirm deleted. Shared copies use
+    the shared database namespace, so purging them leaves personal snapshots.
     """
-    root = _app_data() / "file-versions"
+    from setting import show_drive
+    base = _snapshot_base(client, database)
     for file_id in sorted(doomed):
-        folder = root / file_id
-        if not folder.is_dir():
-            continue
+        folder = base / file_id
         kept = set(keep.get(file_id, set()))
         present = set()
         for row in client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False):
             present.add(_version_key(row))
+        if not folder.is_dir():
+            continue
         for child in list(folder.iterdir()):
             if child.name in kept or child.name in present:
                 continue
-            _drop_snapshot(file_id, child.name)
+            _drop_snapshot(base, file_id, child.name)
     for source, version in sorted(deleted_births):
         if version in keep.get(source, set()):
             continue
@@ -245,7 +294,11 @@ def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
                 present = True
                 break
         if not present:
-            _drop_snapshot(source, version)
+            _drop_snapshot(base, source, version)
+    personal_database = show_drive(client).get("database")
+    if database != personal_database:
+        _drop_unscoped_shared_snapshots(
+            client, personal_database, keep, deleted_by_file, deleted_births)
 
 
 def purge_item(client, database, *, item_id):

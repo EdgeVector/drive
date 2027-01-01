@@ -210,6 +210,14 @@ def _require_attach(client, database):
         raise AppError("only a write grant can attach files")
 
 
+def _database_namespace(client, database):
+    """Personal writes stay unscoped. A shared database keeps its own snapshots."""
+    from setting import show_drive
+    if database == show_drive(client).get("database"):
+        return None
+    return database
+
+
 def _app_data():
     configured = os.environ.get("LASTDB_APP_DATA")
     if not configured:
@@ -232,26 +240,63 @@ def _version_absent(client, database, item, version):
     return True
 
 
-def _private_snapshot(source, *, item, version):
-    """Copy the source once under app data; hash and attach only that copy."""
-    folder = _app_data() / "file-versions" / item / version
-    if folder.exists():
-        raise AppError("a file version snapshot already exists")
-    folder.mkdir(parents=True, exist_ok=False)
+def _snapshot_dir(item, version, *, namespace=None):
+    """Personal snapshots stay at file-versions/item/version.
+
+    A shared copy uses file-versions/database/item/version so the same ids can
+    be written without touching the personal originals. LastDB links the attach
+    path, so a successful write keeps that snapshot.
+    """
+    root = _app_data() / "file-versions"
+    if namespace:
+        return root / namespace / item / version
+    return root / item / version
+
+
+def _thumbnail_dir(item, version, *, namespace=None):
+    root = _app_data() / "thumbnails"
+    if namespace:
+        return root / namespace / item / version
+    return root / item / version
+
+
+def _private_snapshot(source, *, item, version, namespace=None):
+    """Copy the source once under app data; hash and attach only that copy.
+
+    Shared copies write `bytes.partial` first, then rename. A retry reuses a
+    namespaced snapshot only when its size and SHA-256 still match the source.
+    """
+    folder = _snapshot_dir(item, version, namespace=namespace)
     target = folder / "bytes"
+    if folder.exists():
+        if namespace and target.is_file():
+            source_size, source_hash = _digest(source)
+            snap_size, snap_hash = _digest(target)
+            if snap_size == source_size and snap_hash == source_hash:
+                return folder, target
+        if namespace:
+            shutil.rmtree(folder, ignore_errors=True)
+        else:
+            raise AppError("a file version snapshot already exists")
+    folder.mkdir(parents=True, exist_ok=False)
+    partial = folder / "bytes.partial"
     try:
-        shutil.copyfile(source, target)
+        shutil.copyfile(source, partial)
+        os.replace(partial, target)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
     return folder, target
 
 
-def _thumbnail_path(item, version):
+def _thumbnail_path(item, version, *, namespace=None):
     """A fixed local basename. The display name is metadata only."""
-    folder = _app_data() / "thumbnails" / item / version
+    folder = _thumbnail_dir(item, version, namespace=namespace)
     if folder.exists():
-        raise AppError("a file thumbnail already exists")
+        if namespace:
+            shutil.rmtree(folder, ignore_errors=True)
+        else:
+            raise AppError("a file thumbnail already exists")
     folder.mkdir(parents=True, exist_ok=False)
     return folder, folder / "bytes"
 
@@ -265,17 +310,25 @@ def _version_row(client, database, item, version):
     return None
 
 
-def _prepare_version(source, *, item, version, stored_name):
-    """Snapshot, hash, and thumbnail one version. The caller writes it."""
+def _prepare_version(source, *, item, version, stored_name, namespace=None, media_type=None):
+    """Snapshot, hash, and thumbnail one version. The caller writes it.
+
+    `media_type` keeps a copied FileVersion's stored type. Omitting it derives the
+    type from `stored_name`, which ordinary add and replace still do.
+    """
     if source.stat().st_size > FILE_LIMIT:
         raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
-    folder, snapshot = _private_snapshot(source, item=item, version=version)
+    folder, snapshot = _private_snapshot(
+        source, item=item, version=version, namespace=namespace)
     thumb_folder = None
     try:
         size, digest = _digest(snapshot)
         if size > FILE_LIMIT:
             raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
-        media = _media_type(stored_name)
+        if isinstance(media_type, str) and media_type:
+            media = media_type
+        else:
+            media = _media_type(stored_name)
         try:
             thumb_bytes, thumb_media, thumb_name = make_thumbnail(
                 snapshot, name=stored_name, digest=digest)
@@ -283,7 +336,8 @@ def _prepare_version(source, *, item, version, stored_name):
             raise AppError(str(error)) from error
         if not thumb_bytes or len(thumb_bytes) > THUMB_LIMIT:
             raise AppError("a thumbnail may be at most 65536 bytes")
-        thumb_folder, thumb_path = _thumbnail_path(item, version)
+        thumb_folder, thumb_path = _thumbnail_path(
+            item, version, namespace=namespace)
         thumb_path.write_bytes(thumb_bytes)
         thumb_hash = hashlib.sha256(thumb_bytes).hexdigest()
         mutation = {
@@ -377,7 +431,9 @@ def add_file(client, database, *, path, parent_id="", name=None):
                                "file name with --name")
     item = file_id()
     version = _next_contents_id(client, database, drive)
-    prepared = _prepare_version(source, item=item, version=version, stored_name=stored_name)
+    prepared = _prepare_version(
+        source, item=item, version=version, stored_name=stored_name,
+        namespace=_database_namespace(client, database))
     _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="add_file", item_id=item,
         item_kind="file", parent_id=parent_id, name=stored_name, action_key=version)
@@ -432,7 +488,8 @@ def replace_file(client, database, *, file_id, path, version=None):
     # Birth bytes of a conflict copy stay under the source file id.
     version_id = _next_contents_id(client, database, drive, item=file_id)
     prepared = _prepare_version(
-        source, item=file_id, version=version_id, stored_name=node["name"])
+        source, item=file_id, version=version_id, stored_name=node["name"],
+        namespace=_database_namespace(client, database))
     _database, _drive, action_key, _record, action_mutation = prepare_action(
         client, database, drive=drive, action="replace_contents", item_id=file_id,
         item_kind="file", parent_id=node["parent_id"], name="", action_key=version_id,
