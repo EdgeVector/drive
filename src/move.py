@@ -13,7 +13,14 @@ from __future__ import annotations
 import json
 import shutil
 
-from drive import DRIVE_SCHEMA, prepare_action, require_name, write_action
+from drive import (
+    DRIVE_SCHEMA,
+    action_id,
+    latest_action_id,
+    prepare_action,
+    require_name,
+    write_action,
+)
 from errors import AppError
 from files import (
     FILE_SCHEMA_NAME,
@@ -211,6 +218,10 @@ def _clear_unfinished_dest(client, dest_database, file_id):
         record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
         if record.get("item_id") != file_id:
             continue
+        # A prior delete-forever must stay, or replay can rebirth a conflict copy
+        # and an older add id would sort before that purge.
+        if record.get("action") == "delete_forever":
+            continue
         action_deletes.append({
             "schema": DRIVE_SCHEMA,
             "op": "delete",
@@ -231,8 +242,38 @@ def _clear_unfinished_dest(client, dest_database, file_id):
         raise AppError("the unfinished destination copy could not be cleared")
     for entry in list_actions(client, dest_database, dest_database):
         record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
-        if record.get("item_id") == file_id:
+        if record.get("item_id") == file_id and record.get("action") != "delete_forever":
             raise AppError("the unfinished destination copy could not be cleared")
+
+
+def _action_taken(client, database, action_key):
+    for entry in list_actions(client, database, database):
+        if entry.get("action_id") == action_key:
+            return True
+    return False
+
+
+def _latest_purge(client, database, file_id):
+    latest = ""
+    for entry in list_actions(client, database, database):
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        if record.get("item_id") != file_id or record.get("action") != "delete_forever":
+            continue
+        action_key = entry.get("action_id")
+        if isinstance(action_key, str) and action_key > latest:
+            latest = action_key
+    return latest
+
+
+def _copy_action_key(client, dest_database, file_id, version_id, action):
+    """Keep the source version id when that action id can still create the file."""
+    taken = _action_taken(client, dest_database, version_id)
+    purge = _latest_purge(client, dest_database, file_id) if action == "add_file" else ""
+    if action == "add_file" and (taken or (purge and version_id <= purge)):
+        return action_id(latest_action_id(client, dest_database, dest_database))
+    if taken:
+        raise AppError("a destination action id is already used")
+    return version_id
 
 
 def _write_copied_version(client, source_database, dest_database, *, file_id, name,
@@ -287,12 +328,14 @@ def _write_copied_version(client, source_database, dest_database, *, file_id, na
             _database, _drive, _key, _record, action_mutation = prepare_action(
                 client, dest_database, drive=drive, action="add_file",
                 item_id=file_id, item_kind="file", parent_id=parent_id,
-                name=name, action_key=version_id)
+                name=name, action_key=_copy_action_key(
+                    client, dest_database, file_id, version_id, "add_file"))
         else:
             _database, _drive, _key, _record, action_mutation = prepare_action(
                 client, dest_database, drive=drive, action="replace_contents",
                 item_id=file_id, item_kind="file", parent_id=parent_id,
-                name="", action_key=version_id,
+                name="", action_key=_copy_action_key(
+                    client, dest_database, file_id, version_id, "replace_contents"),
                 expected_version=expected_version or None)
         stored = _commit_version(
             client, dest_database, item=file_id, version=version_id,
@@ -327,28 +370,16 @@ def _place_copied_file(client, dest_database, *, file_id, name, parent_id):
             name=node.get("name") or name, new_parent_id=parent_id)
 
 
-def _live_child_names(items, parent_id):
-    names = {}
+def _refuse_dest_name(items, parent_id, name, file_id):
+    """Refuse when another live child already uses this name."""
     for node in items.values():
         if not isinstance(node, dict):
             continue
-        if shown_parent(node) != parent_id:
+        if shown_parent(node) != parent_id or not _visible(items, node):
             continue
-        if not _visible(items, node):
-            continue
-        name = node.get("name")
-        item_id = node.get("id")
-        if isinstance(name, str) and name and isinstance(item_id, str):
-            names[name] = item_id
-    return names
-
-
-def _refuse_dest_name(items, parent_id, name, file_id):
-    taken = _live_child_names(items, parent_id)
-    other = taken.get(name)
-    if other is not None and other != file_id:
-        raise AppError(
-            "the destination already has that name; rename one of the files first")
+        if node.get("name") == name and node.get("id") != file_id:
+            raise AppError(
+                "the destination already has that name; rename one of the files first")
 
 
 def _copy_file_versions(client, source_database, dest_database, *, file_node, parent_id,
@@ -511,8 +542,7 @@ def move_file(client, file_id, *, source_database, dest_database, parent_id=""):
             dest = dest_items.get(file_id)
             if (isinstance(dest, dict) and dest.get("kind") == "file"
                     and _visible(dest_items, dest)
-                    and shown_parent(dest) == progress["parent_id"]
-                    and dest.get("name") == progress["name"]):
+                    and shown_parent(dest) == progress["parent_id"]):
                 _clear_progress(client, file_id)
                 return {
                     "file": {
@@ -546,8 +576,6 @@ def move_file(client, file_id, *, source_database, dest_database, parent_id=""):
         progress is not None
         and progress["source_database"] == source_database
         and progress["dest_database"] == dest_database
-        and progress["parent_id"] == parent_id
-        and progress["name"] == name
     )
     if isinstance(existing_dest, dict) and existing_dest.get("kind") == "file" and not unfinished:
         if _visible(dest_items, existing_dest):
@@ -592,11 +620,41 @@ def move_file(client, file_id, *, source_database, dest_database, parent_id=""):
             or shown_parent(placed) != parent_id or placed.get("name") != name):
         raise AppError("the destination file is missing after the copy")
 
-    source_database, _drive, source_items, _activity, _sactions = load_tree(
+    source_database, _drive, source_items, _activity, source_actions = load_tree(
         client, source_database)
     still = source_items.get(file_id)
     if still is None or still.get("kind") != "file" or not _visible(source_items, still):
         raise AppError("the source file changed while moving")
+    if still.get("name") != name:
+        raise AppError("the source file changed while moving")
+    current = _expected_versions(
+        client, source_database, file_node=still, source_items=source_items,
+        source_actions=source_actions)
+    copied = {(row["file_id"], row["version_id"]): row for row in checked}
+    if set(current) != set(copied):
+        raise AppError("the source file changed while moving")
+    for (storage_id, version_id), read_id in current.items():
+        meta = _version_row(client, source_database, read_id, version_id)
+        if meta is None and read_id != file_id:
+            meta = _version_row(client, source_database, file_id, version_id)
+        prior = copied.get((storage_id, version_id))
+        if (meta is None or prior is None
+                or meta["sha256"] != prior["sha256"] or meta["size"] != prior["size"]
+                or (meta.get("media_type") or "") != (prior.get("media_type") or "")):
+            raise AppError("the source file changed while moving")
+
+    dest_database, dest_drive, dest_items, _dactivity, _dactions = load_tree(
+        client, dest_database)
+    placed = dest_items.get(file_id)
+    if (placed is None or placed.get("kind") != "file" or not _visible(dest_items, placed)
+            or shown_parent(placed) != parent_id or placed.get("name") != name):
+        raise AppError("the destination file is missing after the copy")
+    for row in checked:
+        present = _version_row(client, dest_database, row["file_id"], row["version_id"])
+        if (present is None or present["sha256"] != row["sha256"]
+                or present["size"] != row["size"]
+                or (present.get("media_type") or "") != (row.get("media_type") or "")):
+            raise AppError("a destination file version failed the size or SHA-256 check")
 
     trashed = trash_item(client, source_database, item_id=file_id)
     _clear_progress(client, file_id)

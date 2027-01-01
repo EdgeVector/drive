@@ -83,8 +83,13 @@ that name is refused with a message to rename first. A destination that already
 holds that file id live, or only in trash, is refused unless local progress
 marks an unfinished move of that same file. An interrupted move leaves the
 source file live. A retry clears any unfinished destination copy of that file
-and copies the current source again. Same-database moves stay on
-`action write --action move`. Existing personal folders stay unchanged. The app
+and copies the current source again, including after the source was renamed.
+If the source history or name changes before the original is trashed, the move
+stops and leaves the source live. A conflict copy moves with the same file id.
+After that id was purged on the destination, the prior delete-forever stays and
+the copied add uses a new action id so the same version ids publish again.
+Same-database moves stay on `action write --action move`. Existing personal
+folders stay unchanged. The app
 is experimental. Increment the minor version on an incompatible change and the
 patch version on a compatible fix.
 
