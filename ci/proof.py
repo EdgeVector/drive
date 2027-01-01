@@ -330,6 +330,12 @@ def compile_sources():
             "share create --folder must check a copied snapshot hash before publishing it")
     require("_delete_shared_version" in write_copied_src,
             "share create --folder must replace a shared version that no longer matches")
+    restore_src = share_src.split("def _restore_shared_chain", 1)[1].split(
+        "def _purge_excluded_shared_items", 1)[0]
+    require("node.get(\"trashed\")" in restore_src and "in_trash(" not in restore_src,
+            "share create --folder must restore only explicitly trashed shared items")
+    require("birth_on_source" in share_src,
+            "share create --folder must keep a copied conflict birth under the original file")
     require("_refuse_nested_links" in share_src,
             "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
@@ -3010,6 +3016,210 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     require(drop_id in _ids(private_drop),
             "resumed share create --folder changed the private trashed file")
     print("resumed share create --folder removed excluded payloads before publishing",
+          flush=True)
+
+    restore_blocker = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "RestoreMe (shared)",
+    ]).get("folder") or {}
+    restore_blocker_id = restore_blocker.get("id")
+    require(isinstance(restore_blocker_id, str) and restore_blocker_id,
+            "restore blocker folder create returned no id")
+    restore_root = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "RestoreMe",
+    ]).get("folder") or {}
+    restore_root_id = restore_root.get("id")
+    require(isinstance(restore_root_id, str) and restore_root_id,
+            "restore source folder create returned no id")
+    restore_nest = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "KeepNest",
+        "--parent", restore_root_id,
+    ]).get("folder") or {}
+    restore_nest_id = restore_nest.get("id")
+    require(isinstance(restore_nest_id, str) and restore_nest_id,
+            "restore nest folder create returned no id")
+    restore_path = folder / "restore-keep.txt"
+    restore_bytes = b"restore-keep\n"
+    restore_path.write_bytes(restore_bytes)
+    restore_file = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(restore_path),
+        "--parent", restore_nest_id, "--name", "keep.txt",
+    ]).get("file") or {}
+    restore_file_id = restore_file.get("id")
+    require(isinstance(restore_file_id, str) and restore_file_id,
+            "restore keep file add returned no id")
+    interrupted_restore = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", restore_root_id],
+        timeout=240, expect=1)
+    require("shared link name are already at the personal drive root" in (interrupted_restore.stderr or ""),
+            "share create --folder did not stop before the FolderLink for RestoreMe")
+    people_dbs = owner_json(lastdb_env, ["db", "list", "--json"]).get("databases")
+    restore_shared_id = None
+    for row in people_dbs or []:
+        if isinstance(row, dict) and row.get("name") == "RestoreMe" and row.get("id") != personal_database:
+            restore_shared_id = row.get("id")
+            break
+    require(isinstance(restore_shared_id, str) and len(restore_shared_id) == 64,
+            "interrupted share create --folder did not leave a RestoreMe shared database")
+    app_json(lastdb_env, ["trash", "put", "--db", restore_shared_id, "--item", restore_nest_id])
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", restore_blocker_id])
+    app_json(lastdb_env, ["trash", "purge", "--db", personal_database, "--item", restore_blocker_id])
+    resumed_restore = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", restore_root_id],
+        timeout=240)
+    try:
+        restore_body = json.loads(resumed_restore.stdout)
+    except ValueError as error:
+        raise ProofError("resumed RestoreMe share create --folder did not print JSON") from error
+    require(isinstance(restore_body, dict) and restore_body.get("database") == restore_shared_id,
+            "resumed RestoreMe share create --folder did not reuse the unfinished shared database")
+    restored_listing = app_json(lastdb_env, [
+        "folder", "list", "--db", restore_shared_id, "--parent", restore_root_id,
+    ])
+    require(restore_nest_id in _ids(restored_listing),
+            "resumed share create --folder did not restore the shared nest")
+    restored_nest = app_json(lastdb_env, [
+        "folder", "list", "--db", restore_shared_id, "--parent", restore_nest_id,
+    ])
+    require(restore_file_id in _ids(restored_nest),
+            "resumed share create --folder did not restore the file hidden by its ancestor")
+    restore_out = folder / "restore-keep-shared.txt"
+    restore_got = app_json(lastdb_env, [
+        "file", "get", restore_file_id, "--db", restore_shared_id, "--out", str(restore_out),
+    ])
+    require(restore_out.read_bytes() == restore_bytes
+            and restore_got.get("sha256") == restore_file.get("sha256"),
+            "resumed share create --folder lost the restored nest file")
+    print("resumed share create --folder restored a shared ancestor and its retained file",
+          flush=True)
+
+    require(second is not None, "conflict resume proof needs the second device")
+    left_blocker = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "LeftRetry (shared)",
+    ]).get("folder") or {}
+    left_blocker_id = left_blocker.get("id")
+    require(isinstance(left_blocker_id, str) and left_blocker_id,
+            "conflict resume blocker folder create returned no id")
+    left_root = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "LeftRetry",
+    ]).get("folder") or {}
+    left_root_id = left_root.get("id")
+    require(isinstance(left_root_id, str) and left_root_id,
+            "conflict resume folder create returned no id")
+    left_base = folder / "left-retry-base.txt"
+    left_edit = folder / "left-retry-left.txt"
+    right_edit = folder / "left-retry-right.txt"
+    left_base.write_bytes(b"left-retry-base\n")
+    left_edit.write_bytes(b"left-retry-left\n")
+    right_edit.write_bytes(b"left-retry-right\n")
+    left_added = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(left_base),
+        "--parent", left_root_id, "--name", "notes.txt",
+    ]).get("file") or {}
+    left_notes_id = left_added.get("id")
+    left_base_version = left_added.get("version_id")
+    require(isinstance(left_notes_id, str) and left_notes_id
+            and isinstance(left_base_version, str) and left_base_version,
+            "conflict resume file add returned no id")
+
+    def left_second_sees_base():
+        try:
+            listed = second(["version", "list", left_notes_id, "--db", personal_database])
+        except ProofError:
+            return None
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("version_id") == left_base_version for row in rows):
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, left_second_sees_base,
+               "the second device did not see the LeftRetry base version")
+    left_replace = app_json(lastdb_env, [
+        "file", "replace", left_notes_id, "--db", personal_database,
+        "--path", str(left_edit), "--version", left_base_version,
+    ])
+    right_replace = second([
+        "file", "replace", left_notes_id, "--db", personal_database,
+        "--path", str(right_edit), "--version", left_base_version,
+    ])
+    left_vid = (left_replace.get("file") or {}).get("version_id") or left_replace.get("action_id")
+    right_vid = (right_replace.get("file") or {}).get("version_id") or right_replace.get("action_id")
+    require(isinstance(left_vid, str) and isinstance(right_vid, str) and left_vid != right_vid,
+            "LeftRetry conflict replaces did not return two version ids")
+    left_loser = min(left_vid, right_vid)
+    left_loser_bytes = b"left-retry-right\n" if left_loser == right_vid else b"left-retry-left\n"
+    left_conflict_id = conflict_item_id(left_loser)
+
+    def left_conflict_ready():
+        try:
+            listed = app_json(lastdb_env, [
+                "folder", "list", "--db", personal_database, "--parent", left_root_id,
+            ])
+            other = second(["folder", "list", "--db", personal_database, "--parent", left_root_id])
+        except ProofError:
+            return None
+        if listed.get("items") != other.get("items"):
+            return None
+        ids = _ids(listed)
+        if left_notes_id in ids and left_conflict_id in ids:
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, left_conflict_ready,
+               "both devices did not show the LeftRetry conflict copy")
+    interrupted_left = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", left_root_id],
+        timeout=240, expect=1)
+    require("shared link name are already at the personal drive root" in (interrupted_left.stderr or ""),
+            "share create --folder did not stop before the FolderLink for LeftRetry")
+    people_dbs = owner_json(lastdb_env, ["db", "list", "--json"]).get("databases")
+    left_shared_id = None
+    for row in people_dbs or []:
+        if isinstance(row, dict) and row.get("name") == "LeftRetry" and row.get("id") != personal_database:
+            left_shared_id = row.get("id")
+            break
+    require(isinstance(left_shared_id, str) and len(left_shared_id) == 64,
+            "interrupted share create --folder did not leave a LeftRetry shared database")
+    interrupted_left_listing = app_json(lastdb_env, [
+        "folder", "list", "--db", left_shared_id, "--parent", left_root_id,
+    ])
+    require(left_notes_id in _ids(interrupted_left_listing)
+            and left_conflict_id in _ids(interrupted_left_listing),
+            "interrupted LeftRetry share did not copy the original and its conflict copy")
+    app_json(lastdb_env, [
+        "action", "write", "--db", personal_database, "--drive", personal_database,
+        "--action", "move", "--item", left_notes_id, "--kind", "file",
+        "--parent", left_root_id, "--name", "notes.txt", "--new-parent", "",
+    ])
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", left_blocker_id])
+    app_json(lastdb_env, ["trash", "purge", "--db", personal_database, "--item", left_blocker_id])
+    resumed_left = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", left_root_id],
+        timeout=240)
+    try:
+        left_body = json.loads(resumed_left.stdout)
+    except ValueError as error:
+        raise ProofError("resumed LeftRetry share create --folder did not print JSON") from error
+    require(isinstance(left_body, dict) and left_body.get("database") == left_shared_id,
+            "resumed LeftRetry share create --folder did not reuse the unfinished shared database")
+    left_shared_listing = app_json(lastdb_env, [
+        "folder", "list", "--db", left_shared_id, "--parent", left_root_id,
+    ])
+    require(left_conflict_id in _ids(left_shared_listing)
+            and left_notes_id not in _ids(left_shared_listing),
+            "resumed LeftRetry share did not keep the conflict copy without the moved original")
+    left_conflict_out = folder / "left-retry-conflict.txt"
+    left_conflict_got = app_json(lastdb_env, [
+        "file", "get", left_conflict_id, "--db", left_shared_id, "--out", str(left_conflict_out),
+    ])
+    require(left_conflict_out.read_bytes() == left_loser_bytes,
+            "resumed LeftRetry share lost the conflict copy bytes")
+    require(left_conflict_got.get("sha256"),
+            "resumed LeftRetry share did not return the conflict copy hash")
+    print("resumed share create --folder kept a conflict copy after its original moved out",
           flush=True)
 
 

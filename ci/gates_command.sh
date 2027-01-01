@@ -14,7 +14,8 @@
 # that drops excluded payloads, a resume that keeps a file moved out of a
 # purged folder, copied media types that survive a rename, and purge that
 # leaves a pending personal snapshot, and a retried copy that refuses a
-# partial shared snapshot.
+# partial shared snapshot, a resume that restores a trashed shared ancestor,
+# and a resume that keeps a conflict copy after its original moved out.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

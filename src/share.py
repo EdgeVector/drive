@@ -511,6 +511,25 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
         existing = shared_items.get(file_id)
         if existing is not None and existing.get("kind") != "file":
             raise AppError("the shared database already has a non-file at that id")
+        birth_on_source = _shared_version_row(
+            client, shared_database, conflict_source, birth_id)
+        # A retry after the original left the folder may already have the
+        # conflict copy from the original's losing replace. That action key
+        # is occupied, and the birth bytes stay under the original file id.
+        if existing is not None and birth_on_source is not None:
+            history = _contents_history(personal_actions, file_id)
+            for row in history:
+                if row["version_id"] == birth_id:
+                    continue
+                if row["action"] == "replace_contents" and _private_conflict_replace(
+                        personal_actions, personal_items, source_id, row["version_id"]):
+                    continue
+                _write_copied_version(
+                    client, personal_database, shared_database, file_id=file_id, name=name,
+                    parent_id=parent_id, version_id=row["version_id"], action=row["action"],
+                    expected_version=row["expected_version"], storage_id=file_id,
+                    existing=existing)
+            return
         _write_copied_version(
             client, personal_database, shared_database, file_id=file_id, name=name,
             parent_id=parent_id, version_id=birth_id, action="add_file",
@@ -648,10 +667,15 @@ def _restore_shared_chain(client, shared_database, items, item_id, source_id):
         node = items.get(current)
         if not isinstance(node, dict):
             break
-        if in_trash(items, node):
+        if node.get("trashed"):
             chain.append(current)
         current = shown_parent(node)
     for restore_id in reversed(chain):
+        shared_database, _drive, items, _activity, _actions = load_tree(
+            client, shared_database)
+        node = items.get(restore_id)
+        if not isinstance(node, dict) or not node.get("trashed"):
+            continue
         restore_item(client, shared_database, item_id=restore_id)
 
 
@@ -695,6 +719,7 @@ def _expected_shared_versions(client, personal_database, *, file_node, personal_
             birth_id = file_node.get("conflict_version_id")
             if isinstance(birth_id, str) and birth_id:
                 expected[(file_id, birth_id)] = file_id
+                expected[(conflict_source, birth_id)] = conflict_source
             history = _contents_history(personal_actions, file_id)
             for row in history:
                 if row["action"] == "replace_contents" and _private_conflict_replace(
@@ -792,15 +817,13 @@ def _drop_excluded_shared_versions(client, personal_database, shared_database, *
 
 
 def _restore_live_shared_items(client, shared_database, *, source_id, personal_live):
-    shared_database, _drive, shared_items, _activity, _actions = load_tree(
-        client, shared_database)
     for item_id in sorted(personal_live):
+        shared_database, _drive, shared_items, _activity, _actions = load_tree(
+            client, shared_database)
         node = shared_items.get(item_id)
         if isinstance(node, dict) and not _visible(shared_items, node):
             _restore_shared_chain(
                 client, shared_database, shared_items, item_id, source_id)
-            shared_database, _drive, shared_items, _activity, _actions = load_tree(
-                client, shared_database)
 
 
 def _match_live_shared_items(client, personal_database, shared_database, *, source_id):
