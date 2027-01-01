@@ -10,7 +10,8 @@
 # asks People to create one empty shared database with a FolderLink in My Drive
 # on both devices, then copies a live personal folder with subfolders and
 # versions into another shared database and checks every hash, including a
-# conflict copy whose original file moved out of that folder.
+# conflict copy whose original file moved out of that folder, a resumed share
+# that drops excluded payloads, and copied media types that survive a rename.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

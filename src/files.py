@@ -301,8 +301,12 @@ def _version_row(client, database, item, version):
     return None
 
 
-def _prepare_version(source, *, item, version, stored_name, namespace=None):
-    """Snapshot, hash, and thumbnail one version. The caller writes it."""
+def _prepare_version(source, *, item, version, stored_name, namespace=None, media_type=None):
+    """Snapshot, hash, and thumbnail one version. The caller writes it.
+
+    `media_type` keeps a copied FileVersion's stored type. Omitting it derives the
+    type from `stored_name`, which ordinary add and replace still do.
+    """
     if source.stat().st_size > FILE_LIMIT:
         raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
     folder, snapshot = _private_snapshot(
@@ -312,7 +316,10 @@ def _prepare_version(source, *, item, version, stored_name, namespace=None):
         size, digest = _digest(snapshot)
         if size > FILE_LIMIT:
             raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
-        media = _media_type(stored_name)
+        if isinstance(media_type, str) and media_type:
+            media = media_type
+        else:
+            media = _media_type(stored_name)
         try:
             thumb_bytes, thumb_media, thumb_name = make_thumbnail(
                 snapshot, name=stored_name, digest=digest)

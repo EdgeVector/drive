@@ -285,6 +285,12 @@ def compile_sources():
             "share create --folder must snapshot copied versions apart from personal originals")
     require("_reconcile_shared_tree" in share_src and "_assert_live_trees_match" in share_src,
             "share create --folder must match the shared tree to the current live source")
+    require("_purge_excluded_shared_items" in share_src and "purge_item" in share_src,
+            "share create --folder must delete excluded shared items before publishing")
+    require("_drop_excluded_shared_versions" in share_src and "_expected_shared_versions" in share_src,
+            "share create --folder must drop excluded FileVersions before publishing")
+    require("_shared_file_storage_ids" in share_src,
+            "share create --folder must scan shared actions for leftover FileVersions")
     require("kept_before" in share_src and "kept_after" in share_src,
             "share create --folder must ignore a resumed link folder in both listings")
     require("_contents_history" in share_src and "conflict_source_id" in share_src,
@@ -295,12 +301,16 @@ def compile_sources():
             "share create --folder must copy a conflict file whose original left the folder")
     require("_private_conflict_replace" in share_src,
             "share create --folder must skip a conflict copy that is not live in the folder")
+    require("media_type=meta.get" in share_src,
+            "share create --folder must keep each copied version's stored media type")
     trash_src = (ROOT / "src" / "trash.py").read_text(encoding="utf-8")
     files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
     require("_snapshot_base" in trash_src and "_drop_unscoped_shared_snapshots" in trash_src,
             "purge must drop shared snapshots without removing personal originals")
     require("_database_namespace" in files_src,
             "a shared database write must keep its snapshot apart from personal originals")
+    require("media_type=None" in files_src,
+            "copied FileVersions must be able to keep a stored media type")
     require("_refuse_nested_links" in share_src,
             "share create --folder must refuse a source that contains a FolderLink")
     require("def share_existing_folder" in share_src, "share create --folder handler is missing")
@@ -312,6 +322,10 @@ def compile_sources():
             and share_existing_src.index("_verify_copied_hashes")
             < share_existing_src.index("write_folder_link"),
             "share create --folder must write the FolderLink only after hashes match")
+    require("_drop_excluded_shared_versions" in share_existing_src
+            and share_existing_src.index("_drop_excluded_shared_versions")
+            < share_existing_src.index("_verify_copied_hashes"),
+            "share create --folder must drop excluded versions before the publish check")
     require("_clear_progress" in share_existing_src
             and share_existing_src.index("write_folder_link")
             < share_existing_src.index("_clear_progress"),
@@ -2250,6 +2264,25 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     version_items = versions.get("items")
     require(isinstance(version_items, list) and len(version_items) == 3,
             "share-existing file did not keep three published versions")
+    require(all(item.get("media_type") == "text/plain" for item in version_items),
+            "share-existing note.txt versions were not stored as text/plain")
+    app_json(lastdb_env, [
+        "action", "write", "--db", personal_database, "--drive", personal_database,
+        "--action", "rename", "--item", file_id, "--kind", "file",
+        "--parent", child_id, "--name", "note.bin",
+    ])
+    renamed = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", child_id,
+    ])
+    require(any(isinstance(item, dict) and item.get("id") == file_id
+                and item.get("name") == "note.bin" for item in renamed.get("items") or []),
+            "renaming note.txt to note.bin before sharing failed")
+    versions = app_json(lastdb_env, ["version", "list", file_id, "--db", personal_database])
+    version_items = versions.get("items")
+    require(isinstance(version_items, list) and len(version_items) == 3,
+            "renaming note.txt dropped published versions")
+    require(all(item.get("media_type") == "text/plain" for item in version_items),
+            "renaming note.txt to note.bin changed the stored media type")
     trashed = app_json(lastdb_env, [
         "file", "add", "--db", personal_database, "--path", str(trash_source),
         "--parent", root_id, "--name", "gone.txt",
@@ -2331,22 +2364,27 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     for expected, actual in zip(version_items, shared_versions):
         require(expected.get("version_id") == actual.get("version_id")
                 and expected.get("sha256") == actual.get("sha256")
-                and expected.get("size") == actual.get("size"),
-                "a shared file version did not match the personal hash")
-        out = folder / ("shared-" + actual["version_id"] + ".txt")
+                and expected.get("size") == actual.get("size")
+                and expected.get("media_type") == actual.get("media_type")
+                and actual.get("media_type") == "text/plain",
+                "a shared file version did not match the personal hash or media type")
+        out = folder / ("shared-" + actual["version_id"] + ".bin")
         got = app_json(lastdb_env, [
             "version", "get", file_id, actual["version_id"],
             "--db", shared_id, "--out", str(out),
         ])
         require(got.get("sha256") == actual.get("sha256"),
                 "downloading a shared version failed the hash check")
-        personal_out = folder / ("personal-" + expected["version_id"] + ".txt")
+        personal_out = folder / ("personal-" + expected["version_id"] + ".bin")
         personal_got = app_json(lastdb_env, [
             "version", "get", file_id, expected["version_id"],
             "--db", personal_database, "--out", str(personal_out),
         ])
         require(personal_got.get("sha256") == expected.get("sha256"),
                 "downloading a personal version after share failed the hash check")
+    opened = app_json(lastdb_env, ["file", "open", file_id, "--db", shared_id])
+    require(opened.get("media_type") == "text/plain",
+            "opening a renamed shared note.bin did not keep text/plain")
     app_json(lastdb_env, ["trash", "put", "--db", shared_id, "--item", file_id])
     app_json(lastdb_env, ["trash", "purge", "--db", shared_id, "--item", file_id])
     for expected in version_items:
@@ -2769,6 +2807,124 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     require(shared_only_id not in _ids(shared_after_purge),
             "purging a file added in the shared database left it in trash")
     print("a file added in the shared database was purged", flush=True)
+
+    blocker = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "ResumeMe (shared)",
+    ]).get("folder") or {}
+    blocker_id = blocker.get("id")
+    require(isinstance(blocker_id, str) and blocker_id,
+            "resume blocker folder create returned no id")
+    resume = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "ResumeMe",
+    ]).get("folder") or {}
+    resume_id = resume.get("id")
+    require(isinstance(resume_id, str) and resume_id,
+            "resume source folder create returned no id")
+    keep_path = folder / "resume-keep.txt"
+    drop_path = folder / "resume-drop.txt"
+    keep_bytes = b"resume-keep\n"
+    drop_bytes = b"resume-drop-secret\n"
+    keep_path.write_bytes(keep_bytes)
+    drop_path.write_bytes(drop_bytes)
+    keep_file = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(keep_path),
+        "--parent", resume_id, "--name", "keep.txt",
+    ]).get("file") or {}
+    drop_file = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(drop_path),
+        "--parent", resume_id, "--name", "drop.txt",
+    ]).get("file") or {}
+    keep_id = keep_file.get("id")
+    drop_id = drop_file.get("id")
+    drop_version = drop_file.get("version_id")
+    require(isinstance(keep_id, str) and keep_id and isinstance(drop_id, str) and drop_id,
+            "resume keep/drop file add returned no id")
+    require(isinstance(drop_version, str) and drop_version,
+            "resume drop file add returned no version id")
+    interrupted = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", resume_id],
+        timeout=240, expect=1)
+    require("shared link name are already at the personal drive root" in (interrupted.stderr or ""),
+            "share create --folder did not stop before the FolderLink when the link name was taken")
+    people_dbs = owner_json(lastdb_env, ["db", "list", "--json"]).get("databases")
+    require(isinstance(people_dbs, list), "db list after interrupted share was not a list")
+    resume_shared_id = None
+    for row in people_dbs:
+        if isinstance(row, dict) and row.get("name") == "ResumeMe" and row.get("id") != personal_database:
+            resume_shared_id = row.get("id")
+            break
+    require(isinstance(resume_shared_id, str) and len(resume_shared_id) == 64,
+            "interrupted share create --folder did not leave a ResumeMe shared database")
+    interrupted_listing = app_json(lastdb_env, [
+        "folder", "list", "--db", resume_shared_id, "--parent", resume_id,
+    ])
+    require(keep_id in _ids(interrupted_listing) and drop_id in _ids(interrupted_listing),
+            "interrupted share create --folder did not copy both ResumeMe files")
+    drop_out = folder / "resume-drop-before.txt"
+    drop_before = app_json(lastdb_env, [
+        "version", "get", drop_id, drop_version, "--db", resume_shared_id,
+        "--out", str(drop_out),
+    ])
+    require(drop_out.read_bytes() == drop_bytes
+            and drop_before.get("sha256") == drop_file.get("sha256"),
+            "interrupted share create --folder did not copy the drop file bytes")
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", drop_id])
+    app_json(lastdb_env, ["trash", "put", "--db", personal_database, "--item", blocker_id])
+    app_json(lastdb_env, ["trash", "purge", "--db", personal_database, "--item", blocker_id])
+    resumed = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", resume_id],
+        timeout=240)
+    try:
+        resumed_body = json.loads(resumed.stdout)
+    except ValueError as error:
+        raise ProofError("resumed share create --folder did not print JSON") from error
+    require(isinstance(resumed_body, dict),
+            "resumed share create --folder did not print a JSON object")
+    require(resumed_body.get("database") == resume_shared_id,
+            "resumed share create --folder did not reuse the unfinished shared database")
+    resumed_listing = app_json(lastdb_env, [
+        "folder", "list", "--db", resume_shared_id, "--parent", resume_id,
+    ])
+    require(keep_id in _ids(resumed_listing) and drop_id not in _ids(resumed_listing),
+            "resumed share create --folder left the trashed private file visible")
+    resumed_trash = app_json(lastdb_env, ["trash", "list", "--db", resume_shared_id])
+    require(drop_id not in _ids(resumed_trash),
+            "resumed share create --folder left the excluded file in shared trash")
+    restore_refused = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "trash", "restore", "--db", resume_shared_id,
+         "--item", drop_id],
+        timeout=60, expect=1)
+    require("no item" in (restore_refused.stderr or "")
+            or "not in trash" in (restore_refused.stderr or ""),
+            "resumed share create --folder left the excluded file restorable")
+    version_refused = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "version", "list", drop_id, "--db", resume_shared_id],
+        timeout=60, expect=1)
+    require("no file" in (version_refused.stderr or ""),
+            "resumed share create --folder left excluded FileVersions listed")
+    get_refused = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "version", "get", drop_id, drop_version,
+         "--db", resume_shared_id, "--out", str(folder / "resume-drop-after.txt")],
+        timeout=60, expect=1)
+    require("no file" in (get_refused.stderr or ""),
+            "resumed share create --folder left excluded FileVersions downloadable")
+    keep_out = folder / "resume-keep-shared.txt"
+    keep_got = app_json(lastdb_env, [
+        "file", "get", keep_id, "--db", resume_shared_id, "--out", str(keep_out),
+    ])
+    require(keep_out.read_bytes() == keep_bytes
+            and keep_got.get("sha256") == keep_file.get("sha256"),
+            "resumed share create --folder lost the kept file")
+    private_drop = app_json(lastdb_env, ["trash", "list", "--db", personal_database])
+    require(drop_id in _ids(private_drop),
+            "resumed share create --folder changed the private trashed file")
+    print("resumed share create --folder removed excluded payloads before publishing",
+          flush=True)
 
 
 def folder_tree(list_folder, database):

@@ -35,7 +35,15 @@ from files import (
 from links import folder_link, write_folder_link
 from people import create_app_database
 from setting import data_dir, require_on, show_drive
-from trash import list_trash, restore_item, trash_item
+from trash import (
+    _drop_gone_snapshots,
+    _revision,
+    _version_key,
+    list_trash,
+    purge_item,
+    restore_item,
+    trash_item,
+)
 from tree import (
     _visible,
     create_folder,
@@ -374,6 +382,25 @@ def _refuse_nested_links(client, personal_database, items, source_id):
             stack.append(child["id"])
 
 
+def _delete_shared_version(client, shared_database, storage_id, version_id):
+    """Remove one shared FileVersion and its namespaced snapshot."""
+    row = None
+    for candidate in client.read_range(
+            shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
+        if _version_key(candidate) == version_id:
+            row = candidate
+            break
+    if row is None:
+        return
+    client.write(shared_database, [{
+        "schema": FILE_SCHEMA_NAME,
+        "op": "delete",
+        "key": {"hash": storage_id, "range": version_id},
+        "revision": _revision(row),
+    }])
+    _drop_gone_snapshots(client, shared_database, {storage_id}, {}, set())
+
+
 def _write_copied_version(client, personal_database, shared_database, *, file_id, name,
                           parent_id, version_id, action, expected_version, storage_id,
                           existing, source_storage_id=None):
@@ -382,10 +409,14 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
     meta = _shared_version_row(client, personal_database, read_id, version_id)
     if meta is None:
         raise AppError("a personal file version is missing")
+    rewrite_record = False
     if present is not None:
         if present["sha256"] != meta["sha256"] or present["size"] != meta["size"]:
             raise AppError("a shared file version no longer matches the personal copy")
-        return
+        if present.get("media_type") == meta.get("media_type"):
+            return
+        _delete_shared_version(client, shared_database, storage_id, version_id)
+        rewrite_record = True
     loaded = _load_stored_version(
         client, personal_database, file_id=read_id, version_id=version_id)
     if loaded["sha256"] != meta["sha256"] or loaded["size"] != meta["size"]:
@@ -397,7 +428,15 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
         source.write_bytes(loaded["payload"])
         prepared = _prepare_version(
             source, item=storage_id, version=version_id, stored_name=name,
-            namespace=shared_database)
+            namespace=shared_database, media_type=meta.get("media_type") or "")
+        if rewrite_record:
+            client.write(shared_database, [prepared["mutation"]])
+            stored = _shared_version_row(client, shared_database, storage_id, version_id)
+            if (stored is None or stored["sha256"] != meta["sha256"]
+                    or stored["size"] != meta["size"]
+                    or stored.get("media_type") != meta.get("media_type")):
+                raise AppError("the shared file version failed the size or SHA-256 check")
+            return
         shared_database, drive, _items, _activity, _actions = load_tree(
             client, shared_database)
         if action == "add_file" and existing is None:
@@ -415,7 +454,9 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
             client, shared_database, item=storage_id, version=version_id,
             prepared=prepared, action_mutation=action_mutation)
         if (prepared["sha256"] != meta["sha256"] or prepared["size"] != meta["size"]
-                or stored["sha256"] != meta["sha256"] or stored["size"] != meta["size"]):
+                or prepared.get("media_type") != meta.get("media_type")
+                or stored["sha256"] != meta["sha256"] or stored["size"] != meta["size"]
+                or stored.get("media_type") != meta.get("media_type")):
             raise AppError("the shared file version failed the size or SHA-256 check")
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -605,6 +646,139 @@ def _restore_shared_chain(client, shared_database, items, item_id, source_id):
         restore_item(client, shared_database, item_id=restore_id)
 
 
+def _purge_excluded_shared_items(client, shared_database, shared_items, *, source_id,
+                                 personal_live):
+    """Delete forever every shared item that is not a live personal source descendant."""
+    extras = []
+    for item_id, node in shared_items.items():
+        if item_id == source_id or not isinstance(node, dict):
+            continue
+        if not _is_descendant(shared_items, item_id, source_id):
+            continue
+        if item_id in personal_live and _visible(shared_items, node):
+            continue
+        if item_id in personal_live:
+            continue
+        extras.append(node)
+    extra_ids = {node["id"] for node in extras}
+    roots = [node for node in extras if shown_parent(node) not in extra_ids]
+    roots.sort(key=lambda node: node["id"])
+    for node in roots:
+        item_id = node["id"]
+        current = shared_items.get(item_id)
+        if current is None:
+            continue
+        if not in_trash(shared_items, current):
+            trash_item(client, shared_database, item_id=item_id)
+        purge_item(client, shared_database, item_id=item_id)
+        shared_database, _drive, shared_items, _activity, _actions = load_tree(
+            client, shared_database)
+
+
+def _expected_shared_versions(client, personal_database, *, file_node, personal_items,
+                              personal_actions, source_id):
+    """Version ids and storage ids that a live personal file may keep in the shared DB."""
+    file_id = file_node["id"]
+    conflict_source = file_node.get("conflict_source_id")
+    expected = {}
+    if isinstance(conflict_source, str) and conflict_source:
+        if not _conflict_source_in_folder(personal_items, conflict_source, source_id):
+            birth_id = file_node.get("conflict_version_id")
+            if isinstance(birth_id, str) and birth_id:
+                expected[(file_id, birth_id)] = file_id
+            history = _contents_history(personal_actions, file_id)
+            for row in history:
+                if row["action"] == "replace_contents" and _private_conflict_replace(
+                        personal_actions, personal_items, source_id, row["version_id"]):
+                    continue
+                expected[(file_id, row["version_id"])] = file_id
+            return expected
+    history = _resolved_contents_history(
+        client, personal_database, file_id, personal_actions)
+    if not history:
+        versions = _published_for_file(
+            client, personal_database, personal_database, file_id,
+            node=file_node, actions=personal_actions)
+        for version in versions:
+            storage_id = version.get("storage_id") or file_id
+            expected[(storage_id, version["version_id"])] = storage_id
+            if storage_id != file_id:
+                expected[(file_id, version["version_id"])] = file_id
+        return expected
+    for row in history:
+        if row["action"] == "replace_contents" and _private_conflict_replace(
+                personal_actions, personal_items, source_id, row["version_id"]):
+            continue
+        expected[(file_id, row["version_id"])] = file_id
+    return expected
+
+
+def _shared_file_storage_ids(shared_items, shared_actions, *, source_id):
+    """Storage ids that may still hold FileVersions under the shared source tree."""
+    scanned = set()
+    for item_id, node in shared_items.items():
+        if item_id == source_id or not isinstance(node, dict):
+            continue
+        if not _is_descendant(shared_items, item_id, source_id):
+            continue
+        if node.get("kind") != "file":
+            continue
+        scanned.add(item_id)
+        conflict_source = node.get("conflict_source_id")
+        if isinstance(conflict_source, str) and conflict_source:
+            scanned.add(conflict_source)
+    for entry in shared_actions or []:
+        if not isinstance(entry, dict):
+            continue
+        record = entry.get("record") if isinstance(entry.get("record"), dict) else {}
+        if record.get("action") not in ("add_file", "replace_contents"):
+            continue
+        item_id = record.get("item_id")
+        if isinstance(item_id, str) and item_id:
+            scanned.add(item_id)
+    return scanned
+
+
+def _drop_excluded_shared_versions(client, personal_database, shared_database, *, source_id):
+    """Remove leftover FileVersions that are not part of the live personal source."""
+    personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
+        client, personal_database)
+    shared_database, _shared_drive, shared_items, _shared_activity, shared_actions = load_tree(
+        client, shared_database)
+    personal_live = _live_descendant_ids(personal_items, source_id)
+    keep = {}
+    for item_id in sorted(personal_live):
+        node = personal_items.get(item_id)
+        if not isinstance(node, dict) or node.get("kind") != "file":
+            continue
+        for (storage_id, version_id), _storage in _expected_shared_versions(
+                client, personal_database, file_node=node, personal_items=personal_items,
+                personal_actions=personal_actions, source_id=source_id).items():
+            keep.setdefault(storage_id, set()).add(version_id)
+
+    scanned = set(keep)
+    scanned.update(_shared_file_storage_ids(shared_items, shared_actions, source_id=source_id))
+
+    doomed = set()
+    deleted_births = set()
+    for storage_id in sorted(scanned):
+        kept = keep.get(storage_id, set())
+        for row in client.read_range(shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
+            version_id = _version_key(row)
+            if version_id in kept:
+                continue
+            client.write(shared_database, [{
+                "schema": FILE_SCHEMA_NAME,
+                "op": "delete",
+                "key": {"hash": storage_id, "range": version_id},
+                "revision": _revision(row),
+            }])
+            doomed.add(storage_id)
+            deleted_births.add((storage_id, version_id))
+    if doomed:
+        _drop_gone_snapshots(client, shared_database, doomed, keep, deleted_births)
+
+
 def _reconcile_shared_tree(client, personal_database, shared_database, *, source_id, source_name):
     """Make the unfinished shared tree match the current live personal source."""
     personal_database, _drive, personal_items, _activity, _actions = load_tree(
@@ -613,19 +787,9 @@ def _reconcile_shared_tree(client, personal_database, shared_database, *, source
         client, shared_database)
     personal_live = _live_descendant_ids(personal_items, source_id)
 
-    extras = []
-    for item_id, node in shared_items.items():
-        if item_id == source_id or not isinstance(node, dict):
-            continue
-        if not _is_descendant(shared_items, item_id, source_id):
-            continue
-        if _visible(shared_items, node) and item_id not in personal_live:
-            extras.append(node)
-    extra_ids = {node["id"] for node in extras}
-    for node in extras:
-        if shown_parent(node) in extra_ids:
-            continue
-        trash_item(client, shared_database, item_id=node["id"])
+    _purge_excluded_shared_items(
+        client, shared_database, shared_items, source_id=source_id,
+        personal_live=personal_live)
 
     shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
         client, shared_database)
@@ -681,6 +845,16 @@ def _assert_live_trees_match(client, personal_database, shared_database, *, sour
     if (shared_root is None or shared_root.get("kind") != "folder"
             or shared_root.get("name") != source_name or not _visible(shared_items, shared_root)):
         raise AppError("the shared folder no longer matches the private source")
+    personal_live = _live_descendant_ids(personal_items, source_id)
+    for item_id, node in shared_items.items():
+        if item_id == source_id or not isinstance(node, dict):
+            continue
+        if not _is_descendant(shared_items, item_id, source_id):
+            continue
+        if item_id not in personal_live:
+            raise AppError("the shared folder still holds an excluded private item")
+        if not _visible(shared_items, node):
+            raise AppError("the shared folder still holds an excluded private item")
     stack = [source_id]
     while stack:
         parent_id = stack.pop()
@@ -699,12 +873,13 @@ def _assert_live_trees_match(client, personal_database, shared_database, *, sour
 
 
 def _verify_copied_hashes(client, personal_database, shared_database, *, source_id):
-    """Require every published personal version under source to match the shared copy."""
+    """Require the shared DB to hold exactly the live personal source files and versions."""
     personal_database, _drive, personal_items, _activity, personal_actions = load_tree(
         client, personal_database)
-    shared_database, _shared_drive, shared_items, _shared_activity, _shared_actions = load_tree(
+    shared_database, _shared_drive, shared_items, _shared_activity, shared_actions = load_tree(
         client, shared_database)
     checked = []
+    expected_all = {}
     stack = [source_id]
     while stack:
         parent_id = stack.pop()
@@ -717,6 +892,10 @@ def _verify_copied_hashes(client, personal_database, shared_database, *, source_
                 continue
             if child["kind"] != "file":
                 continue
+            expected = _expected_shared_versions(
+                client, personal_database, file_node=child, personal_items=personal_items,
+                personal_actions=personal_actions, source_id=source_id)
+            expected_all.update(expected)
             versions = _published_for_file(
                 client, personal_database, personal_database, child["id"],
                 node=child, actions=personal_actions)
@@ -729,14 +908,43 @@ def _verify_copied_hashes(client, personal_database, shared_database, *, source_
                         client, shared_database, child["id"], version["version_id"])
                 if present is None:
                     raise AppError("a shared file version is missing after the copy")
-                if present["sha256"] != version["sha256"] or present["size"] != version["size"]:
+                if (present["sha256"] != version["sha256"] or present["size"] != version["size"]
+                        or present.get("media_type") != version.get("media_type")):
                     raise AppError("a shared file version failed the size or SHA-256 check")
                 checked.append({
                     "file_id": child["id"],
                     "version_id": version["version_id"],
                     "sha256": version["sha256"],
                     "size": version["size"],
+                    "media_type": version.get("media_type") or "",
                 })
+    keep_by_storage = {}
+    for (storage_id, version_id), _storage in expected_all.items():
+        keep_by_storage.setdefault(storage_id, set()).add(version_id)
+    scanned = set(keep_by_storage)
+    scanned.update(_shared_file_storage_ids(shared_items, shared_actions, source_id=source_id))
+    for storage_id in sorted(scanned):
+        kept = keep_by_storage.get(storage_id, set())
+        for row in client.read_range(shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
+            version_id = _version_key(row)
+            if version_id not in kept:
+                raise AppError("the shared folder still holds an excluded private version")
+    shared_trash = list_trash(client, shared_database).get("items") or []
+    personal_live = _live_descendant_ids(personal_items, source_id)
+    for item in shared_trash:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        if item_id in personal_live or item_id == source_id:
+            raise AppError("the shared folder still holds an excluded private item")
+        node = shared_items.get(item_id)
+        if isinstance(node, dict) and _is_descendant(shared_items, item_id, source_id):
+            raise AppError("the shared folder still holds an excluded private item")
+        personal_node = personal_items.get(item_id)
+        if isinstance(personal_node, dict) and _is_descendant(personal_items, item_id, source_id):
+            raise AppError("the shared folder still holds an excluded private item")
     return checked
 
 
@@ -842,6 +1050,8 @@ def share_existing_folder(client, folder_id):
     root, _copied_files = _copy_tree(
         client, personal_database, database,
         source_id=folder_id, source_name=source_name)
+    _drop_excluded_shared_versions(
+        client, personal_database, database, source_id=folder_id)
     checked = _verify_copied_hashes(
         client, personal_database, database, source_id=folder_id)
     _assert_live_trees_match(
