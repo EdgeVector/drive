@@ -15,7 +15,6 @@ from lastdb_app_python import (
 
 _PENDING_DIR = "pending-proposals"
 _PENDING_WAIT_S = 120
-_PENDING_POLL_S = 0.05
 
 
 class LastDBError(AppError):
@@ -290,9 +289,8 @@ class Client:
                 raise AppError("the owner did not accept that change")
             if last == "unknown":
                 raise AppError("LastDB lost track of that pending write")
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(_PENDING_POLL_S, remaining))
+            # write_status returns at once and wakes this node's sync. Poll
+            # again with no sleep: each probe waits on the node.
         raise AppError(
             f"the owner did not publish that change ({last or 'pending'})")
 

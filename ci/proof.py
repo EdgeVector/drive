@@ -291,6 +291,8 @@ def compile_sources():
     require("write_status" in client and "pending_proposal_count" in client
             and "_await_published" in client,
             "client.write must poll write_status for submit proposals")
+    require(("time" + ".sleep") not in client and ("asyncio" + ".sleep") not in client,
+            "the client waits with sleep")
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
     files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
