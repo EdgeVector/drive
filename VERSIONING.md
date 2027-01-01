@@ -57,7 +57,10 @@ taken too the command refuses. A retry finds the same unfinished shared
 database from local progress, including the personal-root link folder. That
 database is unpublished until the FolderLink exists, so the retry clears every
 DriveAction, FileVersion, attached file, and namespaced snapshot LastDrive
-wrote there, then copies the current live private source again. An older add whose FileVersion id differs from the
+wrote there, then copies the current live private source again. A FolderLink
+anywhere in the personal drive, including one moved off the root, means the
+database is already published and the retry does not clear it. A copied
+conflict copy keeps its current name and parent. An older add whose FileVersion id differs from the
 `add_file` action is copied under that FileVersion id. A conflict copy stays in
 the shared folder when its original file has moved out; the original's other
 private versions are not copied. A conflict replace is copied only when its conflict copy is still a live file

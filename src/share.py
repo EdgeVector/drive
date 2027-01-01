@@ -9,6 +9,8 @@ removes it. The FolderLink is written only after every copied hash matches, so
 an interrupted run never shows two copies in My Drive. A retry finds the same
 unfinished shared database from a local progress file, clears every LastDrive
 record and namespaced snapshot there, and copies the current live source again.
+A FolderLink anywhere in the personal drive means the database is already
+published, so a retry does not clear it.
 """
 
 from __future__ import annotations
@@ -193,16 +195,29 @@ def _write_deletes(client, database, mutations):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
 
 
-def _personal_links_database(client, personal_database, shared_database):
-    """True when a personal-root FolderLink already publishes this shared database."""
-    listed = list_folder(client, personal_database)
-    for item in listed.get("items") or []:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            continue
-        link = folder_link(client, personal_database, item["id"])
+def _personal_folder_link(client, personal_database, shared_database, link_folder_id=None):
+    """Return the personal FolderLink that publishes this shared database, if any.
+
+    The saved link folder id is checked first. A published link can later sit
+    outside the personal root, so every personal folder is checked as well.
+    """
+    seen = set()
+    candidates = []
+    if isinstance(link_folder_id, str) and link_folder_id:
+        candidates.append(link_folder_id)
+        seen.add(link_folder_id)
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    for item_id, node in items.items():
+        if (isinstance(item_id, str) and item_id not in seen
+                and isinstance(node, dict) and node.get("kind") == "folder"):
+            candidates.append(item_id)
+            seen.add(item_id)
+    for folder_id in candidates:
+        link = folder_link(client, personal_database, folder_id)
         if link is not None and link.get("database_id") == shared_database:
-            return True
-    return False
+            return link
+    return None
 
 
 def _clear_unpublished_shared(client, shared_database, personal_database):
@@ -577,6 +592,8 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
                     parent_id=parent_id, version_id=row["version_id"], action=row["action"],
                     expected_version=row["expected_version"], storage_id=file_id,
                     existing=shared_items.get(file_id))
+            _place_copied_file(
+                client, shared_database, file_id=file_id, name=name, parent_id=parent_id)
             return
         birth_id = file_node.get("conflict_version_id")
         if not isinstance(birth_id, str) or not birth_id:
@@ -601,6 +618,8 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
                 parent_id=parent_id, version_id=row["version_id"], action=row["action"],
                 expected_version=row["expected_version"], storage_id=file_id,
                 existing={"id": file_id, "kind": "file"})
+        _place_copied_file(
+            client, shared_database, file_id=file_id, name=name, parent_id=parent_id)
         return
 
     history = _resolved_contents_history(
@@ -638,6 +657,35 @@ def _ensure_file_versions(client, personal_database, shared_database, *, file_no
             expected_version=row["expected_version"], storage_id=file_id,
             existing=existing)
         existing = {"id": file_id, "kind": "file"}
+
+
+def _place_copied_file(client, shared_database, *, file_id, name, parent_id):
+    """Apply the live source name and parent to a copied file.
+
+    A conflict copy is born from the original file's history, which does not
+    carry a later rename or move of the conflict copy itself.
+    """
+    shared_database, drive, items, _activity, _actions = load_tree(
+        client, shared_database)
+    node = items.get(file_id)
+    if (not isinstance(node, dict) or node.get("kind") != "file"
+            or not _visible(items, node)):
+        raise AppError("a copied file is missing from the shared database")
+    if node.get("name") != name:
+        write_action(
+            client, shared_database, drive=drive, action="rename", item_id=file_id,
+            item_kind="file", parent_id=shown_parent(node), name=name)
+        shared_database, drive, items, _activity, _actions = load_tree(
+            client, shared_database)
+        node = items.get(file_id)
+        if not isinstance(node, dict):
+            raise AppError("a copied file is missing from the shared database")
+    current_parent = shown_parent(node)
+    if current_parent != parent_id:
+        write_action(
+            client, shared_database, drive=drive, action="move", item_id=file_id,
+            item_kind="file", parent_id=current_parent,
+            name=node.get("name") or name, new_parent_id=parent_id)
 
 
 def _copy_tree(client, personal_database, shared_database, *, source_id, source_name):
@@ -983,7 +1031,12 @@ def share_existing_folder(client, folder_id):
         shared_name = created_meta["name"] or source_name
         _write_progress(client, folder_id, database_id=database, name=shared_name)
 
-    published = _personal_links_database(client, personal_database, database)
+    saved_link_id = None
+    if progress is not None:
+        saved_link_id = progress.get("link_folder_id")
+    published_link = _personal_folder_link(
+        client, personal_database, database, link_folder_id=saved_link_id)
+    published = published_link is not None
     if progress is not None and database == progress["database_id"] and not published:
         _clear_unpublished_shared(client, database, personal_database)
 
@@ -1005,30 +1058,48 @@ def share_existing_folder(client, folder_id):
             client, personal_database, database,
             source_id=folder_id, source_name=source_name)
 
-    progress = _read_progress(client, folder_id) or {}
-    link_folder_id = progress.get("link_folder_id")
-    link_name = progress.get("link_name")
-    if not (isinstance(link_folder_id, str) and link_folder_id
-            and isinstance(link_name, str) and link_name):
-        taken = _personal_root_names(client, personal_database)
-        link_name = link_folder_name(source_name, taken)
-        link_folder_id = mint_folder_id()
-        _write_progress(
-            client, folder_id, database_id=database, name=shared_name,
-            link_folder_id=link_folder_id, link_name=link_name)
-
-    personal_folder = _ensure_personal_link_folder(
-        client, personal_database, item_id=link_folder_id, name=link_name)
-    existing_link = folder_link(client, personal_database, link_folder_id)
-    if existing_link is not None:
-        if existing_link["database_id"] != database:
-            raise AppError("that shared link folder already points at another database")
-        link = existing_link
+    if published_link is not None:
+        link = published_link
+        link_folder_id = link["folder_id"]
+        personal_database, _drive, link_items, _activity, _actions = load_tree(
+            client, personal_database)
+        existing_folder = link_items.get(link_folder_id)
+        if existing_folder is None or existing_folder.get("kind") != "folder":
+            raise AppError("the published shared link folder is missing")
+        personal_folder = {
+            "folder": {
+                "id": link_folder_id,
+                "kind": "folder",
+                "name": existing_folder.get("name") or "",
+                "parent_id": shown_parent(existing_folder),
+            },
+            "action_id": None,
+        }
     else:
-        link = write_folder_link(
-            client, personal_database,
-            folder_id=link_folder_id,
-            linked_database=database)
+        progress = _read_progress(client, folder_id) or {}
+        link_folder_id = progress.get("link_folder_id")
+        link_name = progress.get("link_name")
+        if not (isinstance(link_folder_id, str) and link_folder_id
+                and isinstance(link_name, str) and link_name):
+            taken = _personal_root_names(client, personal_database)
+            link_name = link_folder_name(source_name, taken)
+            link_folder_id = mint_folder_id()
+            _write_progress(
+                client, folder_id, database_id=database, name=shared_name,
+                link_folder_id=link_folder_id, link_name=link_name)
+
+        personal_folder = _ensure_personal_link_folder(
+            client, personal_database, item_id=link_folder_id, name=link_name)
+        existing_link = folder_link(client, personal_database, link_folder_id)
+        if existing_link is not None:
+            if existing_link["database_id"] != database:
+                raise AppError("that shared link folder already points at another database")
+            link = existing_link
+        else:
+            link = write_folder_link(
+                client, personal_database,
+                folder_id=link_folder_id,
+                linked_database=database)
     _clear_progress(client, folder_id)
     _personal_unchanged(client, personal)
 

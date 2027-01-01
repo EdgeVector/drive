@@ -14,7 +14,8 @@
 # types that survive a rename, purge that leaves a pending personal snapshot,
 # and a retry that clears the unfinished shared database and recopies the live
 # source after a file was trashed, a file was moved out, and a conflict copy's
-# original moved out, matching a clean share of that live source.
+# original moved out, matching a clean share of that live source. A renamed
+# conflict copy moved into a subfolder keeps that name and parent.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

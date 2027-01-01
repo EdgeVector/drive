@@ -36,7 +36,8 @@ A move or create into that FolderLink is refused, so the personal item stays
 in My Drive. `share create --folder` then copies a live personal folder with
 subfolders and published versions into a new shared database, keeps the private
 copy and trash unchanged, writes the FolderLink only after every hash matches,
-and shows that link on both devices. A retry clears the unfinished shared
+and shows that link on both devices. A renamed conflict copy moved into a
+subfolder keeps that name and parent. A retry clears the unfinished shared
 database and copies the current live source again.
 `--manifest` stops after the checkout install. Nothing in this file sleeps.
 A command runs once. `lastdb dev up` returns when the node is ready. Sync
@@ -286,6 +287,13 @@ def compile_sources():
             "share create --folder must snapshot copied versions apart from personal originals")
     require("_clear_unpublished_shared" in share_src and "_assert_live_trees_match" in share_src,
             "share create --folder must clear an unfinished shared database and match the live source")
+    published_src = share_src.split("def _personal_folder_link", 1)[1].split(
+        "def _clear_unpublished_shared", 1)[0]
+    require("load_tree" in published_src and "link_folder_id" in published_src
+            and "list_folder" not in published_src,
+            "share create --folder must find a published FolderLink outside the personal root")
+    require("_place_copied_file" in share_src and "def _place_copied_file" in share_src,
+            "share create --folder must keep a conflict copy's current name and parent")
     require("_reconcile_shared_tree" not in share_src and "_restore_shared_chain" not in share_src
             and "_match_live_shared_items" not in share_src
             and "birth_on_source" not in share_src,
@@ -2647,6 +2655,136 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     require(conflict_id in _ids(personal_kept_after) and notes_id not in _ids(personal_kept_after),
             "sharing Kept changed the private conflict folder")
     print("share create --folder copied a conflict copy whose original had moved out",
+          flush=True)
+
+    named = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "NamedCopy",
+    ]).get("folder") or {}
+    named_id = named.get("id")
+    require(isinstance(named_id, str) and named_id,
+            "renamed-conflict share folder create returned no id")
+    named_nest = app_json(lastdb_env, [
+        "folder", "create", "--db", personal_database, "--name", "Held",
+        "--parent", named_id,
+    ]).get("folder") or {}
+    named_nest_id = named_nest.get("id")
+    require(isinstance(named_nest_id, str) and named_nest_id,
+            "renamed-conflict nest folder create returned no id")
+    named_base = folder / "named-base.txt"
+    named_left = folder / "named-left.txt"
+    named_right = folder / "named-right.txt"
+    named_base.write_bytes(b"named-base\n")
+    named_left.write_bytes(b"named-left\n")
+    named_right.write_bytes(b"named-right\n")
+    named_added = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(named_base),
+        "--parent", named_id, "--name", "notes.txt",
+    ]).get("file") or {}
+    named_notes_id = named_added.get("id")
+    named_base_version = named_added.get("version_id")
+    require(isinstance(named_notes_id, str) and named_notes_id
+            and isinstance(named_base_version, str) and named_base_version,
+            "renamed-conflict file add returned no id")
+
+    def named_second_sees_base():
+        try:
+            listed = second(["version", "list", named_notes_id, "--db", personal_database])
+        except ProofError:
+            return None
+        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("version_id") == named_base_version for row in rows):
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, named_second_sees_base,
+               "the second device did not see the NamedCopy base version")
+    named_left_replace = app_json(lastdb_env, [
+        "file", "replace", named_notes_id, "--db", personal_database,
+        "--path", str(named_left), "--version", named_base_version,
+    ])
+    named_right_replace = second([
+        "file", "replace", named_notes_id, "--db", personal_database,
+        "--path", str(named_right), "--version", named_base_version,
+    ])
+    named_left_vid = (named_left_replace.get("file") or {}).get("version_id") or named_left_replace.get("action_id")
+    named_right_vid = (named_right_replace.get("file") or {}).get("version_id") or named_right_replace.get("action_id")
+    require(isinstance(named_left_vid, str) and isinstance(named_right_vid, str)
+            and named_left_vid != named_right_vid,
+            "NamedCopy conflict replaces did not return two version ids")
+    named_loser = min(named_left_vid, named_right_vid)
+    named_loser_bytes = b"named-right\n" if named_loser == named_right_vid else b"named-left\n"
+    named_conflict_id = conflict_item_id(named_loser)
+
+    def named_conflict_ready():
+        try:
+            listed = app_json(lastdb_env, [
+                "folder", "list", "--db", personal_database, "--parent", named_id,
+            ])
+            other = second(["folder", "list", "--db", personal_database, "--parent", named_id])
+        except ProofError:
+            return None
+        if listed.get("items") != other.get("items"):
+            return None
+        ids = _ids(listed)
+        if named_notes_id in ids and named_conflict_id in ids:
+            return listed
+        return None
+
+    poll_until(time.monotonic() + 60, named_conflict_ready,
+               "both devices did not show the NamedCopy conflict copy")
+    app_json(lastdb_env, [
+        "action", "write", "--db", personal_database, "--drive", personal_database,
+        "--action", "rename", "--item", named_conflict_id, "--kind", "file",
+        "--parent", named_id, "--name", "saved-conflict.txt",
+    ])
+    app_json(lastdb_env, [
+        "action", "write", "--db", personal_database, "--drive", personal_database,
+        "--action", "move", "--item", named_conflict_id, "--kind", "file",
+        "--parent", named_id, "--name", "saved-conflict.txt",
+        "--new-parent", named_nest_id,
+    ])
+    named_held = app_json(lastdb_env, [
+        "folder", "list", "--db", personal_database, "--parent", named_nest_id,
+    ])
+    require(any(isinstance(item, dict) and item.get("id") == named_conflict_id
+                and item.get("name") == "saved-conflict.txt"
+                for item in named_held.get("items") or []),
+            "renaming and moving the NamedCopy conflict copy failed")
+    named_run = lastdb_env(
+        ["dev", "exec", "owner", "--", "lastdb", "app", "run",
+         "lastdrive", "lastdrive", "--json", "share", "create", "--folder", named_id],
+        timeout=240)
+    try:
+        named_shared = json.loads(named_run.stdout)
+    except ValueError as error:
+        raise ProofError("share create --folder for NamedCopy did not print JSON") from error
+    require(isinstance(named_shared, dict),
+            "share create --folder for NamedCopy did not print a JSON object")
+    named_shared_id = named_shared.get("database")
+    require(isinstance(named_shared_id, str) and len(named_shared_id) == 64,
+            "share create --folder for NamedCopy did not return a shared database id")
+    shared_named_root = app_json(lastdb_env, [
+        "folder", "list", "--db", named_shared_id, "--parent", named_id,
+    ])
+    shared_named_held = app_json(lastdb_env, [
+        "folder", "list", "--db", named_shared_id, "--parent", named_nest_id,
+    ])
+    require(named_notes_id in _ids(shared_named_root)
+            and named_conflict_id not in _ids(shared_named_root),
+            "sharing NamedCopy left the moved conflict copy at the folder root")
+    require(any(isinstance(item, dict) and item.get("id") == named_conflict_id
+                and item.get("name") == "saved-conflict.txt"
+                for item in shared_named_held.get("items") or []),
+            "sharing NamedCopy did not keep the conflict copy's current name and parent")
+    named_conflict_out = folder / "shared-named-conflict.txt"
+    named_got = app_json(lastdb_env, [
+        "file", "get", named_conflict_id, "--db", named_shared_id,
+        "--out", str(named_conflict_out),
+    ])
+    require(named_conflict_out.read_bytes() == named_loser_bytes
+            and named_got.get("sha256") == hashlib.sha256(named_loser_bytes).hexdigest(),
+            "the shared renamed conflict copy did not keep the losing edit")
+    print("share create --folder kept a renamed conflict copy's current name and parent",
           flush=True)
 
     purged = app_json(lastdb_env, [
