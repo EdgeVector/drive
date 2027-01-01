@@ -61,12 +61,15 @@ live private source. An older add whose FileVersion id differs from the
 the shared folder when its original file has moved out; the original's other
 private versions are not copied. A conflict replace is copied only when its conflict copy is still a live file
 inside the shared folder. A trashed or purged conflict copy stays out of the
-shared database, including shared trash. A resume deletes excluded shared items
-and their FileVersions before the FolderLink is written, so a file copied then
-trashed or moved out of the private source is not restorable from the shared
-database. Each copied FileVersion keeps the source record's `file_media_type`.
-Purging a shared copy removes that shared snapshot and leaves the private
-original readable. A file added or replaced in the shared database keeps its
+shared database, including shared trash. A resume moves retained items to their
+current private parents, then deletes excluded shared items and their
+FileVersions before the FolderLink is written, so a file copied then trashed or
+moved out of the private source is not restorable from the shared database.
+Each copied FileVersion keeps the source record's `file_media_type`.
+Purging a shared copy removes that shared snapshot and any older unscoped
+snapshot for a version this purge deleted, and leaves the private original
+readable, including a personal replacement snapshot that has not published a
+FileVersion yet. A file added or replaced in the shared database keeps its
 snapshot under that database. `lastdrive folder list` on the personal drive shows that folder,
 and listing it follows the FolderLink and shows the shared database root.
 Creating, adding, or moving an item into that FolderLink folder is refused;

@@ -398,7 +398,8 @@ def _delete_shared_version(client, shared_database, storage_id, version_id):
         "key": {"hash": storage_id, "range": version_id},
         "revision": _revision(row),
     }])
-    _drop_gone_snapshots(client, shared_database, {storage_id}, {}, set())
+    _drop_gone_snapshots(
+        client, shared_database, {storage_id}, {}, set(), {storage_id: {version_id}})
 
 
 def _write_copied_version(client, personal_database, shared_database, *, file_id, name,
@@ -761,6 +762,7 @@ def _drop_excluded_shared_versions(client, personal_database, shared_database, *
 
     doomed = set()
     deleted_births = set()
+    deleted_by_file = {}
     for storage_id in sorted(scanned):
         kept = keep.get(storage_id, set())
         for row in client.read_range(shared_database, FILE_SCHEMA_NAME, storage_id, file=False):
@@ -775,46 +777,37 @@ def _drop_excluded_shared_versions(client, personal_database, shared_database, *
             }])
             doomed.add(storage_id)
             deleted_births.add((storage_id, version_id))
+            deleted_by_file.setdefault(storage_id, set()).add(version_id)
     if doomed:
-        _drop_gone_snapshots(client, shared_database, doomed, keep, deleted_births)
+        _drop_gone_snapshots(
+            client, shared_database, doomed, keep, deleted_births, deleted_by_file)
 
 
-def _reconcile_shared_tree(client, personal_database, shared_database, *, source_id, source_name):
-    """Make the unfinished shared tree match the current live personal source."""
-    personal_database, _drive, personal_items, _activity, _actions = load_tree(
-        client, personal_database)
-    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
-        client, shared_database)
-    personal_live = _live_descendant_ids(personal_items, source_id)
-
-    _purge_excluded_shared_items(
-        client, shared_database, shared_items, source_id=source_id,
-        personal_live=personal_live)
-
-    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+def _restore_live_shared_items(client, shared_database, *, source_id, personal_live):
+    shared_database, _drive, shared_items, _activity, _actions = load_tree(
         client, shared_database)
     for item_id in sorted(personal_live):
         node = shared_items.get(item_id)
         if isinstance(node, dict) and not _visible(shared_items, node):
             _restore_shared_chain(
                 client, shared_database, shared_items, item_id, source_id)
-            shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+            shared_database, _drive, shared_items, _activity, _actions = load_tree(
                 client, shared_database)
 
-    shared_root = shared_items.get(source_id)
-    if isinstance(shared_root, dict) and shared_root.get("name") != source_name:
-        write_action(
-            client, shared_database, drive=drive, action="rename", item_id=source_id,
-            item_kind="folder", parent_id="", name=source_name)
 
+def _match_live_shared_items(client, personal_database, shared_database, *, source_id):
+    """Move retained shared items to the current live personal parents."""
     personal_database, _drive, personal_items, _activity, _actions = load_tree(
         client, personal_database)
     shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
         client, shared_database)
+    personal_live = _live_descendant_ids(personal_items, source_id)
     for item_id in sorted(personal_live):
         personal = personal_items.get(item_id)
         shared = shared_items.get(item_id)
         if not isinstance(personal, dict) or not isinstance(shared, dict):
+            continue
+        if not _visible(shared_items, shared):
             continue
         wanted_name = personal.get("name") or ""
         wanted_parent = shown_parent(personal)
@@ -834,6 +827,41 @@ def _reconcile_shared_tree(client, personal_database, shared_database, *, source
                 new_parent_id=wanted_parent)
             shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
                 client, shared_database)
+
+
+def _reconcile_shared_tree(client, personal_database, shared_database, *, source_id, source_name):
+    """Make the unfinished shared tree match the current live personal source."""
+    personal_database, _drive, personal_items, _activity, _actions = load_tree(
+        client, personal_database)
+    personal_live = _live_descendant_ids(personal_items, source_id)
+
+    _restore_live_shared_items(
+        client, shared_database, source_id=source_id, personal_live=personal_live)
+    _match_live_shared_items(
+        client, personal_database, shared_database, source_id=source_id)
+
+    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    personal_database, _drive, personal_items, _activity, _actions = load_tree(
+        client, personal_database)
+    personal_live = _live_descendant_ids(personal_items, source_id)
+    _purge_excluded_shared_items(
+        client, shared_database, shared_items, source_id=source_id,
+        personal_live=personal_live)
+
+    _restore_live_shared_items(
+        client, shared_database, source_id=source_id, personal_live=personal_live)
+
+    shared_database, drive, shared_items, _shared_activity, _shared_actions = load_tree(
+        client, shared_database)
+    shared_root = shared_items.get(source_id)
+    if isinstance(shared_root, dict) and shared_root.get("name") != source_name:
+        write_action(
+            client, shared_database, drive=drive, action="rename", item_id=source_id,
+            item_kind="folder", parent_id="", name=source_name)
+
+    _match_live_shared_items(
+        client, personal_database, shared_database, source_id=source_id)
 
 
 def _assert_live_trees_match(client, personal_database, shared_database, *, source_id, source_name):

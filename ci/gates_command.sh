@@ -11,7 +11,9 @@
 # on both devices, then copies a live personal folder with subfolders and
 # versions into another shared database and checks every hash, including a
 # conflict copy whose original file moved out of that folder, a resumed share
-# that drops excluded payloads, and copied media types that survive a rename.
+# that drops excluded payloads, a resume that keeps a file moved out of a
+# purged folder, copied media types that survive a rename, and purge that
+# leaves a pending personal snapshot.
 set -euo pipefail
 
 test -n "${LASTDB_BIN:-}"

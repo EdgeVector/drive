@@ -162,6 +162,7 @@ def _delete_absent_versions(client, database, actions, live_items):
     }
     mutations = []
     seen = set()
+    deleted_by_file = {}
 
     def enqueue(hash_key, row):
         version = _version_key(row)
@@ -169,6 +170,7 @@ def _delete_absent_versions(client, database, actions, live_items):
         if marker in seen:
             return
         seen.add(marker)
+        deleted_by_file.setdefault(hash_key, set()).add(version)
         mutations.append({
             "schema": FILE_SCHEMA_NAME,
             "op": "delete",
@@ -204,7 +206,7 @@ def _delete_absent_versions(client, database, actions, live_items):
 
     for start in range(0, len(mutations), _WRITE_LIMIT):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
-    _drop_gone_snapshots(client, database, doomed, keep, deleted_births)
+    _drop_gone_snapshots(client, database, doomed, keep, deleted_births, deleted_by_file)
     return len(mutations), removed
 
 
@@ -238,24 +240,22 @@ def _personal_has_version(client, personal_database, file_id, version):
     return False
 
 
-def _drop_unscoped_shared_snapshots(client, personal_database, doomed, keep, present_by_file, deleted_births):
+def _drop_unscoped_shared_snapshots(client, personal_database, keep, deleted_by_file, deleted_births):
     """Drop older shared snapshots that were written before namespacing.
 
-    Leave an unscoped snapshot when the personal drive still holds that version.
+    Only versions this purge deleted from the shared database are removed.
+    Leave an unscoped snapshot when the personal drive still holds that version,
+    and leave a personal replacement snapshot that this purge never deleted.
     """
     root = _app_data() / "file-versions"
-    for file_id in sorted(doomed):
-        folder = root / file_id
-        if not folder.is_dir():
-            continue
+    for file_id, versions in sorted((deleted_by_file or {}).items()):
         kept = set(keep.get(file_id, set()))
-        present = present_by_file.get(file_id, set())
-        for child in list(folder.iterdir()):
-            if child.name in kept or child.name in present:
+        for version in sorted(versions):
+            if version in kept:
                 continue
-            if _personal_has_version(client, personal_database, file_id, child.name):
+            if _personal_has_version(client, personal_database, file_id, version):
                 continue
-            _drop_snapshot(root, file_id, child.name)
+            _drop_snapshot(root, file_id, version)
     for source, version in sorted(deleted_births):
         if version in keep.get(source, set()):
             continue
@@ -264,7 +264,7 @@ def _drop_unscoped_shared_snapshots(client, personal_database, doomed, keep, pre
         _drop_snapshot(root, source, version)
 
 
-def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
+def _drop_gone_snapshots(client, database, doomed, keep, deleted_births, deleted_by_file=None):
     """Remove snapshots only for versions this purge deleted.
 
     A replacement in progress has a snapshot before its FileVersion exists.
@@ -273,14 +273,12 @@ def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
     """
     from setting import show_drive
     base = _snapshot_base(client, database)
-    present_by_file = {}
     for file_id in sorted(doomed):
         folder = base / file_id
         kept = set(keep.get(file_id, set()))
         present = set()
         for row in client.read_range(database, FILE_SCHEMA_NAME, file_id, file=False):
             present.add(_version_key(row))
-        present_by_file[file_id] = present
         if not folder.is_dir():
             continue
         for child in list(folder.iterdir()):
@@ -300,7 +298,7 @@ def _drop_gone_snapshots(client, database, doomed, keep, deleted_births):
     personal_database = show_drive(client).get("database")
     if database != personal_database:
         _drop_unscoped_shared_snapshots(
-            client, personal_database, doomed, keep, present_by_file, deleted_births)
+            client, personal_database, keep, deleted_by_file, deleted_births)
 
 
 def purge_item(client, database, *, item_id):
