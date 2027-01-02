@@ -5627,64 +5627,8 @@ def prove_m2_story(lastdb_env, personal_database, *, binary, daemon, relay,
                    "the owner did not list Writer's StoryTeam file with a matching hash")
         print("Writer added a file on StoryTeam; owner hash matched", flush=True)
 
-        link_consent = m2_root / "storybox.consent"
-        linked = app_json(lastdb_env, [
-            "share", "link", "StoryBox", "--out", str(link_consent),
-        ])
-        require(linked.get("database") == shared_id and linked.get("public_read") is True,
-                "share link did not grant public read on StoryBox")
-        link_roster = app_json(lastdb_env, ["share", "members", "StoryBox"])
-        require(any(isinstance(row, dict) and row.get("role") == "read" and (
-            row.get("public_read") is True or row.get("person") == "any"
-            or row.get("node_key") == "any")
-                    for row in (link_roster.get("members") or [])),
-                "share members did not show the public read entry")
-        link_accept = _person_app(
-            binary, link_reader["home"], relay, link_reader["apps"],
-            ["share", "accept", str(link_consent), "--from", owner_key, "--name", "StoryBox"])
-        require(link_accept.get("database") == shared_id,
-                "LinkReader share accept did not join StoryBox")
-        _m2_wait_role(
-            binary, link_reader["home"], relay, link_reader["apps"],
-            shared_id, "read", "LinkReader")
-
-        def link_lists_note():
-            try:
-                body = _person_app(
-                    binary, link_reader["home"], relay, link_reader["apps"],
-                    ["folder", "list", "--db", shared_id], timeout=30)
-            except ProofError:
-                return None
-            if any(isinstance(row, dict) and row.get("id") == note_id
-                   for row in (body.get("items") or [])):
-                return body
-            return None
-
-        poll_until(time.monotonic() + 60, link_lists_note,
-                   "LinkReader did not list story-note.txt")
-        link_out = m2_root / "link-out.txt"
-        link_got = _person_app(
-            binary, link_reader["home"], relay, link_reader["apps"],
-            ["file", "get", note_id, "--db", shared_id, "--out", str(link_out)])
-        require(link_out.read_bytes() == note.read_bytes()
-                and link_got.get("sha256") == note_digest,
-                "LinkReader download did not match the owner file")
-        refused_link = _person_app(
-            binary, link_reader["home"], relay, link_reader["apps"],
-            ["file", "add", "--db", shared_id, "--path", str(note), "--name", "link-nope.txt"],
-            expect=1)
-        require("a write role is needed to attach files" in (refused_link.stderr or ""),
-                "LinkReader add did not ask for a write role")
-        ended_link = app_json(lastdb_env, ["share", "link-end", "StoryBox"])
-        require(ended_link.get("renewal_stopped") is True
-                and isinstance(ended_link.get("message"), str)
-                and "access ends at" in ended_link["message"]
-                and "renewal has stopped" in ended_link["message"],
-                "share link-end must name the end and stopped renewal")
-        print("LinkReader listed and downloaded StoryBox; write refused; link-end reported",
-              flush=True)
-
-        # Reader grant stays short so removal can end during this shard.
+        # Removal runs before the public link. An open read grant would still
+        # let this reader list the folder after their own grant ends.
         previous_length = os.environ.get("LASTDRIVE_PROOF_GRANT_LENGTH")
         _m2_add_contact(lastdb_env, "Reader", reader["key"], reader["contact"])
         os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = _REMOVE_PROOF_GRANT_LENGTH
@@ -5800,6 +5744,63 @@ def prove_m2_story(lastdb_env, personal_database, *, binary, daemon, relay,
         poll_until(time.monotonic() + wait_s, refused_after_end,
                    "Reader was not refused after the grant end")
         print("Reader access ended after share remove", flush=True)
+
+        link_consent = m2_root / "storybox.consent"
+        linked = app_json(lastdb_env, [
+            "share", "link", "StoryBox", "--out", str(link_consent),
+        ])
+        require(linked.get("database") == shared_id and linked.get("public_read") is True,
+                "share link did not grant public read on StoryBox")
+        link_roster = app_json(lastdb_env, ["share", "members", "StoryBox"])
+        require(any(isinstance(row, dict) and row.get("role") == "read" and (
+            row.get("public_read") is True or row.get("person") == "any"
+            or row.get("node_key") == "any")
+                    for row in (link_roster.get("members") or [])),
+                "share members did not show the public read entry")
+        link_accept = _person_app(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            ["share", "accept", str(link_consent), "--from", owner_key, "--name", "StoryBox"])
+        require(link_accept.get("database") == shared_id,
+                "LinkReader share accept did not join StoryBox")
+        _m2_wait_role(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            shared_id, "read", "LinkReader")
+
+        def link_lists_note():
+            try:
+                body = _person_app(
+                    binary, link_reader["home"], relay, link_reader["apps"],
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == note_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        poll_until(time.monotonic() + 60, link_lists_note,
+                   "LinkReader did not list story-note.txt")
+        link_out = m2_root / "link-out.txt"
+        link_got = _person_app(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            ["file", "get", note_id, "--db", shared_id, "--out", str(link_out)])
+        require(link_out.read_bytes() == note.read_bytes()
+                and link_got.get("sha256") == note_digest,
+                "LinkReader download did not match the owner file")
+        refused_link = _person_app(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(note), "--name", "link-nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_link.stderr or ""),
+                "LinkReader add did not ask for a write role")
+        ended_link = app_json(lastdb_env, ["share", "link-end", "StoryBox"])
+        require(ended_link.get("renewal_stopped") is True
+                and isinstance(ended_link.get("message"), str)
+                and "access ends at" in ended_link["message"]
+                and "renewal has stopped" in ended_link["message"],
+                "share link-end must name the end and stopped renewal")
+        print("LinkReader listed and downloaded StoryBox; write refused; link-end reported",
+              flush=True)
         print("m2 story: shared folder, team drive, roles, move, link, and removal",
               flush=True)
     finally:
