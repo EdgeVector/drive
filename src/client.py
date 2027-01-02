@@ -20,7 +20,7 @@ _PENDING_WAIT_S = 120
 class LastDBError(AppError):
     """A refusal returned by the generated LastDB app client."""
 
-    def __init__(self, error):
+    def __init__(self, error, request=None):
         self.method = error.method
         self.path = error.path
         self.status = error.status
@@ -32,6 +32,7 @@ class LastDBError(AppError):
         self.index = details.get("index") if isinstance(details, dict) else None
         self.reason = details.get("reason") if isinstance(details, dict) else None
         self.error_detail = details.get("detail") if isinstance(details, dict) else None
+        self.database = _request_database(request)
         super().__init__(f"{self.method} {self.path} returned HTTP {self.status} ({self.detail or self.code})")
 
 
@@ -58,7 +59,7 @@ class Client:
         try:
             return self._client.call(operation_id, request)
         except ApiError as error:
-            raise LastDBError(error) from error
+            raise LastDBError(error, request) from error
         except (ContractError, TransportError) as error:
             raise AppError(f"LastDB {operation_id} failed ({error})") from error
 
@@ -314,3 +315,23 @@ class Client:
 
     def node_public_key(self):
         return self.version()["signer"]
+
+
+def _request_database(request):
+    """The one database a refused request named, when it named exactly one."""
+    if not isinstance(request, dict):
+        return None
+    database = request.get("database")
+    if isinstance(database, str) and database.strip():
+        return database.strip()
+    reads = request.get("reads")
+    if not isinstance(reads, list):
+        return None
+    found = []
+    for item in reads:
+        ident = item.get("database") if isinstance(item, dict) else None
+        if isinstance(ident, str) and ident.strip() and ident.strip() not in found:
+            found.append(ident.strip())
+    if len(found) == 1:
+        return found[0]
+    return None

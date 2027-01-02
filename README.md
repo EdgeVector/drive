@@ -45,7 +45,10 @@ records. A move that would nest two folders inside each other is undone.
 files up to 268435456 bytes use LastDB's native 16 MiB chunking when this
 device's node has `LASTDB_FILE_CHUNKS=1`; otherwise add is refused with a plain
 line that names that setting. Over 268435456 bytes is refused with LastDB's
-limit. LastDrive does no splitting of its own. `lastdrive file replace` adds
+limit. LastDrive does no splitting of its own. LastDrive 0.0.24 can list and
+download a chunked file from the same drive. When LastDB refuses a folder
+because this device needs a newer LastDB, the command prints one line that
+names the folder whose call was refused and says to update LastDB. `lastdrive file replace` adds
 another FileVersion for the same file and records the expected base version.
 Concurrent replaces from the same base keep the highest action id on the
 original name and save every other edit as a conflict copy. `lastdrive version

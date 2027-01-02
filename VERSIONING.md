@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.27 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.28 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders and Org team drives). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -33,7 +33,11 @@ snapshot as a FileVersion with its attached file, and a preview of at most
 Larger files up to 268435456 bytes use LastDB's native 16 MiB chunking when
 the node has `LASTDB_FILE_CHUNKS=1`. When that setting is off, add is refused
 with a plain line that names `LASTDB_FILE_CHUNKS=1`. Over 268435456 bytes is
-refused with LastDB's limit. LastDrive does no splitting of its own. The
+refused with LastDB's limit. LastDrive 0.0.24 lists and downloads a chunked
+file written by this version; its record fields stay the same. When LastDB
+refuses a call with `needs_upgrade`, LastDrive prints one line that names the
+database that refused the call, including a shared folder reached from another
+`--db`, and says to update LastDB. It does not print the HTTP status. LastDrive does no splitting of its own. The
 FileVersion range id and the `add_file` action id are the same value.
 `lastdrive file replace`
 writes another FileVersion and a `replace_contents` action that share one

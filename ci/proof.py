@@ -56,7 +56,7 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run eleven shards in parallel, each with its own local relay:
+Product gates run twelve shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
@@ -84,6 +84,9 @@ downloads when the second device lists it.
 writer: a small file and a chunked file, usage matching those sizes, the
 same totals with snapshot staging off and on, a shared folder, a team
 drive, and usage dropping after the files are removed.
+`--shard=compat` covers the LastDB-without-chunking refusal, LastDrive
+0.0.24 listing and downloading a chunked file on the same drive, and the
+plain needs-upgrade line.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -97,6 +100,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -264,8 +268,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 11,
-            "product-gates must pin eleven EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 12,
+            "product-gates must pin twelve EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -281,7 +285,8 @@ def compile_sources():
             and "lastdrive-m2-required" in gates
             and "lastdrive-large-required" in gates
             and "lastdrive-pin-required" in gates
-            and "lastdrive-usage-required" in gates,
+            and "lastdrive-usage-required" in gates
+            and "lastdrive-compat-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
@@ -293,8 +298,9 @@ def compile_sources():
             and "bash ci/gates_command.sh m2" in gates
             and "bash ci/gates_command.sh large" in gates
             and "bash ci/gates_command.sh pin" in gates
-            and "bash ci/gates_command.sh usage" in gates,
-            "product-gates must run all eleven proof shards")
+            and "bash ci/gates_command.sh usage" in gates
+            and "bash ci/gates_command.sh compat" in gates,
+            "product-gates must run all twelve proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -340,8 +346,8 @@ def compile_sources():
             "gates_command must fail unless the shard printed its pass line")
     require("nightly link shard must use registry People 5.7.1" in command,
             "gates_command must keep the nightly link shard on registry People 5.7.1")
-    require("m1|share|move|roles|team|remove|link|m2|large|pin|usage" in command,
-            "gates_command must accept the eleven proof shard names")
+    require("m1|share|move|roles|team|remove|link|m2|large|pin|usage|compat" in command,
+            "gates_command must accept the twelve proof shard names")
     require('"$shard" = m2' in command or "link|m2" in command or "m2|link" in command,
             "gates_command must use People 5.7.1 on the m2 shard")
     require("LASTDRIVE_PROOF_GRANT_LENGTH" in command,
@@ -6681,12 +6687,194 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
     }
 
 
+OLD_LASTDRIVE = "5753033ad667cfd5e3b307c0619b6e4e29142eed"
+
+
+def _old_lastdrive_checkout(work):
+    """Extract LastDrive main at 5753033a. Fetch that commit when the checkout is shallow."""
+    present = subprocess.run(
+        ["git", "cat-file", "-e", OLD_LASTDRIVE + "^{commit}"],
+        cwd=ROOT, capture_output=True, text=True)
+    if present.returncode != 0:
+        fetched = subprocess.run(
+            ["git", "fetch", "--depth", "1", "origin", OLD_LASTDRIVE],
+            cwd=ROOT, capture_output=True, text=True, timeout=60)
+        require(fetched.returncode == 0,
+                "could not fetch LastDrive main at 5753033a: "
+                + " ".join((fetched.stderr or fetched.stdout or "").split()))
+    dest = Path(work) / "old-lastdrive"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    archive = subprocess.run(
+        ["git", "archive", OLD_LASTDRIVE],
+        cwd=ROOT, capture_output=True, timeout=30)
+    require(archive.returncode == 0, "could not archive LastDrive main at 5753033a")
+    extracted = subprocess.run(
+        ["tar", "-x", "-C", str(dest)], input=archive.stdout, capture_output=True, timeout=30)
+    require(extracted.returncode == 0, "could not extract LastDrive main at 5753033a")
+    manifest = json.loads((dest / "lastdb-app.json").read_text(encoding="utf-8"))
+    require(manifest.get("version") == "0.0.24",
+            "LastDrive at 5753033a is not version 0.0.24")
+    return dest
+
+
+def _prove_upgrade_names_refused_database(owner_home, database):
+    """A needs_upgrade refusal names the database that refused, not --db."""
+    from types import SimpleNamespace
+    from client import LastDBError
+    from lastdb_app_python import ApiError
+    from main import _error_line
+
+    previous = os.environ.get("LASTDB_SOCKET_PATH")
+    os.environ["LASTDB_SOCKET_PATH"] = str(Path(owner_home) / "owner.sock")
+    try:
+        refusal = ApiError(
+            "read", 409,
+            {"error": {"code": "needs_upgrade", "message": "needs upgrade"}},
+            None)
+        error = LastDBError(refusal, {"reads": [{"database": database}]})
+        line = _error_line(error, SimpleNamespace(db="other-folder"))
+    finally:
+        if previous is None:
+            os.environ.pop("LASTDB_SOCKET_PATH", None)
+        else:
+            os.environ["LASTDB_SOCKET_PATH"] = previous
+    require(line == "lastdrive has changes that need a newer LastDB on this device; "
+            "update LastDB to keep syncing it",
+            "the needs-upgrade line named --db instead of the refused database")
+    require("409" not in line and "HTTP" not in line and "other-folder" not in line,
+            "the needs-upgrade line still names an HTTP status or the wrong folder")
+
+
+def prove_compat(lastdb_env, database, *, binary, work, owner_chunks):
+    """Chunking-off refusal, then LastDrive 0.0.24 on a drive that holds a chunked file.
+
+    Pins stay on this device and add no schema. Usage writes no record. The
+    needs-upgrade line is the message LastDrive prints for a needs_upgrade
+    refusal. A format-44 LastDB cannot sync with this local relay: it still
+    calls retired log/streams, which answers 404, so the stall itself is not
+    reproduced here.
+    """
+    import hashlib
+    from errors import needs_upgrade_message
+
+    folder = Path(work) / "compat-files"
+    folder.mkdir(parents=True, exist_ok=True)
+    over = folder / "over-limit.bin"
+    with over.open("wb") as handle:
+        handle.truncate(FILE_LIMIT + 1)
+    refused = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                          "lastdrive", "lastdrive", "file", "add", "--db", database,
+                          "--path", str(over)], timeout=60, expect=1)
+    lines = [line for line in (refused.stderr or "").splitlines() if line.strip()]
+    require(len(lines) == 1 and CHUNKING_OFF_MESSAGE in lines[0],
+            "a file one byte over 33554403 was not refused with one plain line")
+    require("HTTP" not in lines[0], "the chunking-off refusal printed an HTTP status")
+    print("chunking off kept the 33554403-byte limit", flush=True)
+
+    owner_home, relay = _owner_session(lastdb_env)
+    daemon = daemon_bin(binary)
+    lastdb_env(["dev", "stop", "owner"], timeout=60)
+    owner_chunks["proc"], owner_chunks["log"] = start_node(
+        daemon, binary, Path(owner_home), relay, work / "compat-owner.log", file_chunks=True)
+    claim_session_process(owner_home, owner_chunks["proc"])
+    print("owner restarted with LASTDB_FILE_CHUNKS=1", flush=True)
+    big = folder / "big.bin"
+    payload_mark = b"compat-chunked"
+    with big.open("wb") as handle:
+        handle.write(payload_mark)
+        handle.truncate(40 * 1024 * 1024)
+    digest = hashlib.sha256()
+    with big.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(big), "--name", "big.bin",
+    ])
+    item = added.get("file") if isinstance(added.get("file"), dict) else {}
+    require(item.get("size") == 40 * 1024 * 1024 and item.get("sha256") == digest.hexdigest(),
+            "the chunked file was not stored with its full size and hash")
+    created = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "Pinned",
+    ])
+    folder_id = (created.get("folder") or {}).get("id")
+    require(isinstance(folder_id, str) and folder_id, "folder create did not return an id")
+    pinned = app_json(lastdb_env, ["pin", folder_id, "--db", database])
+    require(pinned.get("folder_id") == folder_id or pinned.get("folder") == folder_id
+            or folder_id in json.dumps(pinned),
+            "pin did not record the folder")
+    shown = app_json(lastdb_env, ["setting", "show"])
+    schemas = []
+    for row in shown.get("databases") or []:
+        if isinstance(row, dict) and row.get("id") == database:
+            schemas = row.get("schemas") or []
+    require(set(schemas) == {"lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"},
+            "pin or the chunked file added a schema")
+    app_json(lastdb_env, ["usage", "--db", database])
+    shown = app_json(lastdb_env, ["setting", "show"])
+    schemas = []
+    for row in shown.get("databases") or []:
+        if isinstance(row, dict) and row.get("id") == database:
+            schemas = row.get("schemas") or []
+    require(set(schemas) == {"lastdrive/DriveAction", "lastdrive/FileVersion", "lastdrive/FolderLink"},
+            "usage added a schema")
+    line = needs_upgrade_message("Pinned")
+    require(line == "Pinned has changes that need a newer LastDB on this device; "
+            "update LastDB to keep syncing it",
+            "the needs-upgrade line does not name the folder")
+    require("409" not in line and "HTTP" not in line,
+            "the needs-upgrade line still names an HTTP status")
+    _prove_upgrade_names_refused_database(owner_home, database)
+
+    old = _old_lastdrive_checkout(work)
+    lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
+                "--from-checkout", str(old), "--accept-install"], timeout=120)
+    listed = app_json(lastdb_env, ["file", "list", "--db", database])
+    names = [row.get("name") for row in listed.get("items") or [] if isinstance(row, dict)]
+    require("big.bin" in names, "LastDrive 0.0.24 did not list the chunked file")
+    folders = app_json(lastdb_env, ["folder", "list", "--db", database])
+    folder_names = [row.get("name") for row in folders.get("items") or [] if isinstance(row, dict)]
+    require("Pinned" in folder_names and "big.bin" in folder_names,
+            "LastDrive 0.0.24 folder list missed the new drive contents")
+    out = folder / "old-big.bin"
+    got = app_json(lastdb_env, [
+        "file", "get", item["id"], "--db", database, "--out", str(out),
+    ])
+    require(out.stat().st_size == 40 * 1024 * 1024 and got.get("sha256") == digest.hexdigest(),
+            "LastDrive 0.0.24 did not download the chunked file")
+    opened = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
+                         "lastdrive", "lastdrive", "file", "open", item["id"],
+                         "--db", database], timeout=60, expect=1)
+    open_lines = [line for line in (opened.stderr or "").splitlines() if line.strip()]
+    require(len(open_lines) == 1 and "use file get" in open_lines[0],
+            "LastDrive 0.0.24 open of the chunked binary was not one clear line")
+    require("Traceback" not in (opened.stderr or ""),
+            "LastDrive 0.0.24 crashed while opening the chunked file")
+    print("LastDrive 0.0.24 listed the drive and downloaded the chunked file", flush=True)
+
+    lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
+                "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
+    again = app_json(lastdb_env, ["file", "list", "--db", database])
+    again_names = [row.get("name") for row in again.get("items") or [] if isinstance(row, dict)]
+    require("big.bin" in again_names, "current LastDrive did not list the chunked file")
+    current_out = folder / "new-big.bin"
+    current = app_json(lastdb_env, [
+        "file", "get", item["id"], "--db", database, "--out", str(current_out),
+    ])
+    require(current.get("sha256") == digest.hexdigest(),
+            "current LastDrive did not download the same chunked file")
+    print("current LastDrive opened the same drive after LastDrive 0.0.24", flush=True)
+
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
     if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2",
-                     "large", "pin", "usage"):
+                     "large", "pin", "usage", "compat"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, usage, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, usage, compat, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -6968,6 +7156,15 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
             print("owner restarted with LASTDB_FILE_CHUNKS=1", flush=True)
             prove_storage_usage(
                 lastdb_env, database, binary=binary, owner_home=owner_home, work=work)
+        elif exercise and shard == "compat":
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            prove_compat(
+                lastdb_env, database, binary=binary, work=work, owner_chunks=owner_chunks)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -7324,9 +7521,9 @@ def main():
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
     if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2",
-                     "large", "pin", "usage"):
+                     "large", "pin", "usage", "compat"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, usage, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, usage, compat, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()
