@@ -43,6 +43,18 @@ fi
 real_cargo="$(command -v cargo)"
 test -n "$real_cargo"
 
+# Registry People is still 5.5.0 on stable and 5.7.0 on next. The link shard
+# needs 5.7.1 public-read grants. Pin that People commit until the registry
+# lists it; other shards keep the registry release.
+if [ "$shard" = link ]; then
+  # shellcheck source=ci/fetch_people_link.sh
+  source ci/fetch_people_link.sh
+  test -n "${PEOPLE_SOURCE:-}"
+  test -d "$PEOPLE_SOURCE"
+  test -x "$PEOPLE_SOURCE/dist/people"
+  test -x "$CARGO_TARGET_DIR/release/people"
+fi
+
 # macOS: /tmp and often $TMPDIR are symlinks; lastdb refuses those path components.
 work="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
 export XDG_STATE_HOME="${XDG_STATE_HOME:-$work/lastdb-state}"

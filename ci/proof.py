@@ -282,9 +282,17 @@ def compile_sources():
             "publish-app must say auto-publish stays off until the maintainer approves")
     require((ROOT / ".github" / "dependabot.yml").is_file(), "dependabot.yml is missing")
     require((ROOT / "ci" / "fetch_people.sh").is_file(), "ci/fetch_people.sh is missing")
+    require((ROOT / "ci" / "fetch_people_link.sh").is_file(),
+            "ci/fetch_people_link.sh is missing")
     prepare = (ROOT / "ci" / "gates_prepare.sh").read_text(encoding="utf-8")
     command = (ROOT / "ci" / "gates_command.sh").read_text(encoding="utf-8")
     require("fetch_people.sh" in prepare, "gates_prepare must fetch People")
+    link_fetch = (ROOT / "ci" / "fetch_people_link.sh").read_text(encoding="utf-8")
+    require("e39d679199dc12f822be1ad23ed9f0c2b43b53fa" in link_fetch
+            and "5.7.1" in link_fetch,
+            "the link shard must pin People 5.7.1 until the registry lists it")
+    require("fetch_people_link.sh" in command,
+            "gates_command must use People 5.7.1 on the link shard")
     require("scripts/registry-prepare.sh" in prepare,
             "gates_prepare must prebuild People once for every device install")
     require("PEOPLE_SOURCE" in command, "gates_command must require PEOPLE_SOURCE")
