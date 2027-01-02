@@ -373,6 +373,9 @@ def compile_sources():
             "direct --db access after the shared database leaves the list must use the ended-access error")
     require("Never today's date" in access_src,
             "the grant end date must come from the notice or FolderLink, not the observation date")
+    require("clear_access_until_notice" in share_src
+            and "clear_personal_access_until" in access_src,
+            "regranting access must clear a previous removal date")
     require("downloaded" in access_src.lower() or "downloaded" in share_src.lower(),
             "removal docs must say downloaded files stay")
     require("_ensure_accept_folder_link" in share_src and "link_folder_name" in share_src,

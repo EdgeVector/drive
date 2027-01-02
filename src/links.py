@@ -166,6 +166,32 @@ def set_personal_access_until(client, database, *, folder_id, access_until):
     return out
 
 
+def clear_personal_access_until(client, database, *, folder_id):
+    """Drop a cached access_until after access is granted again."""
+    database = client.database_id(require_name(database, "database with --db"))
+    folder_id = require_name(folder_id, "folder id")
+    current = folder_link(client, database, folder_id)
+    if current is None:
+        raise AppError("that folder does not link a shared folder")
+    if not current.get("access_until"):
+        return current
+    record = {"database_id": current["database_id"]}
+    if current.get("kind"):
+        record["kind"] = current["kind"]
+    mutation = {
+        "schema": LINK_SCHEMA,
+        "op": "replace",
+        "key": {"hash": folder_id},
+        "revision": current["revision"],
+        "record": record,
+    }
+    revision = client.write(database, [mutation])[0]
+    out = dict(current)
+    out["revision"] = revision
+    out.pop("access_until", None)
+    return out
+
+
 def write_access_until_notice(client, database, *, node_key, access_until):
     """Publish when one member's grant ends so they can sync the date before cut-off."""
     database = client.database_id(require_name(database, "database with --db"))
@@ -208,6 +234,22 @@ def read_access_until(client, database, node_key):
     if row is None:
         return None
     return row.get("access_until")
+
+
+def clear_access_until_notice(client, database, node_key):
+    """Remove a member's pending-end notice after access is granted again."""
+    database = client.database_id(require_name(database, "database with --db"))
+    key = access_until_notice_key(node_key)
+    existing = folder_link(client, database, key)
+    if existing is None:
+        return None
+    client.write(database, [{
+        "schema": LINK_SCHEMA,
+        "op": "delete",
+        "key": {"hash": key},
+        "revision": existing["revision"],
+    }])
+    return key
 
 
 def write_drive_kind(client, database, kind):

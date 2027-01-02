@@ -40,6 +40,7 @@ from links import (
     TEAM_KIND,
     folder_link,
     read_drive_kind,
+    clear_access_until_notice,
     write_access_until_notice,
     write_folder_link,
 )
@@ -1285,6 +1286,19 @@ def grant_access(client, folder, *, person, role, out):
     require_grant(client, database)
     applied = grant_role(database, person, role)
     receipt = mint_consent(database, person, out)
+    try:
+        shown = show_database(database)
+    except AppError:
+        shown = {}
+    try:
+        grants = list_grants(database)
+    except AppError:
+        grants = []
+    try:
+        node_key = _person_node_key(shown, person, grants)
+        clear_access_until_notice(client, database, node_key)
+    except AppError:
+        pass
     return {
         "database": database,
         "person": person,
@@ -1448,6 +1462,16 @@ def _ensure_accept_folder_link(client, database, *, preferred_name, kind=None):
     personal_database = personal["database"]
     existing = _visible_personal_folder_link(client, personal_database, database)
     if existing is not None:
+        from access import sync_access_until_from_notice
+        from roles import can_read
+        if can_read(client, database):
+            try:
+                synced = sync_access_until_from_notice(
+                    client, personal_database, existing)
+            except AppError:
+                synced = None
+            if isinstance(synced, dict):
+                existing = synced
         name = preferred_name
         listed = list_folder(client, personal_database)
         for item in listed.get("items") or []:

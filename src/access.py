@@ -12,6 +12,7 @@ import time
 
 from errors import AppError
 from links import (
+    clear_personal_access_until,
     folder_link,
     read_access_until,
     set_personal_access_until,
@@ -84,9 +85,6 @@ def _listed_name(client, database):
 def _recover_access_until(client, link):
     """Grant end date from the FolderLink or the shared-DB notice. Never today's date."""
     if isinstance(link, dict):
-        stored = link.get("access_until")
-        if isinstance(stored, str) and stored.strip():
-            return stored.strip()
         linked = link.get("database_id")
         if isinstance(linked, str) and linked:
             try:
@@ -95,6 +93,9 @@ def _recover_access_until(client, link):
                 notice = None
             if isinstance(notice, str) and notice.strip():
                 return notice.strip()
+        stored = link.get("access_until")
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip()
     return None
 
 
@@ -119,12 +120,15 @@ def sync_access_until_from_notice(client, personal_database, link, *, self_key=N
     if self_key is None:
         self_key = client.node_public_key()
     notice_date = read_access_until(client, linked, self_key)
-    if not notice_date:
-        return link
-    if link.get("access_until") == notice_date:
-        return link
-    return set_personal_access_until(
-        client, personal_database, folder_id=link["folder_id"], access_until=notice_date)
+    if notice_date:
+        if link.get("access_until") == notice_date:
+            return link
+        return set_personal_access_until(
+            client, personal_database, folder_id=link["folder_id"], access_until=notice_date)
+    if link.get("access_until"):
+        return clear_personal_access_until(
+            client, personal_database, folder_id=link["folder_id"])
+    return link
 
 
 def raise_if_access_ended(client, database, *, folder_name=None, link=None):
