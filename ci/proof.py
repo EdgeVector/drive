@@ -267,8 +267,11 @@ def compile_sources():
     require("PEOPLE_SOURCE" in command, "gates_command must require PEOPLE_SOURCE")
     require('test -x "$PEOPLE_SOURCE/dist/people"' in command,
             "gates_command must require the prebuilt People binary")
-    require("cargo still on PATH after filter" in command,
-            "gates_command must hide cargo so People installs reuse dist/people")
+    require("people-cargo-shim" in command and "--bin people" in command
+            and 'cp "$prebuilt"' in command,
+            "gates_command must reuse the prebuilt People binary on later cargo builds")
+    require("CARGO_TARGET_DIR" in command,
+            "gates_command must keep the shared People cargo target")
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")

@@ -33,11 +33,11 @@ people_abs="$(cd people-source && pwd)"
 printf 'PEOPLE_SOURCE=%s\n' "$people_abs" >>"${GITHUB_ENV:?}"
 export PEOPLE_SOURCE="$people_abs"
 
-# People 5.x App Registry extract is source-only. Build dist/people once here
-# so every later device install can reuse it. Keep the cargo target under
-# RUNNER_TEMP so it stays off the People checkout. gates_command then hides
-# cargo so scripts/registry-prepare.sh keeps the prebuilt binary instead of
-# rebuilding on the owner, the paired second device, and each role person.
+# People 5.x App Registry extract is source-only, and the published
+# registry-prepare.sh always runs cargo build. Build once here into a
+# shared CARGO_TARGET_DIR. gates_command then answers later people
+# cargo builds from that directory so the owner, the paired second
+# device, and each role person reuse the binary instead of rebuilding.
 target="${RUNNER_TEMP:?}/people-cargo-target"
 export CARGO_TARGET_DIR="$target"
 printf 'CARGO_TARGET_DIR=%s\n' "$target" >>"${GITHUB_ENV:?}"
@@ -45,9 +45,10 @@ mkdir -p "$target"
 echo "gates_prepare: building People ${PEOPLE_VERSION} ${PEOPLE_SHA}"
 (cd "$people_abs" && bash scripts/registry-prepare.sh)
 test -x "$people_abs/dist/people"
+test -x "$target/release/people"
 test "$("$people_abs/dist/people" --version)" = "people ${PEOPLE_VERSION}"
 
 # Keep `lastdb dev` in this file so app-ci-rules R2 sees the preferred start path.
 # M1-1 command: lastdb dev check && lastdb dev up
 echo "gates_prepare: LastDB programs ready at $LASTDB_BIN (revision $LASTDB_REVISION)"
-echo "gates_prepare: People ${PEOPLE_VERSION} ${PEOPLE_SHA} prebuilt at $people_abs/dist/people"
+echo "gates_prepare: People ${PEOPLE_VERSION} ${PEOPLE_SHA} prebuilt at $target/release/people"

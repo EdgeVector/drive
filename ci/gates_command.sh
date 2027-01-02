@@ -23,8 +23,23 @@ test -x "$LASTDB_BIN/lastdbd"
 test -n "${PEOPLE_SOURCE:-}"
 test -d "$PEOPLE_SOURCE"
 test -x "$PEOPLE_SOURCE/dist/people"
+test -n "${CARGO_TARGET_DIR:-}"
+test -x "$CARGO_TARGET_DIR/release/people"
 
 export PATH="$LASTDB_BIN:$PATH"
+# People install prepare builds with cargo. Keep the real toolchain available
+# for the shim below, then answer later people builds from the prebuilt binary.
+if ! cargo --version >/dev/null 2>&1; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+if ! cargo --version >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
+  prefix="$(brew --prefix rustup 2>/dev/null || true)"
+  if [ -n "$prefix" ] && [ -d "${prefix}/bin" ]; then
+    export PATH="${prefix}/bin:${PATH}"
+  fi
+fi
+real_cargo="$(command -v cargo)"
+test -n "$real_cargo"
 
 # macOS: /tmp and often $TMPDIR are symlinks; lastdb refuses those path components.
 work="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
@@ -36,28 +51,26 @@ export LASTDB_RELEASE_VERSION="${LASTDB_VERSION:?}"
 export LASTDB_SOURCE_COMMIT="${LASTDB_REVISION:?}"
 export LASTDB_CHANNEL="${LASTDB_CHANNEL:?}"
 
-# gates_prepare already built People. Hide cargo so each app install
-# reuses dist/people instead of running cargo build again.
-path_without_cargo=""
-old_ifs="$IFS"
-IFS=:
-for dir in $PATH; do
-  [ -n "$dir" ] || continue
-  if [ -x "$dir/cargo" ]; then
-    continue
-  fi
-  if [ -n "$path_without_cargo" ]; then
-    path_without_cargo="$path_without_cargo:$dir"
-  else
-    path_without_cargo="$dir"
-  fi
-done
-IFS="$old_ifs"
-export PATH="$path_without_cargo"
-if command -v cargo >/dev/null 2>&1; then
-  echo "gates_command: cargo still on PATH after filter" >&2
-  exit 1
+# Published People registry-prepare.sh always runs cargo build. lastdb
+# also points CARGO_TARGET_DIR at the staged install copy, so later
+# prepares cannot see the directory gates_prepare wrote. Copy that
+# prebuilt binary into the staged target instead of compiling again.
+prebuilt="$CARGO_TARGET_DIR/release/people"
+shim_dir="$work/people-cargo-shim"
+mkdir -p "$shim_dir"
+cat >"$shim_dir/cargo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == build && " \$* " == *" --bin people "* && -x "$prebuilt" ]]; then
+  mkdir -p "\${CARGO_TARGET_DIR:?}/release"
+  cp "$prebuilt" "\$CARGO_TARGET_DIR/release/people"
+  chmod 755 "\$CARGO_TARGET_DIR/release/people"
+  exit 0
 fi
+exec "$real_cargo" "\$@"
+EOF
+chmod +x "$shim_dir/cargo"
+export PATH="$shim_dir:$PATH"
 
 lastdb --version
 python3 -B ci/proof.py --static
