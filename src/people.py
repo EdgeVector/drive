@@ -16,12 +16,16 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from errors import AppError
 
 
 APP_ID = "lastdrive"
 HEX32 = frozenset("0123456789abcdef")
+PEOPLE_LINK_MIN = (5, 7, 1)
+PEOPLE_LINK_NEED = "needs People 5.7.1 or newer"
+PUBLIC_READ = "any"
 
 
 def _home():
@@ -63,6 +67,90 @@ def _people_failure(result, fallback):
         detail = (result.stderr or result.stdout or fallback).strip().splitlines()
         detail = detail[-1] if detail else fallback
     raise AppError(detail)
+
+
+def _parse_people_version(text):
+    if not isinstance(text, str):
+        return None
+    parts = text.strip().split(".")
+    if len(parts) < 3:
+        return None
+    try:
+        return tuple(int(part) for part in parts[:3])
+    except ValueError:
+        return None
+
+
+def _installed_people_version():
+    """Read People lastdb-app.json from the installed command or app home."""
+    candidates = []
+    try:
+        command = Path(_people_command()).resolve()
+    except (AppError, OSError):
+        command = None
+    if command is not None:
+        for parent in (command.parent, *command.parents):
+            candidates.append(parent / "lastdb-app.json")
+    home = os.environ.get("LASTDB_HOME")
+    if isinstance(home, str) and home:
+        root = Path(home)
+        candidates.extend((
+            root / "apps" / "people" / "lastdb-app.json",
+            root / "app" / "people" / "lastdb-app.json",
+        ))
+    seen = set()
+    for candidate in candidates:
+        path = os.fspath(candidate)
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            body = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(body, dict) or body.get("app_id") != "people":
+            continue
+        parsed = _parse_people_version(body.get("version"))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _people_grant_help():
+    """People `grant set --help` text. Older People omit public-read `any`."""
+    people = _people_command()
+    home = _home()
+    try:
+        result = subprocess.run(
+            [people, "--data-dir", home, "grant", "set", "--help"],
+            capture_output=True, text=True, timeout=30, env=_child_env())
+    except subprocess.TimeoutExpired as error:
+        raise AppError(PEOPLE_LINK_NEED) from error
+    return (result.stdout or "") + "\n" + (result.stderr or "")
+
+
+def require_people_for_links():
+    """Deliver links need People 5.7.1 grant set/remove for `any`."""
+    version = _installed_people_version()
+    help_text = _people_grant_help()
+    has_public_read = "`any` for public read" in help_text or "any` for public read" in help_text
+    if version is not None and version < PEOPLE_LINK_MIN:
+        raise AppError(PEOPLE_LINK_NEED)
+    if not has_public_read:
+        raise AppError(PEOPLE_LINK_NEED)
+    if version is not None and version >= PEOPLE_LINK_MIN:
+        return version
+    if has_public_read:
+        return PEOPLE_LINK_MIN
+    raise AppError(PEOPLE_LINK_NEED)
+
+
+def _link_grant_length():
+    """Grant length for Deliver links. None keeps People's default.
+
+    A later default length (for example 7d) belongs here. There is no CLI flag.
+    """
+    return None
 
 
 def _proof_grant_length():
@@ -277,6 +365,41 @@ def grant_role(database, person, role):
     raise AppError("People did not confirm the grant")
 
 
+def grant_public_read(database):
+    """Preview then apply People public read: grant set DB any --role read."""
+    database = _database_id(database)
+    require_people_for_links()
+    length = _link_grant_length()
+    root_flags = ("--grant-length", length) if length else ()
+    applied = None
+    for _attempt in range(4):
+        if applied is None:
+            preview = _run_people(
+                ["grant", "set", database, PUBLIC_READ, "--role", "read"],
+                timeout=120, root_flags=root_flags)
+            if not isinstance(preview, dict):
+                raise AppError("People did not preview public read")
+            token = preview.get("token")
+            if not isinstance(token, str) or not token:
+                raise AppError("People did not return a public-read preview token")
+            try:
+                applied = _run_people(
+                    ["grant", "set", database, PUBLIC_READ, "--role", "read",
+                     "--apply", "--token", token],
+                    timeout=180, root_flags=root_flags)
+            except AppError as error:
+                if "sharing changed since the preview" in str(error):
+                    applied = None
+                    continue
+                raise
+        else:
+            applied = _run_people(
+                ["db", "retry", database], timeout=180, root_flags=root_flags)
+        if _grant_confirmed(applied, database):
+            return applied
+    raise AppError("People did not confirm public read")
+
+
 def grant_remove(database, person):
     """Preview then apply People grant remove: renewal stops at the current end."""
     database = _database_id(database)
@@ -308,6 +431,30 @@ def grant_remove(database, person):
         if _grant_confirmed(applied, database):
             return applied
     raise AppError("People did not confirm the grant remove")
+
+
+def mint_open_consent(database, out_path):
+    """Mint a Deliver consent file after public read (`invite --open`)."""
+    database = _database_id(database)
+    require_people_for_links()
+    if not isinstance(out_path, str) or not out_path:
+        raise AppError("write the consent file with --out")
+    body = _run_people(
+        ["invite", database, "--open", "--out", out_path], timeout=120)
+    if not isinstance(body, dict):
+        raise AppError("People did not mint a Deliver consent code")
+    consent = body.get("consent")
+    if not isinstance(consent, str) or not consent.startswith("people-consent-v1."):
+        try:
+            text = open(out_path, encoding="utf-8").read().strip()
+        except OSError as error:
+            raise AppError("People did not write the Deliver consent file") from error
+        if not text.startswith("people-consent-v1."):
+            raise AppError("People did not mint a Deliver consent code")
+        consent = text
+        body = dict(body)
+        body["consent"] = consent
+    return body
 
 
 def mint_consent(database, person, out_path):

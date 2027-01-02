@@ -72,6 +72,14 @@ def require_owner_remove(client, database):
     raise AppError("only the owner can remove access")
 
 
+def require_owner_link(client, database, *, ending=False):
+    if may_flags(client, database)["grant"]:
+        return
+    if ending:
+        raise AppError("only the owner can end a link")
+    raise AppError("only the owner can create a link")
+
+
 def can_read(client, database):
     """True when this node may still read the shared database."""
     row = None

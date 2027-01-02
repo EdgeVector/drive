@@ -99,6 +99,16 @@ member's FolderLink stays in My Drive. Listing or opening the shared folder
 after the end fails with one line: `access to FOLDER ended on DATE`. Optional
 FolderLink.access_until stores that UTC date; older LastDrive versions ignore
 it.
+`lastdrive share link FOLDER --out FILE` is owner-only and shared-folder only.
+It asks People for public read (`grant set DB any --role read`) and writes a
+Deliver consent file (`invite --open`). The link is the live shared folder.
+Readers use the same `share accept`. Links last until ended, on People's
+default grant length; a later default length can be added in one place with
+no new flag. `lastdrive share link-end FOLDER` stops renewing public read
+(`grant remove DB any`) and prints when access ends and that renewal has
+stopped. `share members` shows the public read entry when it is present.
+These commands need People 5.7.1 or newer. On older People they refuse with
+one line: `needs People 5.7.1 or newer`. Other commands keep working.
 `lastdrive file move FILE_ID --db SOURCE --to-db DEST [--parent DEST_PARENT]`
 copies one live file's published versions into another drive database, checks
 every hash, then trashes the original. Move works in both directions between

@@ -71,6 +71,12 @@ and that renewal has stopped. `share members` shows each `access_until` date
 and a pending end after remove. Files the member already downloaded stay on
 their device. Their FolderLink stays in My Drive; listing or opening the
 shared folder after the end fails with `access to FOLDER ended on DATE`.
+`lastdrive share link FOLDER --out FILE` writes a Deliver consent file for
+public read on a shared folder (owner only). The link is the live folder.
+`share accept` is the same command for that file. Links last until ended, on
+People's default grant length. `lastdrive share link-end FOLDER` stops
+renewal and prints when access ends. `share members` shows the public read
+entry when a link is present. These commands need People 5.7.1 or newer.
 `lastdrive team create --name NAME` creates an Org team drive through People,
 attaches LastDrive, and links it with FolderLink `kind=team`. `team open`
 links an Org database only for its publisher; members join with `share grant`
@@ -92,5 +98,5 @@ and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

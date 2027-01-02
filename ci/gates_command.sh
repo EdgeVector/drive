@@ -4,14 +4,15 @@
 # disposable-node M0/M1 story on two devices. share covers empty shared-folder
 # create and share create --folder from live content (including retry).
 # move covers file move both ways. roles covers RolesBox grants. team covers
-# Org team drives. remove covers share remove / grant ending. Each shard brings
-# up its own local relay; share, m1, and move also pair a second local device.
-# Roles, team, and remove do not pair a second device.
+# Org team drives. remove covers share remove / grant ending. link covers
+# Deliver public-read links. Each shard brings up its own local relay; share,
+# m1, and move also pair a second local device. Roles, team, remove, and link
+# do not pair a second device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link>}"
 case "$shard" in
-  m1|share|move|roles|team|remove) ;;
+  m1|share|move|roles|team|remove|link) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2
@@ -41,6 +42,40 @@ if ! cargo --version >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
 fi
 real_cargo="$(command -v cargo)"
 test -n "$real_cargo"
+
+# The link shard needs People 5.7.1 public-read grants. Next already lists
+# 5.7.1, so nightly keeps that registry release. Stable still lists 5.5.0, so
+# only the stable link shard pins the 5.7.1 source commit. Other shards keep
+# the registry People fetched by gates_prepare.
+if [ "$shard" = link ]; then
+  # shellcheck source=ci/fetch_people_link.sh
+  source ci/fetch_people_link.sh
+  test -n "${PEOPLE_SOURCE:-}"
+  test -d "$PEOPLE_SOURCE"
+  test -x "$PEOPLE_SOURCE/dist/people"
+  test -x "$CARGO_TARGET_DIR/release/people"
+  if [ "${LASTDB_CHANNEL:?}" = nightly ]; then
+    case "$PEOPLE_SOURCE" in
+      */people-link-source)
+        echo "gates_command: nightly link shard must use registry People 5.7.1, not the stable pin" >&2
+        exit 1
+        ;;
+    esac
+    python3 - "${PEOPLE_VERSION:-}" <<'PY'
+import sys
+bits = (sys.argv[1] or "").split(".")
+ok = False
+if len(bits) >= 3:
+    try:
+        ok = tuple(int(bit) for bit in bits[:3]) >= (5, 7, 1)
+    except ValueError:
+        ok = False
+raise SystemExit(0 if ok else 1)
+PY
+    test "$(basename "$PEOPLE_SOURCE")" = people-source
+    echo "gates_command: nightly link shard using registry People ${PEOPLE_VERSION} ${PEOPLE_SHA}"
+  fi
+fi
 
 # macOS: /tmp and often $TMPDIR are symlinks; lastdb refuses those path components.
 work="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
@@ -80,4 +115,8 @@ export PATH="$shim_dir:$PATH"
 
 lastdb --version
 python3 -B ci/proof.py --static
-python3 -B ci/proof.py --shard="$shard"
+# A shard job is green only when its proof printed the final pass line.
+# exit from a sourced helper can skip the proof and still leave the job green.
+proof_log="$work/proof-${shard}.log"
+python3 -B ci/proof.py --shard="$shard" | tee "$proof_log"
+grep -Fxq "drive proof shard ${shard} passed" "$proof_log"
