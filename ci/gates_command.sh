@@ -5,14 +5,16 @@
 # create and share create --folder from live content (including retry).
 # move covers file move both ways. roles covers RolesBox grants. team covers
 # Org team drives. remove covers share remove / grant ending. link covers
-# Deliver public-read links. m2 is the short cross-feature M2 story. Each
-# shard brings up its own local relay; share, m1, and move also pair a second
-# local device. Roles, team, remove, link, and m2 do not pair a second device.
+# Deliver public-read links. m2 is the short cross-feature M2 story. large
+# covers a 100 MiB file with LASTDB_FILE_CHUNKS=1 on the writer only. Each
+# shard brings up its own local relay; share, m1, move, and large also pair a
+# second local device. Roles, team, remove, link, and m2 do not pair a second
+# device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2|large>}"
 case "$shard" in
-  m1|share|move|roles|team|remove|link|m2) ;;
+  m1|share|move|roles|team|remove|link|m2|large) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2

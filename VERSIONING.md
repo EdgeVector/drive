@@ -11,9 +11,14 @@ keeps the write with the highest action id. A move that would put a folder
 inside itself stays pending until it becomes valid, and is otherwise undone
 and shown by `lastdrive activity list`. `lastdrive file add` copies the source
 into a private snapshot under the app data directory, then stores that
-snapshot of at most 33554403 bytes as a FileVersion with its attached file,
-and a preview of at most 65536 bytes in inline_file. The FileVersion range id
-and the `add_file` action id are the same value. `lastdrive file replace`
+snapshot as a FileVersion with its attached file, and a preview of at most
+65536 bytes in inline_file. Files up to 33554403 bytes attach as one blob.
+Larger files up to 268435456 bytes use LastDB's native 16 MiB chunking when
+the node has `LASTDB_FILE_CHUNKS=1`. When that setting is off, add is refused
+with a plain line that names `LASTDB_FILE_CHUNKS=1`. Over 268435456 bytes is
+refused with LastDB's limit. LastDrive does no splitting of its own. The
+FileVersion range id and the `add_file` action id are the same value.
+`lastdrive file replace`
 writes another FileVersion and a `replace_contents` action that share one
 version id, in one LastDB write, and records the expected base version on that
 action (the current published version, or `--version`). Among replaces from

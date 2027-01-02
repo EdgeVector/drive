@@ -35,6 +35,7 @@ from files import (
     _version_fields,
     conflict_losers,
     published_versions,
+    write_attached,
 )
 from links import refuse_linked_parent
 from setting import data_dir, require_on, show_drive
@@ -411,7 +412,7 @@ def _write_copied_version(client, source_database, dest_database, *, file_id, na
                 or prepared.get("media_type") != meta.get("media_type")):
             raise AppError("the destination file version failed the size or SHA-256 check")
         if rewrite_record:
-            client.write(dest_database, [prepared["mutation"]])
+            write_attached(client, dest_database, [prepared["mutation"]])
             stored = _version_row(client, dest_database, file_id, version_id)
             if (stored is None or stored["sha256"] != meta["sha256"]
                     or stored["size"] != meta["size"]
@@ -420,7 +421,7 @@ def _write_copied_version(client, source_database, dest_database, *, file_id, na
             return
         if action == "replace_contents" and _kept_replace(
                 client, dest_database, file_id, version_id):
-            client.write(dest_database, [prepared["mutation"]])
+            write_attached(client, dest_database, [prepared["mutation"]])
             stored = _version_row(client, dest_database, file_id, version_id)
             if (stored is None or stored["sha256"] != meta["sha256"]
                     or stored["size"] != meta["size"]

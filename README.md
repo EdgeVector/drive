@@ -40,12 +40,16 @@ from an unbound app socket, with no `--db` on `lastdb app run`.
 `lastdrive drive show` opens that same personal drive again after a restart.
 `lastdrive folder list` rebuilds the current tree from the DriveAction
 records. A move that would nest two folders inside each other is undone.
-`lastdrive file add` snapshots a local file of at most 33554403 bytes and
-stores a preview of at most 65536 bytes in inline_file. `lastdrive file replace`
-adds another FileVersion for the same file and records the expected base
-version. Concurrent replaces from the same base keep the highest action id on
-the original name and save every other edit as a conflict copy. `lastdrive
-version list` lists published versions, and `lastdrive version get` opens one.
+`lastdrive file add` snapshots a local file and stores a preview of at most
+65536 bytes in inline_file. Files up to 33554403 bytes attach as today. Larger
+files up to 268435456 bytes use LastDB's native 16 MiB chunking when this
+device's node has `LASTDB_FILE_CHUNKS=1`; otherwise add is refused with a plain
+line that names that setting. Over 268435456 bytes is refused with LastDB's
+limit. LastDrive does no splitting of its own. `lastdrive file replace` adds
+another FileVersion for the same file and records the expected base version.
+Concurrent replaces from the same base keep the highest action id on the
+original name and save every other edit as a conflict copy. `lastdrive version
+list` lists published versions, and `lastdrive version get` opens one.
 `lastdrive folder list` shows those thumbnails without downloading the full
 files. `lastdrive file get` downloads the current version and checks size and
 SHA-256. `lastdrive file open` opens text, images, and PDFs after that same
@@ -137,5 +141,5 @@ drive database, checks the hash, then removes the original from the source.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, prove the short M2 story across a shared folder, team drive, roles, move, link, and removal, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, prove the short M2 story across a shared folder, team drive, roles, move, link, and removal, prove a 100 MiB file round trip with LastDB chunking on the writer only, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |
