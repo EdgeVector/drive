@@ -75,7 +75,10 @@ read-only link, and share remove ending access;
 `--shard=large` covers a 100 MiB file on two devices with
 `LASTDB_FILE_CHUNKS=1` on the writer only: interrupt and retry of add and
 get, listing and get on the second device, a hash match, and no retired
-blob/put|get|list|drop traffic;
+blob/put|get|list|drop traffic. When the node advertises transfersProgress,
+the shard watches the writer's background upload until bytes_done reaches the
+total and the second device's sync download until chunks_done rises;
+otherwise it requires no progress lines and prints a skip note;
 `--shard=pin` covers pin/unpin on two devices with
 `LASTDB_FILE_CHUNKS=1` on the writer: a pinned folder works offline, an
 unpinned never-opened small file fails offline, and a file added after pin
@@ -361,6 +364,14 @@ def compile_sources():
             "the large shard must restart with LASTDB_FILE_CHUNKS and assert no blob/put traffic")
     require("SIGKILL" in proof and "interrupted upload" in proof and "interrupted download" in proof,
             "the large shard must interrupt and retry a 100 MiB upload and download")
+    require("transfersProgress" in proof and "transfer progress skipped" in proof
+            and "bytes_done" in proof and "chunks_done" in proof
+            and "transfer progress needs a newer LastDB" in proof,
+            "the large shard must check background transfer progress or print a skip note")
+    require("transfers" in (ROOT / "src" / "cli.py").read_text(encoding="utf-8"),
+            "the CLI must list a transfers command")
+    require("--wait" in (ROOT / "src" / "cli.py").read_text(encoding="utf-8"),
+            "file add must offer --wait for upload progress")
     require("prove_pin_offline" in proof
             and "pin offline proof passed" in proof
             and "_stop_session_relay" in proof,
@@ -385,7 +396,7 @@ def compile_sources():
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
     for noun in ("check", "setting", "drive", "action", "folder", "activity", "file",
-                 "version", "trash", "pin", "unpin", "pinned", "share", "team", "usage"):
+                 "version", "trash", "pin", "unpin", "pinned", "transfers", "share", "team", "usage"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
     for noun in ("setting", "drive", "action", "folder", "activity", "file",
                  "version", "trash", "share", "team"):
@@ -395,6 +406,11 @@ def compile_sources():
         if noun == "file":
             require("open" in help_text, "lastdrive file --help does not list open")
             require("move" in help_text, "lastdrive file --help does not list move")
+            add_help = run(
+                [sys.executable, "-B", str(ROOT / "src" / "lastdrive"),
+                 "file", "add", "--help"],
+                timeout=15).stdout
+            require("--wait" in add_help, "file add help must list --wait")
         if noun == "share":
             require("create" in help_text, "lastdrive share --help does not list create")
             require("grant" in help_text, "lastdrive share --help does not list grant")
@@ -1195,6 +1211,107 @@ def _large_process_env(binary):
     return current
 
 
+def _app_socket(home, binary):
+    """App socket path from `lastdb status --json` for one node home."""
+    result = subprocess.run(
+        [binary, "--data-dir", str(Path(home).resolve()), "status", "--json"],
+        capture_output=True, text=True, timeout=30)
+    require(result.returncode == 0, "lastdb status --json failed while finding the app socket")
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("lastdb status --json did not print an object") from error
+    sock = payload.get("app_socket") if isinstance(payload, dict) else None
+    require(isinstance(sock, str) and sock, "lastdb status --json did not name the app socket")
+    path = Path(sock)
+    require(path.exists(), "the node app socket from lastdb status is not present")
+    return path
+
+
+def _progress_client(home, binary):
+    """App client for one node home."""
+    from lastdb_app_python import connect
+    sock = _app_socket(home, binary)
+    client = connect(socket_path=str(sock), app_id="lastdrive", timeout=10)
+    client.check_version()
+    return client
+
+
+def _progress_advertised(home, binary):
+    client = _progress_client(home, binary)
+    reply = client.call("appFeatures")
+    operations = reply.get("operations") if isinstance(reply, dict) else None
+    return isinstance(operations, list) and "transfersProgress" in operations
+
+
+def _transfer_row(client, sha):
+    reply = client.call("transfersProgress", {"sha": sha})
+    rows = reply.get("transfers") if isinstance(reply, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if isinstance(row, dict) and row.get("sha") == sha:
+            return row
+    return None
+
+
+def _bytes_rose(samples):
+    lowest = None
+    for value in samples:
+        if lowest is None or value < lowest:
+            lowest = value
+        elif value > lowest:
+            return True
+    return False
+
+
+def _has_progress_line(text):
+    for line in (text or "").splitlines():
+        if line.startswith("uploading ") or line.startswith("downloading "):
+            return True
+    return False
+
+
+def _run_capture(argv, env, *, timeout):
+    """Run one command, capture stdout/stderr, and fail on a nonzero exit."""
+    print("+ " + " ".join(shlex.quote(part) for part in argv), flush=True)
+    try:
+        proc = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=ROOT, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise ProofError(f"command exceeded {timeout}s: {argv[0]}") from error
+    if proc.returncode != 0:
+        show(proc.stdout)
+        show(proc.stderr)
+        raise ProofError(f"command failed ({proc.returncode}): {argv[0]}")
+    show(proc.stdout)
+    return proc.stdout, proc.stderr
+
+
+def _sample_transfer_field(home, binary, sha, field, samples, totals, stop):
+    """Record one transfer field until stop is set."""
+    client = _progress_client(home, binary)
+    while not stop.is_set():
+        try:
+            row = _transfer_row(client, sha)
+        except Exception:
+            row = None
+        if not isinstance(row, dict):
+            continue
+        value = row.get(field)
+        if isinstance(value, int) and not isinstance(value, bool):
+            if not samples or value != samples[-1]:
+                samples.append(value)
+        if totals is None:
+            continue
+        total_key = "bytes_total" if field == "bytes_done" else "chunks_total"
+        total = row.get(total_key)
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            if not totals or total != totals[-1]:
+                totals.append(total)
+
+
 def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
                      binary, daemon, relay, work):
     """100 MiB add/get with interrupt-and-retry, on a chunking writer.
@@ -1250,9 +1367,36 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
             "interrupted upload still listed the 100 MiB file")
     print("interrupted upload left the 100 MiB file unlisted", flush=True)
 
-    added = lastdb_env(add_argv[1:], timeout=180)
+    upload_home = Path(owner_home)
+    upload_advertised = _progress_advertised(upload_home, binary)
+    download_home = Path(work) / "b"
+    download_advertised = _progress_advertised(download_home, binary)
+    if upload_advertised != download_advertised:
+        raise ProofError("only one device advertised transfersProgress")
+    upload_samples = []
+    upload_totals = []
+    download_samples = []
+    progress_stop = threading.Event()
+    progress_threads = []
+    if upload_advertised:
+        # Start before the retry add returns. A later poll can miss the rise
+        # if the background upload or the second-device sync has already moved.
+        upload_thread = threading.Thread(
+            target=_sample_transfer_field,
+            args=(upload_home, binary, digest, "bytes_done", upload_samples,
+                  upload_totals, progress_stop),
+            daemon=True)
+        download_thread = threading.Thread(
+            target=_sample_transfer_field,
+            args=(download_home, binary, digest, "chunks_done", download_samples,
+                  None, progress_stop),
+            daemon=True)
+        upload_thread.start()
+        download_thread.start()
+        progress_threads.extend((upload_thread, download_thread))
+    added_out, added_err = _run_capture(add_argv, env, timeout=180)
     try:
-        created = json.loads(added.stdout)
+        created = json.loads(added_out)
     except ValueError as error:
         raise ProofError("file add of the 100 MiB file did not print JSON") from error
     item = created.get("file") if isinstance(created, dict) else None
@@ -1262,24 +1406,55 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
     file_id = item.get("id")
     require(isinstance(file_id, str) and file_id, "file add returned no file id")
     print(f"writer attached 100 MiB file {file_id} after retry", flush=True)
+    require(not _has_progress_line(added_err),
+            "file add printed progress lines without --wait")
+    try:
+        transfers_out, transfers_err = _run_capture(
+            [binary, "dev", "exec", "owner", "--", "lastdb", "app", "run",
+             "lastdrive", "lastdrive", "transfers"],
+            env, timeout=30)
+        if upload_advertised:
+            def upload_finished():
+                if (_bytes_rose(upload_samples) and upload_totals
+                        and max(upload_samples) >= max(upload_totals)):
+                    return True
+                return None
+            poll_until(time.monotonic() + 180, upload_finished,
+                       "upload bytes_done did not rise and reach bytes_total")
+            print("background upload bytes_done rose and reached the total", flush=True)
+        else:
+            require("transfer progress needs a newer LastDB" in (transfers_out or "")
+                    or "transfer progress needs a newer LastDB" in (transfers_err or ""),
+                    "transfers did not say progress needs a newer LastDB")
+            require(not _has_progress_line(transfers_out)
+                    and not _has_progress_line(transfers_err),
+                    "transfers printed progress lines without transfersProgress")
 
-    def second_lists_large():
-        try:
-            body = second(["file", "list", "--db", database], timeout=60)
-        except ProofError:
+        def second_lists_large():
+            try:
+                body = second(["file", "list", "--db", database], timeout=60)
+            except ProofError:
+                return None
+            if not isinstance(body, dict):
+                return None
+            for row in body.get("items") or []:
+                if isinstance(row, dict) and row.get("id") == file_id:
+                    return body
             return None
-        if not isinstance(body, dict):
-            return None
-        for row in body.get("items") or []:
-            if isinstance(row, dict) and row.get("id") == file_id:
-                return body
-        return None
 
-    poll_until(time.monotonic() + 120, second_lists_large,
-               "the second device did not list the 100 MiB file")
+        poll_until(time.monotonic() + 120, second_lists_large,
+                   "the second device did not list the 100 MiB file")
+        if download_advertised:
+            require(_bytes_rose(download_samples),
+                    "sync download chunks_done did not rise on the second device")
+            print("sync download chunks_done rose on the second device", flush=True)
+    finally:
+        progress_stop.set()
+        for thread in progress_threads:
+            thread.join(timeout=5)
     print("second device listed the 100 MiB file", flush=True)
 
-    second_home = Path(work) / "b"
+    second_home = download_home
     out = folder / "out-large-100m.bin"
     if out.exists():
         out.unlink()
@@ -1332,9 +1507,16 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
         daemon, binary, second_home, relay, Path(work) / "device-b.log")
     print("second device restarted after the interrupted download", flush=True)
 
-    got = second([
-        "file", "get", file_id, "--db", database, "--out", str(out),
-    ], timeout=180)
+    got_argv = [
+        binary, "--data-dir", str(second_home), "app", "run", "lastdrive", "lastdrive",
+        "--json", "file", "get", file_id, "--db", database, "--out", str(out),
+    ]
+    got_out, got_err = _run_capture(
+        got_argv, device_env(second_home, relay), timeout=180)
+    try:
+        got = json.loads(got_out)
+    except ValueError as error:
+        raise ProofError("file get of the 100 MiB file did not print JSON") from error
     require(isinstance(got, dict), "file get of the 100 MiB file returned no object")
     size, got_digest = _file_digest(out)
     require(size == LARGE_BYTES and got_digest == digest == got.get("sha256"),
@@ -1342,6 +1524,14 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
     require(got.get("size") == LARGE_BYTES, "file get reported the wrong size")
     print("second device downloaded the 100 MiB file with a matching hash after retry",
           flush=True)
+    require("100%" not in (got_err or "") and " done" not in (got_err or ""),
+            "file get printed transfer completion before the call returned")
+    if not download_advertised:
+        require(not _has_progress_line(got_err),
+                "file get printed progress lines without transfersProgress")
+    if not upload_advertised and not download_advertised:
+        print("transfer progress skipped: this LastDB does not advertise transfersProgress",
+              flush=True)
 
     after = _route_counts(relay_log)
     for route in _RETIRED_BLOB_ROUTES:

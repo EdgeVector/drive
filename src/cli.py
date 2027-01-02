@@ -68,6 +68,9 @@ def parser():
     file_add.add_argument("--path", required=True, help="Local file to add")
     file_add.add_argument("--parent", help="Parent folder id. Omit for the drive root")
     file_add.add_argument("--name", help="Name in the drive. Default: the local basename")
+    file_add.add_argument(
+        "--wait", action="store_true",
+        help="After the local write, follow upload progress on stderr until it finishes")
     file_get = file_cmd.add_parser("get", parents=[shared], help="Copy a file's current version out")
     file_get.add_argument("file_id", help="File id")
     file_get.add_argument("--db", required=True, help="Drive database name or id")
@@ -141,6 +144,10 @@ def parser():
         "pinned", parents=[shared],
         help="List folders pinned on this device")
     pinned_cmd.add_argument("--db", help="Limit the list to one drive database")
+
+    nouns.add_parser(
+        "transfers", parents=[shared],
+        help="Show active file uploads and downloads when LastDB advertises transfer progress")
 
     share = nouns.add_parser("share", help="Shared folders through People").add_subparsers(
         dest="verb", required=True, metavar="VERB")

@@ -43,6 +43,7 @@ from pathlib import Path
 from drive import FILE_SCHEMA, _stamp_text, action_id, latest_action_id, prepare_action, require_name
 from errors import AppError
 from thumbnail import THUMB_LIMIT, make_thumbnail
+from transfer_progress import wait_transfer, watch_transfer
 from tree import _visible, list_actions, load_tree, shown_parent
 
 
@@ -479,7 +480,7 @@ def _next_contents_id(client, database, drive, item=None):
     return action_id(latest)
 
 
-def add_file(client, database, *, path, parent_id="", name=None):
+def add_file(client, database, *, path, parent_id="", name=None, wait=False):
     database, drive, items, _activity, _actions = load_tree(client, database)
     _require_attach(client, database)
     source = Path(path)
@@ -505,6 +506,9 @@ def add_file(client, database, *, path, parent_id="", name=None):
     stored = _commit_version(
         client, database, item=item, version=version, prepared=prepared,
         action_mutation=action_mutation)
+    if wait:
+        # The write returns once the record is local; --wait follows the upload.
+        wait_transfer(client, stored["sha256"], stored_name, "up")
     return {
         "database": database,
         "drive": drive,
@@ -863,8 +867,10 @@ def _version_record(client, database, drive, item_id, version_id=None, *, file=F
     storage_id = chosen.get("storage_id") or item_id
     if not file:
         return chosen["version_id"], chosen["row"], storage_id
-    row = client.read_key(
-        database, FILE_SCHEMA_NAME, storage_id, chosen["version_id"], file=True)
+    name = node.get("name") if isinstance(node, dict) else item_id
+    with watch_transfer(client, chosen.get("sha256"), name, "down"):
+        row = client.read_key(
+            database, FILE_SCHEMA_NAME, storage_id, chosen["version_id"], file=True)
     if row is None:
         raise AppError("no version at that id")
     return chosen["version_id"], row, storage_id

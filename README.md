@@ -56,6 +56,10 @@ list` lists published versions, and `lastdrive version get` opens one.
 `lastdrive folder list` shows those thumbnails without downloading the full
 files. `lastdrive file get` downloads the current version from the path LastDB
 placed, checks size and SHA-256, and copies without loading the whole file.
+When the node advertises transfer progress, `lastdrive transfers` lists active
+uploads and downloads, `file add --wait` follows the background upload on
+stderr, and `file get` or a pin download prints progress while a transfer row
+is active.
 `lastdrive file open` opens text, images, and PDFs after that same check: text
 is printed, and an image or PDF is written to `--out`. Other types are
 refused; use `file get`. A second device lists names before any file is
