@@ -100,6 +100,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -6686,6 +6687,38 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
     }
 
 
+OLD_LASTDRIVE = "5753033ad667cfd5e3b307c0619b6e4e29142eed"
+
+
+def _old_lastdrive_checkout(work):
+    """Extract LastDrive main at 5753033a. Fetch that commit when the checkout is shallow."""
+    present = subprocess.run(
+        ["git", "cat-file", "-e", OLD_LASTDRIVE + "^{commit}"],
+        cwd=ROOT, capture_output=True, text=True)
+    if present.returncode != 0:
+        fetched = subprocess.run(
+            ["git", "fetch", "--depth", "1", "origin", OLD_LASTDRIVE],
+            cwd=ROOT, capture_output=True, text=True, timeout=60)
+        require(fetched.returncode == 0,
+                "could not fetch LastDrive main at 5753033a: "
+                + " ".join((fetched.stderr or fetched.stdout or "").split()))
+    dest = Path(work) / "old-lastdrive"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    archive = subprocess.run(
+        ["git", "archive", OLD_LASTDRIVE],
+        cwd=ROOT, capture_output=True, timeout=30)
+    require(archive.returncode == 0, "could not archive LastDrive main at 5753033a")
+    extracted = subprocess.run(
+        ["tar", "-x", "-C", str(dest)], input=archive.stdout, capture_output=True, timeout=30)
+    require(extracted.returncode == 0, "could not extract LastDrive main at 5753033a")
+    manifest = json.loads((dest / "lastdb-app.json").read_text(encoding="utf-8"))
+    require(manifest.get("version") == "0.0.24",
+            "LastDrive at 5753033a is not version 0.0.24")
+    return dest
+
+
 def prove_compat(lastdb_env, database, *, binary, work, owner_chunks):
     """Chunking-off refusal, then LastDrive 0.0.24 on a drive that holds a chunked file.
 
@@ -6768,10 +6801,7 @@ def prove_compat(lastdb_env, database, *, binary, work, owner_chunks):
     require("409" not in line and "HTTP" not in line,
             "the needs-upgrade line still names an HTTP status")
 
-    old = ROOT / "ci" / "old-lastdrive"
-    require((old / "COMMIT").read_text(encoding="utf-8").strip()
-            == "5753033ad667cfd5e3b307c0619b6e4e29142eed",
-            "the vendored LastDrive is not main at 5753033a")
+    old = _old_lastdrive_checkout(work)
     lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",
                 "--from-checkout", str(old), "--accept-install"], timeout=120)
     listed = app_json(lastdb_env, ["file", "list", "--db", database])
