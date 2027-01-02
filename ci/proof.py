@@ -291,6 +291,9 @@ def compile_sources():
     require("e39d679199dc12f822be1ad23ed9f0c2b43b53fa" in link_fetch
             and "5.7.1" in link_fetch,
             "the link shard must pin People 5.7.1 until the registry lists it")
+    require(re.search(r"(?m)^\s+return 0\s*$", link_fetch) is not None
+            and re.search(r"(?m)^\s+exit 0\s*$", link_fetch) is None,
+            "the sourced link People fetch must return when the registry release is new enough")
     require("fetch_people_link.sh" in command,
             "gates_command must use People 5.7.1 on the link shard")
     require("scripts/registry-prepare.sh" in prepare,

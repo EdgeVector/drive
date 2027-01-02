@@ -24,7 +24,8 @@ raise SystemExit(0 if cur is not None and need is not None and cur >= need else 
 PY
 then
   echo "fetch_people_link: registry People ${current} is new enough"
-  exit 0
+  # Sourced by gates_command.sh. return lets the link proof continue.
+  return 0
 fi
 
 test -n "${RUNNER_TEMP:-}"
