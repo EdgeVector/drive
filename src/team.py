@@ -16,7 +16,7 @@ from roles import may_flags
 from setting import require_on, show_drive
 from share import (
     _already_started,
-    _personal_folder_link,
+    _visible_personal_folder_link,
     _personal_unchanged,
     link_folder_name,
 )
@@ -54,7 +54,7 @@ def _resolve_owned_org(name):
 
 
 def _place_team_link(client, personal_database, *, database, preferred_name):
-    existing = _personal_folder_link(client, personal_database, database)
+    existing = _visible_personal_folder_link(client, personal_database, database)
     if existing is not None:
         folder_id = existing["folder_id"]
         name = preferred_name

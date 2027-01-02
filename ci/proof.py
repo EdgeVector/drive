@@ -341,6 +341,9 @@ def compile_sources():
             "share accept must place a member FolderLink with the NAME (shared) rule")
     require("_schemas_ready" in share_src and "schema_names" in share_src,
             "share accept must wait for LastDrive schemas, not DriveAction records")
+    require("_visible_personal_folder_link" in share_src
+            and "_visible_personal_folder_link" in team_src,
+            "team open and share accept must require a visible FolderLink")
     require("create_team_drive" in team_src and "open_team_drive" in team_src
             and "list_team_drives" in team_src,
             "team create/open/list must be implemented")

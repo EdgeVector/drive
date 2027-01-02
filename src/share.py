@@ -51,6 +51,7 @@ from trash import (
     _revision,
     _version_key,
     list_trash,
+    restore_item,
 )
 from tree import (
     _visible,
@@ -228,6 +229,35 @@ def _personal_folder_link(client, personal_database, shared_database, link_folde
         link = folder_link(client, personal_database, folder_id)
         if link is not None and link.get("database_id") == shared_database:
             return link
+    return None
+
+
+def _visible_personal_folder_link(client, personal_database, shared_database):
+    """Return a visible personal FolderLink, restoring a trashed link folder.
+
+    A published but hidden link is not treated as placed. If the link folder
+    itself is in trash, restore it. If it is still hidden after that, return
+    nothing so a new visible root link can be written.
+    """
+    existing = _personal_folder_link(client, personal_database, shared_database)
+    if existing is None:
+        return None
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    folder_id = existing["folder_id"]
+    node = items.get(folder_id)
+    if isinstance(node, dict) and _visible(items, node):
+        return existing
+    if isinstance(node, dict) and node.get("trashed"):
+        restore_item(client, personal_database, item_id=folder_id)
+        existing = _personal_folder_link(client, personal_database, shared_database)
+        if existing is None:
+            return None
+        personal_database, _drive, items, _activity, _actions = load_tree(
+            client, personal_database)
+        node = items.get(existing["folder_id"])
+        if isinstance(node, dict) and _visible(items, node):
+            return existing
     return None
 
 
@@ -1290,7 +1320,7 @@ def _ensure_accept_folder_link(client, database, *, preferred_name, kind=None):
     """Place a personal-root FolderLink for a joined shared folder or team drive."""
     personal = show_drive(client)
     personal_database = personal["database"]
-    existing = _personal_folder_link(client, personal_database, database)
+    existing = _visible_personal_folder_link(client, personal_database, database)
     if existing is not None:
         name = preferred_name
         listed = list_folder(client, personal_database)
