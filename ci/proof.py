@@ -56,7 +56,7 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run seven shards in parallel, each with its own local relay:
+Product gates run eight shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
@@ -67,7 +67,11 @@ covers share remove with a short proof-only grant length, still-readable
 before the grant end, refused after it, and the FolderLink end-date error;
 `--shard=link` covers an owner Deliver link, an accountless reader who
 accepts, lists, and downloads, a refused write, the owner's replacement
-visible to the reader, and `share link-end` reporting the end.
+visible to the reader, and `share link-end` reporting the end;
+`--shard=m2` is the short cross-feature story: an owner, a writer, a
+submitter, a reader, and a link reader on one local relay, a shared folder
+plus a team drive, roles allowed and refused, one move across databases, a
+read-only link, and share remove ending access.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -245,8 +249,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 7,
-            "product-gates must pin seven EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 8,
+            "product-gates must pin eight EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -258,7 +262,8 @@ def compile_sources():
             and "lastdrive-roles-required" in gates
             and "lastdrive-team-required" in gates
             and "lastdrive-remove-required" in gates
-            and "lastdrive-link-required" in gates,
+            and "lastdrive-link-required" in gates
+            and "lastdrive-m2-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
@@ -266,8 +271,9 @@ def compile_sources():
             and "bash ci/gates_command.sh roles" in gates
             and "bash ci/gates_command.sh team" in gates
             and "bash ci/gates_command.sh remove" in gates
-            and "bash ci/gates_command.sh link" in gates,
-            "product-gates must run all seven proof shards")
+            and "bash ci/gates_command.sh link" in gates
+            and "bash ci/gates_command.sh m2" in gates,
+            "product-gates must run all eight proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -313,8 +319,12 @@ def compile_sources():
             "gates_command must fail unless the shard printed its pass line")
     require("nightly link shard must use registry People 5.7.1" in command,
             "gates_command must keep the nightly link shard on registry People 5.7.1")
-    require("m1|share|move|roles|team|remove|link" in command,
-            "gates_command must accept the seven proof shard names")
+    require("m1|share|move|roles|team|remove|link|m2" in command,
+            "gates_command must accept the eight proof shard names")
+    require('"$shard" = m2' in command or "link|m2" in command or "m2|link" in command,
+            "gates_command must use People 5.7.1 on the m2 shard")
+    require("LASTDRIVE_PROOF_GRANT_LENGTH" in command,
+            "gates_command must keep the proof-only short grant length")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -4154,7 +4164,8 @@ _ROLE_MAY = {
 }
 
 
-def _prepare_role_person(binary, daemon, relay, people_checkout, roles_root, role, label, holder):
+def _prepare_role_person(binary, daemon, relay, people_checkout, roles_root, role, label, holder,
+                       key=None):
     home = roles_root / label.lower()
     apps = roles_root / (label.lower() + "-apps")
     _init_person_home(binary, home)
@@ -4164,7 +4175,7 @@ def _prepare_role_person(binary, daemon, relay, people_checkout, roles_root, rol
         "home": home, "apps": apps, "proc": proc, "log": log, "label": label, "role": role,
     }
     with holder["lock"]:
-        holder["people"][role] = row
+        holder["people"][key or role] = row
     _person_run(
         binary, home, relay, apps,
         ["app", "install", "--from-checkout", str(people_checkout), "--accept-install"],
@@ -5337,6 +5348,464 @@ def prove_team_drive(lastdb_env, personal_database, *, binary, daemon, relay,
         _stop_role_people(prepared)
 
 
+# M2-9 short story. Person homes are keyed by label because the reader and
+# the link reader both use the read role. The reader grant uses the same
+# proof-only short length as the remove shard, and only around that grant.
+_M2_PEOPLE = (
+    ("write", "Writer"),
+    ("submit", "Submitter"),
+    ("read", "Reader"),
+    ("read", "LinkReader"),
+)
+
+
+def _start_m2_people_prep(binary, daemon, relay, people_checkout, work):
+    """Install the four story people while the owner creates the shared folder."""
+    m2_root = Path(work) / "m2"
+    m2_root.mkdir(parents=True, exist_ok=True)
+    holder = {"people": {}, "error": None, "lock": threading.Lock(), "thread": None, "stop": False}
+
+    def worker():
+        try:
+            for role, label in _M2_PEOPLE:
+                if holder.get("stop"):
+                    return
+                _prepare_role_person(
+                    binary, daemon, relay, people_checkout, m2_root, role, label, holder,
+                    key=label)
+            print("m2 writer, submitter, reader, and link reader are ready on the local relay",
+                  flush=True)
+        except Exception as error:  # noqa: BLE001 - proof thread boundary
+            holder["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    holder["thread"] = thread
+    thread.start()
+    print("preparing m2 people on the local relay", flush=True)
+    return holder
+
+
+def _await_m2_people_prep(holder):
+    thread = holder.get("thread")
+    if thread is not None:
+        thread.join()
+    if holder.get("error") is not None:
+        raise holder["error"]
+    people = holder.get("people") or {}
+    require(set(people) == {label for _role, label in _M2_PEOPLE},
+            "m2 person setup did not finish for Writer, Submitter, Reader, and LinkReader")
+    for _role, label in _M2_PEOPLE:
+        row = people[label]
+        require(isinstance(row.get("key"), str) and len(row["key"]) == 64,
+                f"{label} was not ready before the m2 grants")
+    return people
+
+
+def _m2_add_contact(lastdb_env, label, key, contact):
+    saved = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run", "people", "people",
+        "--json", "person", "add", label, "--node-key", key,
+        "--contact", str(contact),
+    ], timeout=60)
+    try:
+        body = json.loads(saved.stdout)
+    except ValueError as error:
+        raise ProofError(f"person add for {label} did not print JSON") from error
+    require(body.get("name") == label and body.get("nodeKey") == key,
+            f"owner did not save contact {label}")
+
+
+def _m2_wait_role(binary, home, relay, apps, database, role, label):
+    needed = _ROLE_MAY[role]
+
+    def ready():
+        body = _person_json(
+            binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+        rows = body.get("databases") if isinstance(body, dict) else None
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict) or row.get("id") != database:
+                continue
+            may = row.get("may") if isinstance(row.get("may"), dict) else {}
+            if row.get("role") == role and all(may.get(flag) is True for flag in needed):
+                return row
+        return None
+
+    poll_until(time.monotonic() + 60, ready,
+               f"{label} did not receive the {role} role")
+
+
+def prove_m2_story(lastdb_env, personal_database, *, binary, daemon, relay,
+                   owner_home, people_checkout, work, prepared=None):
+    """M2-9: one short story across sharing, roles, move, link, team, and removal."""
+    import hashlib
+
+    manifest = json.loads((Path(people_checkout) / "lastdb-app.json").read_text(encoding="utf-8"))
+    version = manifest.get("version") or ""
+    parts = version.split(".")
+    require(len(parts) >= 3 and tuple(int(part) for part in parts[:3]) >= (5, 7, 1),
+            "the m2 shard needs People 5.7.1 or newer")
+
+    m2_root = Path(work) / "m2"
+    m2_root.mkdir(parents=True, exist_ok=True)
+    note = m2_root / "story-note.txt"
+    note.write_bytes(b"m2-story-v1\n")
+    note_digest = hashlib.sha256(note.read_bytes()).hexdigest()
+    writer_note = m2_root / "writer-note.txt"
+    writer_note.write_bytes(b"m2-writer-v1\n")
+    writer_digest = hashlib.sha256(writer_note.read_bytes()).hexdigest()
+    carried = m2_root / "carry.txt"
+    carried.write_bytes(b"m2-carry-v1\n")
+    carry_digest = hashlib.sha256(carried.read_bytes()).hexdigest()
+    team_note = m2_root / "team-note.txt"
+    team_note.write_bytes(b"m2-team-v1\n")
+    team_digest = hashlib.sha256(team_note.read_bytes()).hexdigest()
+
+    if prepared is None:
+        prepared = _start_m2_people_prep(
+            binary, daemon, relay, people_checkout, work)
+
+    created = app_json(lastdb_env, ["share", "create", "--name", "StoryBox"])
+    shared_id = created.get("database")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create for StoryBox did not return a shared database id")
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--path", str(note), "--name", "story-note.txt",
+    ])
+    note_id = ((added.get("file") or {}).get("id"))
+    require(isinstance(note_id, str) and note_id
+            and (added.get("file") or {}).get("sha256") == note_digest,
+            "owner did not add story-note.txt to StoryBox")
+
+    team = app_json(lastdb_env, ["team", "create", "--name", "StoryTeam"])
+    team_id = team.get("database")
+    require(isinstance(team_id, str) and len(team_id) == 64,
+            "team create did not return a team database id")
+    opened = app_json(lastdb_env, ["team", "open", "--name", "StoryTeam"])
+    require(opened.get("database") == team_id,
+            "team open did not name the StoryTeam database")
+    listed_teams = app_json(lastdb_env, ["team", "list"])
+    require(any(isinstance(row, dict) and row.get("database_id") == team_id
+                for row in (listed_teams.get("items") or [])),
+            "team list did not include StoryTeam")
+
+    carried_add = app_json(lastdb_env, [
+        "file", "add", "--db", personal_database, "--path", str(carried),
+        "--name", "carry.txt",
+    ])
+    carry_id = ((carried_add.get("file") or {}).get("id"))
+    require(isinstance(carry_id, str) and carry_id,
+            "owner did not add carry.txt to the personal drive")
+    moved = app_json(lastdb_env, [
+        "file", "move", carry_id, "--db", personal_database, "--to-db", shared_id,
+    ])
+    require(moved.get("dest_database") == shared_id
+            and (moved.get("file") or {}).get("id") == carry_id,
+            "file move did not place carry.txt in StoryBox")
+    print("owner created StoryBox and StoryTeam, and moved carry.txt across databases",
+          flush=True)
+
+    owner_key = app_json(lastdb_env, ["check"]).get("signer")
+    require(isinstance(owner_key, str) and len(owner_key) == 64,
+            "lastdrive check did not return the owner node key")
+
+    try:
+        people = _await_m2_people_prep(prepared)
+        writer = people["Writer"]
+        submitter = people["Submitter"]
+        reader = people["Reader"]
+        link_reader = people["LinkReader"]
+        require(not (Path(link_reader["home"]) / "cloud-credentials.json").exists(),
+                "the link reader must have no LastDB Cloud account")
+
+        for label, role, person in (
+                ("Writer", "write", writer),
+                ("Submitter", "submit", submitter)):
+            _m2_add_contact(lastdb_env, label, person["key"], person["contact"])
+            consent = m2_root / (label.lower() + ".consent")
+            granted = app_json(lastdb_env, [
+                "share", "grant", "StoryBox", "--person", label, "--role", role,
+                "--out", str(consent),
+            ])
+            require(granted.get("database") == shared_id and granted.get("role") == role,
+                    f"share grant did not give {label} the {role} role")
+            accepted = _person_app(
+                binary, person["home"], relay, person["apps"],
+                ["share", "accept", str(consent), "--from", owner_key, "--name", "StoryBox"])
+            require(accepted.get("database") == shared_id,
+                    f"{label} share accept did not join StoryBox")
+            _m2_wait_role(
+                binary, person["home"], relay, person["apps"], shared_id, role, label)
+            print(f"{label} accepted the {role} grant on StoryBox", flush=True)
+
+        roster = app_json(lastdb_env, ["share", "members", "StoryBox"])
+        roles_by_person = {
+            row.get("person"): row.get("role")
+            for row in roster.get("members") or [] if isinstance(row, dict)
+        }
+        require(roles_by_person.get("Writer") == "write"
+                and roles_by_person.get("Submitter") == "submit",
+                "share members did not list Writer and Submitter")
+
+        written = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(writer_note),
+             "--name", "writer-note.txt"])
+        writer_id = ((written.get("file") or {}).get("id"))
+        require(isinstance(writer_id, str)
+                and (written.get("file") or {}).get("sha256") == writer_digest,
+                "Writer did not add writer-note.txt")
+        owner_writer = m2_root / "owner-writer.txt"
+
+        def owner_sees_writer():
+            try:
+                body = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+            except ProofError:
+                return None
+            if not any(isinstance(row, dict) and row.get("id") == writer_id
+                       for row in (body.get("items") or [])):
+                return None
+            try:
+                got = app_json(lastdb_env, [
+                    "file", "get", writer_id, "--db", shared_id, "--out", str(owner_writer),
+                ])
+            except ProofError:
+                return None
+            if owner_writer.read_bytes() == writer_note.read_bytes() and (
+                    got.get("sha256") == writer_digest):
+                return got
+            return None
+
+        poll_until(time.monotonic() + 60, owner_sees_writer,
+                   "the owner did not see Writer's file with a matching hash")
+        refused_submit = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(note), "--name", "submit-nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_submit.stderr or ""),
+                "Submitter add did not ask for a write role")
+        print("Writer attached a file; Submitter attach was refused", flush=True)
+
+        team_consent = m2_root / "writer-team.consent"
+        team_grant = app_json(lastdb_env, [
+            "share", "grant", "StoryTeam", "--person", "Writer", "--role", "write",
+            "--out", str(team_consent),
+        ])
+        require(team_grant.get("database") == team_id and team_grant.get("role") == "write",
+                "share grant did not give Writer the write role on StoryTeam")
+        team_accept = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["share", "accept", str(team_consent), "--from", owner_key, "--name", "StoryTeam"])
+        require(team_accept.get("database") == team_id,
+                "Writer share accept did not join StoryTeam")
+        _m2_wait_role(
+            binary, writer["home"], relay, writer["apps"], team_id, "write", "Writer")
+        team_written = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "add", "--db", team_id, "--path", str(team_note),
+             "--name", "team-note.txt"])
+        team_file = ((team_written.get("file") or {}).get("id"))
+        require(isinstance(team_file, str)
+                and (team_written.get("file") or {}).get("sha256") == team_digest,
+                "Writer did not add team-note.txt to StoryTeam")
+        owner_team = m2_root / "owner-team.txt"
+
+        def owner_sees_team():
+            try:
+                got = app_json(lastdb_env, [
+                    "file", "get", team_file, "--db", team_id, "--out", str(owner_team),
+                ])
+            except ProofError:
+                return None
+            if owner_team.read_bytes() == team_note.read_bytes() and (
+                    got.get("sha256") == team_digest):
+                return got
+            return None
+
+        poll_until(time.monotonic() + 60, owner_sees_team,
+                   "the owner did not list Writer's StoryTeam file with a matching hash")
+        print("Writer added a file on StoryTeam; owner hash matched", flush=True)
+
+        link_consent = m2_root / "storybox.consent"
+        linked = app_json(lastdb_env, [
+            "share", "link", "StoryBox", "--out", str(link_consent),
+        ])
+        require(linked.get("database") == shared_id and linked.get("public_read") is True,
+                "share link did not grant public read on StoryBox")
+        link_roster = app_json(lastdb_env, ["share", "members", "StoryBox"])
+        require(any(isinstance(row, dict) and row.get("role") == "read" and (
+            row.get("public_read") is True or row.get("person") == "any"
+            or row.get("node_key") == "any")
+                    for row in (link_roster.get("members") or [])),
+                "share members did not show the public read entry")
+        link_accept = _person_app(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            ["share", "accept", str(link_consent), "--from", owner_key, "--name", "StoryBox"])
+        require(link_accept.get("database") == shared_id,
+                "LinkReader share accept did not join StoryBox")
+        _m2_wait_role(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            shared_id, "read", "LinkReader")
+
+        def link_lists_note():
+            try:
+                body = _person_app(
+                    binary, link_reader["home"], relay, link_reader["apps"],
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == note_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        poll_until(time.monotonic() + 60, link_lists_note,
+                   "LinkReader did not list story-note.txt")
+        link_out = m2_root / "link-out.txt"
+        link_got = _person_app(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            ["file", "get", note_id, "--db", shared_id, "--out", str(link_out)])
+        require(link_out.read_bytes() == note.read_bytes()
+                and link_got.get("sha256") == note_digest,
+                "LinkReader download did not match the owner file")
+        refused_link = _person_app(
+            binary, link_reader["home"], relay, link_reader["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(note), "--name", "link-nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_link.stderr or ""),
+                "LinkReader add did not ask for a write role")
+        ended_link = app_json(lastdb_env, ["share", "link-end", "StoryBox"])
+        require(ended_link.get("renewal_stopped") is True
+                and isinstance(ended_link.get("message"), str)
+                and "access ends at" in ended_link["message"]
+                and "renewal has stopped" in ended_link["message"],
+                "share link-end must name the end and stopped renewal")
+        print("LinkReader listed and downloaded StoryBox; write refused; link-end reported",
+              flush=True)
+
+        # Reader grant stays short so removal can end during this shard.
+        previous_length = os.environ.get("LASTDRIVE_PROOF_GRANT_LENGTH")
+        _m2_add_contact(lastdb_env, "Reader", reader["key"], reader["contact"])
+        os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = _REMOVE_PROOF_GRANT_LENGTH
+        proof_length_file = Path(owner_home) / "lastdrive-proof-grant-length"
+        proof_length_file.write_text(_REMOVE_PROOF_GRANT_LENGTH + "\n", encoding="utf-8")
+        reader_consent = m2_root / "reader.consent"
+        try:
+            reader_grant = app_json(lastdb_env, [
+                "share", "grant", "StoryBox", "--person", "Reader", "--role", "read",
+                "--out", str(reader_consent),
+            ])
+        finally:
+            try:
+                proof_length_file.unlink()
+            except OSError:
+                pass
+            if previous_length is None:
+                os.environ.pop("LASTDRIVE_PROOF_GRANT_LENGTH", None)
+            else:
+                os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = previous_length
+        require(reader_grant.get("database") == shared_id
+                and reader_grant.get("role") == "read",
+                "share grant did not give Reader the read role")
+        reader_until = None
+        for row in app_json(lastdb_env, ["share", "members", "StoryBox"]).get("members") or []:
+            if isinstance(row, dict) and (
+                    row.get("person") == "Reader" or row.get("node_key") == reader["key"]):
+                reader_until = row.get("access_until_ms")
+                break
+        require(type(reader_until) is int,
+                "share members did not report access_until_ms for the proof grant")
+        remaining_ms = reader_until - int(time.time() * 1000)
+        require(0 < remaining_ms <= 60_000,
+                "proof grant length did not stay at or under 60s")
+        reader_accept = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["share", "accept", str(reader_consent), "--from", owner_key, "--name", "StoryBox"])
+        require(reader_accept.get("database") == shared_id,
+                "Reader share accept did not join StoryBox")
+        _m2_wait_role(
+            binary, reader["home"], relay, reader["apps"], shared_id, "read", "Reader")
+
+        def reader_lists():
+            try:
+                body = _person_app(
+                    binary, reader["home"], relay, reader["apps"],
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            ids = {row.get("id") for row in body.get("items") or [] if isinstance(row, dict)}
+            if note_id in ids and carry_id in ids:
+                return body
+            return None
+
+        poll_until(time.monotonic() + 60, reader_lists,
+                   "Reader did not list story-note.txt and the moved carry.txt")
+        reader_note = m2_root / "reader-note.txt"
+        reader_carry = m2_root / "reader-carry.txt"
+        note_got = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "get", note_id, "--db", shared_id, "--out", str(reader_note)])
+        carry_got = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "get", carry_id, "--db", shared_id, "--out", str(reader_carry)])
+        require(reader_note.read_bytes() == note.read_bytes()
+                and note_got.get("sha256") == note_digest,
+                "Reader download of story-note.txt did not match")
+        require(reader_carry.read_bytes() == carried.read_bytes()
+                and carry_got.get("sha256") == carry_digest,
+                "Reader download of the moved file did not match")
+        refused_reader = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(note), "--name", "reader-nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_reader.stderr or ""),
+                "Reader add did not ask for a write role")
+        print("Reader listed, downloaded the moved file, and attach was refused", flush=True)
+
+        removed = app_json(lastdb_env, [
+            "share", "remove", "StoryBox", "--person", "Reader",
+        ])
+        until_ms = removed.get("access_until_ms")
+        until_date = removed.get("access_until")
+        require(removed.get("renewal_stopped") is True
+                and type(until_ms) is int
+                and isinstance(until_date, str) and len(until_date) == 10
+                and isinstance(removed.get("message"), str)
+                and "access ends at" in removed["message"]
+                and "renewal has stopped" in removed["message"],
+                "share remove must name the end and stopped renewal")
+        expected = f"access to StoryBox ended on {until_date}"
+
+        def refused_after_end():
+            # Each probe waits on the node. The short proof grant period ends
+            # while those node calls run.
+            if int(time.time() * 1000) < until_ms:
+                _person_json(
+                    binary, reader["home"], relay, reader["apps"],
+                    ["db", "list", "--json"], timeout=30)
+                return None
+            refused = _person_run(
+                binary, reader["home"], relay, reader["apps"],
+                ["app", "run", "lastdrive", "lastdrive", "--json",
+                 "folder", "list", "--db", shared_id],
+                timeout=30, expect=None)
+            if refused.returncode == 0:
+                return None
+            if expected in (refused.stderr or ""):
+                return refused.stderr
+            return None
+
+        wait_s = max(5.0, (until_ms / 1000.0) - time.time() + 45.0)
+        poll_until(time.monotonic() + wait_s, refused_after_end,
+                   "Reader was not refused after the grant end")
+        print("Reader access ended after share remove", flush=True)
+        print("m2 story: shared folder, team drive, roles, move, link, and removal",
+              flush=True)
+    finally:
+        _stop_role_people(prepared)
+
+
 def folder_tree(list_folder, database):
     def walk(current, parent):
         args = ["folder", "list", "--db", current]
@@ -5431,8 +5900,9 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link"):
-        raise ProofError("shard must be m1, share, move, roles, team, remove, link, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2"):
+        raise ProofError(
+            "shard must be m1, share, move, roles, team, remove, link, m2, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -5597,6 +6067,24 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 binary=binary, daemon=daemon, relay=relay,
                 owner_home=owner_home, people_checkout=people, work=work,
                 prepared=remove_prep)
+        elif exercise and shard == "m2":
+            # Own relay for the short M2 story. Four person homes install
+            # while the owner creates the shared folder and team drive.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            m2_prep = _start_m2_people_prep(
+                binary, daemon, relay, people, work)
+            prove_m2_story(
+                lastdb_env, database,
+                binary=binary, daemon=daemon, relay=relay,
+                owner_home=owner_home, people_checkout=people, work=work,
+                prepared=m2_prep)
         elif exercise and shard == "link":
             # Own relay for LinkBox Deliver links. One accountless reader home.
             turned = app_json(lastdb_env, ["setting", "on"])
@@ -5965,8 +6453,9 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link"):
-        raise ProofError("shard must be m1, share, move, roles, team, remove, link, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2"):
+        raise ProofError(
+            "shard must be m1, share, move, roles, team, remove, link, m2, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()

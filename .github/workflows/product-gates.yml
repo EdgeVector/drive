@@ -113,9 +113,22 @@ jobs:
       timeout-minutes: 7
       required-job-name: lastdrive-link-required
 
+  m2:
+    name: M2
+    permissions:
+      contents: read
+    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@fc6a0f1858d73d9c90bfb2f38333714629510855
+    with:
+      stable-refresh: ${{ (github.event_name == 'schedule' && contains(github.workflow_ref, '/.github/workflows/product-gates.yml@')) || (github.event_name == 'workflow_dispatch' && inputs.stable_refresh == true) }}
+      setup-command: bash ci/gates_prepare.sh
+      command: bash ci/gates_command.sh m2
+      python-version: "3.12"
+      timeout-minutes: 7
+      required-job-name: lastdrive-m2-required
+
   lastdb-gates-required:
     name: lastdrive-lastdb-gates-required
-    needs: [m1, share, move, roles, team, remove, link]
+    needs: [m1, share, move, roles, team, remove, link, m2]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -129,9 +142,10 @@ jobs:
           TEAM: ${{ needs.team.result }}
           REMOVE: ${{ needs.remove.result }}
           LINK: ${{ needs.link.result }}
+          M2: ${{ needs.m2.result }}
         run: |
           set -euo pipefail
-          echo "m1=$M1 share=$SHARE move=$MOVE roles=$ROLES team=$TEAM remove=$REMOVE link=$LINK"
+          echo "m1=$M1 share=$SHARE move=$MOVE roles=$ROLES team=$TEAM remove=$REMOVE link=$LINK m2=$M2"
           test "$M1" = success
           test "$SHARE" = success
           test "$MOVE" = success
@@ -139,3 +153,4 @@ jobs:
           test "$TEAM" = success
           test "$REMOVE" = success
           test "$LINK" = success
+          test "$M2" = success

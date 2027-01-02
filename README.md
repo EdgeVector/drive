@@ -91,6 +91,45 @@ move leaves the original in place. Existing personal folders stay unchanged.
 `lastdrive --help` lists the commands. The schemas are DriveAction, FileVersion
 and FolderLink.
 
+## M2: shared folders through People
+
+Share a folder, give people a role, move a file, open a team drive, hand out a
+read-only link, and end access. Run these after LastDrive is on. People must be
+installed. Read-only links need People 5.7.1 or newer.
+
+```sh
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share create --name SharedNotes
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share grant SharedNotes --person Writer --role write --out writer.consent
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share members SharedNotes
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share remove SharedNotes --person Writer
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share link SharedNotes --out shared.consent
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive share link-end SharedNotes
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive team create --name Studio
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive team open --name Studio
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive team list
+lastdb dev exec owner -- lastdb app run lastdrive lastdrive file move FILE_ID --db lastdrive --to-db SharedNotes
+```
+
+The member accepts a grant or a link with the same command, using the owner's
+node key:
+
+```sh
+lastdb app run lastdrive lastdrive share accept writer.consent --from OWNER_NODE_KEY
+```
+
+`share create` makes one shared folder and shows it in My Drive. `share grant`
+gives a saved contact read, submit, or write. Only write can attach files.
+`share accept` joins that folder and places a FolderLink in the member's My
+Drive. `share members` lists who has access, including the public read entry
+when a link is present. `share remove` stops renewing one person's grant;
+access ends at the current grant end, and files already downloaded stay on
+their device. `share link` writes a read-only Deliver consent for anyone who
+receives the file. `share link-end` stops renewing that public read and prints
+when access ends. `team create` makes an Org team drive and links it in My
+Drive. `team open` links an Org database this node already publishes.
+`team list` shows those team links. `file move` copies one file into another
+drive database, checks the hash, then removes the original from the source.
+
 ## Layout
 
 | Path | Purpose |
@@ -98,5 +137,5 @@ and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, prove the short M2 story across a shared folder, team drive, roles, move, link, and removal, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

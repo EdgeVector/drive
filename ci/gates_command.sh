@@ -5,14 +5,14 @@
 # create and share create --folder from live content (including retry).
 # move covers file move both ways. roles covers RolesBox grants. team covers
 # Org team drives. remove covers share remove / grant ending. link covers
-# Deliver public-read links. Each shard brings up its own local relay; share,
-# m1, and move also pair a second local device. Roles, team, remove, and link
-# do not pair a second device.
+# Deliver public-read links. m2 is the short cross-feature M2 story. Each
+# shard brings up its own local relay; share, m1, and move also pair a second
+# local device. Roles, team, remove, link, and m2 do not pair a second device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2>}"
 case "$shard" in
-  m1|share|move|roles|team|remove|link) ;;
+  m1|share|move|roles|team|remove|link|m2) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2
@@ -43,11 +43,11 @@ fi
 real_cargo="$(command -v cargo)"
 test -n "$real_cargo"
 
-# The link shard needs People 5.7.1 public-read grants. Next already lists
-# 5.7.1, so nightly keeps that registry release. Stable still lists 5.5.0, so
-# only the stable link shard pins the 5.7.1 source commit. Other shards keep
-# the registry People fetched by gates_prepare.
-if [ "$shard" = link ]; then
+# The link and m2 shards need People 5.7.1 public-read grants. Next already
+# lists 5.7.1, so nightly keeps that registry release. Stable still lists
+# 5.5.0, so only the stable link and m2 shards pin the 5.7.1 source commit.
+# Other shards keep the registry People fetched by gates_prepare.
+if [ "$shard" = link ] || [ "$shard" = m2 ]; then
   # shellcheck source=ci/fetch_people_link.sh
   source ci/fetch_people_link.sh
   test -n "${PEOPLE_SOURCE:-}"
@@ -73,7 +73,7 @@ if len(bits) >= 3:
 raise SystemExit(0 if ok else 1)
 PY
     test "$(basename "$PEOPLE_SOURCE")" = people-source
-    echo "gates_command: nightly link shard using registry People ${PEOPLE_VERSION} ${PEOPLE_SHA}"
+    echo "gates_command: nightly ${shard} shard using registry People ${PEOPLE_VERSION} ${PEOPLE_SHA}"
   fi
 fi
 
