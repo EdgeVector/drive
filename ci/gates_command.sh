@@ -9,15 +9,16 @@
 # covers a 100 MiB file with LASTDB_FILE_CHUNKS=1 on the writer only, including
 # interrupt-and-retry of add and get. pin covers keep-on-this-device offline
 # folders with LASTDB_FILE_CHUNKS=1 on the writer. usage covers storage use
-# with LASTDB_FILE_CHUNKS=1, including snapshot staging off and on. Each shard
-# brings up its own local relay; share, m1, move, large, and pin also pair a
-# second local device. Roles, team, remove, link, m2, and usage do not pair a
-# second device.
+# with LASTDB_FILE_CHUNKS=1, including snapshot staging off and on. compat
+# covers the chunking-off refusal and LastDrive 0.0.24 on a drive that holds
+# a chunked file. Each shard brings up its own local relay; share, m1, move,
+# large, and pin also pair a second local device. Roles, team, remove, link,
+# m2, usage, and compat do not pair a second device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2|large|pin|usage>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2|large|pin|usage|compat>}"
 case "$shard" in
-  m1|share|move|roles|team|remove|link|m2|large|pin|usage) ;;
+  m1|share|move|roles|team|remove|link|m2|large|pin|usage|compat) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2

@@ -4,8 +4,8 @@ import json
 import sys
 
 from cli import parser
-from client import Client
-from errors import AppError
+from client import Client, LastDBError
+from errors import AppError, needs_upgrade_message
 
 
 def emit(result, as_json, stream):
@@ -38,10 +38,34 @@ def main(argv=None):
     try:
         result = dispatch_args(args)
     except AppError as error:
-        print(f"lastdrive: {' '.join(str(error).split())}", file=sys.stderr)
+        print(f"lastdrive: {' '.join(_error_line(error, args).split())}", file=sys.stderr)
         return 1
     emit(result, args.json, sys.stdout)
     return 0
+
+
+def _error_line(error, args):
+    """Replace a needs_upgrade refusal with the folder line. Never print HTTP 409."""
+    if isinstance(error, LastDBError) and error.code == "needs_upgrade":
+        return needs_upgrade_message(_folder_label(args))
+    return str(error)
+
+
+def _folder_label(args):
+    selector = getattr(args, "db", None)
+    if not isinstance(selector, str) or not selector.strip():
+        return "This folder"
+    selector = selector.strip()
+    if len(selector) == 64 and all(char in "0123456789abcdef" for char in selector):
+        try:
+            row = Client().database_row(selector)
+        except AppError:
+            return "This folder"
+        name = row.get("name") if isinstance(row, dict) else None
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return "This folder"
+    return selector
 
 
 def dispatch_args(args):

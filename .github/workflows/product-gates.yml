@@ -168,9 +168,23 @@ jobs:
       timeout-minutes: 7
       required-job-name: lastdrive-usage-required
 
+  compat:
+    name: Compat
+    permissions:
+      contents: read
+    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@fc6a0f1858d73d9c90bfb2f38333714629510855
+    with:
+      stable-refresh: ${{ (github.event_name == 'schedule' && contains(github.workflow_ref, '/.github/workflows/product-gates.yml@')) || (github.event_name == 'workflow_dispatch' && inputs.stable_refresh == true) }}
+      setup-command: bash ci/gates_prepare.sh
+      command: bash ci/gates_command.sh compat
+      python-version: "3.12"
+      # Chunking-off refusal and LastDrive 0.0.24 on a chunked file, macos-15.
+      timeout-minutes: 7
+      required-job-name: lastdrive-compat-required
+
   lastdb-gates-required:
     name: lastdrive-lastdb-gates-required
-    needs: [m1, share, move, roles, team, remove, link, m2, large, pin, usage]
+    needs: [m1, share, move, roles, team, remove, link, m2, large, pin, usage, compat]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -188,9 +202,10 @@ jobs:
           LARGE: ${{ needs.large.result }}
           PIN: ${{ needs.pin.result }}
           USAGE: ${{ needs.usage.result }}
+          COMPAT: ${{ needs.compat.result }}
         run: |
           set -euo pipefail
-          echo "m1=$M1 share=$SHARE move=$MOVE roles=$ROLES team=$TEAM remove=$REMOVE link=$LINK m2=$M2 large=$LARGE pin=$PIN usage=$USAGE"
+          echo "m1=$M1 share=$SHARE move=$MOVE roles=$ROLES team=$TEAM remove=$REMOVE link=$LINK m2=$M2 large=$LARGE pin=$PIN usage=$USAGE compat=$COMPAT"
           test "$M1" = success
           test "$SHARE" = success
           test "$MOVE" = success
@@ -202,3 +217,4 @@ jobs:
           test "$LARGE" = success
           test "$PIN" = success
           test "$USAGE" = success
+          test "$COMPAT" = success
