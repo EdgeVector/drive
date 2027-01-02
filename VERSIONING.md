@@ -1,10 +1,16 @@
 # LastDrive compatibility
 
-LastDrive 0.0.22 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.26 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders and Org team drives). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
 `lastdrive drive show` opens that same database again after a node restart.
+`lastdrive pin FOLDER --db DB` records a per-device pin under the app data
+directory and downloads that folder's published files, including subfolders.
+A FolderLink pin follows the shared or team-drive database. `lastdrive unpin`
+clears the pin and leaves placed exports as a cache. `lastdrive pinned` lists
+pins on this device. Listing a pinned database downloads files that arrived
+after the pin; LastDrive has no follower process of its own.
 `lastdrive folder create` and `lastdrive folder list` replay DriveAction
 records into the current tree. Name and parent are separate fields; each
 keeps the write with the highest action id. A move that would put a folder

@@ -140,9 +140,23 @@ jobs:
       timeout-minutes: 7
       required-job-name: lastdrive-large-required
 
+  pin:
+    name: Pin
+    permissions:
+      contents: read
+    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@fc6a0f1858d73d9c90bfb2f38333714629510855
+    with:
+      stable-refresh: ${{ (github.event_name == 'schedule' && contains(github.workflow_ref, '/.github/workflows/product-gates.yml@')) || (github.event_name == 'workflow_dispatch' && inputs.stable_refresh == true) }}
+      setup-command: bash ci/gates_prepare.sh
+      command: bash ci/gates_command.sh pin
+      python-version: "3.12"
+      # Pin folder offline with a 40 MiB chunked file on macos-15. Stay under ~5 min.
+      timeout-minutes: 7
+      required-job-name: lastdrive-pin-required
+
   lastdb-gates-required:
     name: lastdrive-lastdb-gates-required
-    needs: [m1, share, move, roles, team, remove, link, m2, large]
+    needs: [m1, share, move, roles, team, remove, link, m2, large, pin]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -158,9 +172,10 @@ jobs:
           LINK: ${{ needs.link.result }}
           M2: ${{ needs.m2.result }}
           LARGE: ${{ needs.large.result }}
+          PIN: ${{ needs.pin.result }}
         run: |
           set -euo pipefail
-          echo "m1=$M1 share=$SHARE move=$MOVE roles=$ROLES team=$TEAM remove=$REMOVE link=$LINK m2=$M2 large=$LARGE"
+          echo "m1=$M1 share=$SHARE move=$MOVE roles=$ROLES team=$TEAM remove=$REMOVE link=$LINK m2=$M2 large=$LARGE pin=$PIN"
           test "$M1" = success
           test "$SHARE" = success
           test "$MOVE" = success
@@ -170,3 +185,4 @@ jobs:
           test "$LINK" = success
           test "$M2" = success
           test "$LARGE" = success
+          test "$PIN" = success

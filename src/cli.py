@@ -125,6 +125,23 @@ def parser():
     trash_purge.add_argument("--db", required=True, help="Drive database name or id")
     trash_purge.add_argument("--item", required=True, help="Folder or file id")
 
+    pin_cmd = nouns.add_parser(
+        "pin", parents=[shared],
+        help="Pin a folder so its files stay on this device offline")
+    pin_cmd.add_argument("folder_id", help="Folder id to keep on this device")
+    pin_cmd.add_argument("--db", required=True, help="Drive database name or id")
+
+    unpin_cmd = nouns.add_parser(
+        "unpin", parents=[shared],
+        help="Stop pinning a folder on this device; left exports stay as a cache")
+    unpin_cmd.add_argument("folder_id", help="Folder id to stop pinning")
+    unpin_cmd.add_argument("--db", required=True, help="Drive database name or id")
+
+    pinned_cmd = nouns.add_parser(
+        "pinned", parents=[shared],
+        help="List folders pinned on this device")
+    pinned_cmd.add_argument("--db", help="Limit the list to one drive database")
+
     share = nouns.add_parser("share", help="Shared folders through People").add_subparsers(
         dest="verb", required=True, metavar="VERB")
     share_create = share.add_parser(
