@@ -73,8 +73,9 @@ submitter, a reader, and a link reader on one local relay, a shared folder
 plus a team drive, roles allowed and refused, one move across databases, a
 read-only link, and share remove ending access;
 `--shard=large` covers a 100 MiB file on two devices with
-`LASTDB_FILE_CHUNKS=1` on the writer only, listing and get on the second
-device, a hash match, and no retired blob/put|get|list|drop traffic.
+`LASTDB_FILE_CHUNKS=1` on the writer only: interrupt and retry of add and
+get, listing and get on the second device, a hash match, and no retired
+blob/put|get|list|drop traffic.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -88,6 +89,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -339,6 +341,12 @@ def compile_sources():
     require("LASTDB_FILE_CHUNKS" in proof
             and "blob/put" in proof and "prove_large_file" in proof,
             "the large shard must restart with LASTDB_FILE_CHUNKS and assert no blob/put traffic")
+    require("SIGKILL" in proof and "interrupted upload" in proof and "interrupted download" in proof,
+            "the large shard must interrupt and retry a 100 MiB upload and download")
+    for name in ("files.py", "move.py", "share.py"):
+        source = (ROOT / "src" / name).read_text(encoding="utf-8")
+        require(".read_bytes()" not in source,
+                f"{name} must copy a placed file without loading it whole")
 
     client = (ROOT / "src" / "client.py").read_text(encoding="utf-8")
     require("lastdb_api 3.0.0" not in client, "the client still names lastdb_api 3.0.0")
@@ -1147,8 +1155,22 @@ def _fill_synthetic(path, nbytes, seed=b"lastdrive-large"):
     return digest.hexdigest()
 
 
-def prove_large_file(lastdb_env, database, *, second, owner_home):
-    """100 MiB add on a chunking writer, list/get/hash on the second device.
+def _large_process_env(binary):
+    """Env for a long-running large-file add/get that the proof may interrupt."""
+    work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
+    state = Path(os.environ.get("XDG_STATE_HOME") or (work / "lastdb-state"))
+    current = os.environ.copy()
+    current["XDG_STATE_HOME"] = str(state)
+    current["TMPDIR"] = str(work)
+    launcher = Path.home() / ".local" / "bin"
+    current["PATH"] = str(Path(binary).resolve().parent) + os.pathsep + str(launcher) + os.pathsep + current.get(
+        "PATH", os.defpath)
+    return current
+
+
+def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
+                     binary, daemon, relay, work):
+    """100 MiB add/get with interrupt-and-retry, on a chunking writer.
 
     Asserts the local relay saw no retired blob/put|get|list|drop traffic.
     """
@@ -1159,11 +1181,49 @@ def prove_large_file(lastdb_env, database, *, second, owner_home):
     source = folder / "large-100m.bin"
     digest = _fill_synthetic(source, LARGE_BYTES)
     require(source.stat().st_size == LARGE_BYTES, "the synthetic 100 MiB file was not written")
-    added = lastdb_env([
-        "dev", "exec", "owner", "--", "lastdb", "app", "run",
+    add_argv = [
+        binary, "dev", "exec", "owner", "--", "lastdb", "app", "run",
         "lastdrive", "lastdrive", "--json",
         "file", "add", "--db", database, "--path", str(source), "--name", "large-100m.bin",
-    ], timeout=180)
+    ]
+    env = _large_process_env(binary)
+    print("+ " + " ".join(shlex.quote(part) for part in add_argv), flush=True)
+    owner_data = Path(owner_home).resolve().parent / "apps" / Path(owner_home).name / "lastdrive" / "data"
+    uploader = subprocess.Popen(
+        add_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=ROOT, env=env)
+    upload_killed = False
+    deadline = time.monotonic() + 180
+    while uploader.poll() is None and time.monotonic() < deadline:
+        versions = owner_data / "file-versions"
+        started = False
+        if versions.is_dir():
+            for path in versions.rglob("*"):
+                if path.is_file() and path.name in ("bytes.partial", "bytes"):
+                    started = True
+                    break
+        if started and uploader.poll() is None:
+            # Observable: LastDrive has started the private snapshot copy.
+            uploader.send_signal(signal.SIGKILL)
+            upload_killed = True
+            break
+    try:
+        uploader.wait(timeout=30)
+    except subprocess.TimeoutExpired as error:
+        uploader.kill()
+        uploader.wait(timeout=10)
+        raise ProofError("interrupted upload did not exit") from error
+    require(upload_killed, "the interrupted upload finished before the snapshot copy started")
+    listed = app_json(lastdb_env, ["file", "list", "--db", database])
+    names = [
+        row.get("name") for row in listed.get("items") or []
+        if isinstance(row, dict)
+    ]
+    require("large-100m.bin" not in names,
+            "interrupted upload still listed the 100 MiB file")
+    print("interrupted upload left the 100 MiB file unlisted", flush=True)
+
+    added = lastdb_env(add_argv[1:], timeout=180)
     try:
         created = json.loads(added.stdout)
     except ValueError as error:
@@ -1174,7 +1234,7 @@ def prove_large_file(lastdb_env, database, *, second, owner_home):
             "file add did not record size and SHA-256 for the 100 MiB file")
     file_id = item.get("id")
     require(isinstance(file_id, str) and file_id, "file add returned no file id")
-    print(f"writer attached 100 MiB file {file_id}", flush=True)
+    print(f"writer attached 100 MiB file {file_id} after retry", flush=True)
 
     def second_lists_large():
         try:
@@ -1191,7 +1251,60 @@ def prove_large_file(lastdb_env, database, *, second, owner_home):
     poll_until(time.monotonic() + 120, second_lists_large,
                "the second device did not list the 100 MiB file")
     print("second device listed the 100 MiB file", flush=True)
+
+    second_home = Path(work) / "b"
     out = folder / "out-large-100m.bin"
+    if out.exists():
+        out.unlink()
+    placed = Path(work) / "b-apps" / "lastdrive" / "data" / "files" / digest
+    if placed.exists():
+        placed.unlink()
+    get_argv = [
+        binary, "--data-dir", str(second_home), "app", "run", "lastdrive", "lastdrive",
+        "--json", "file", "get", file_id, "--db", database, "--out", str(out),
+    ]
+    print("+ " + " ".join(shlex.quote(part) for part in get_argv), flush=True)
+    getter = subprocess.Popen(
+        get_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=device_env(second_home, relay))
+    download_killed = False
+    deadline = time.monotonic() + 180
+    while getter.poll() is None and time.monotonic() < deadline:
+        bproc = second_holder.get("proc")
+        require(bproc is not None and bproc.poll() is None,
+                "the second device was not running during download")
+        files_dir = Path(work) / "b-apps" / "lastdrive" / "data" / "files"
+        started = placed.exists()
+        if not started and files_dir.is_dir():
+            started = any(path.is_file() for path in files_dir.iterdir())
+        if started and getter.poll() is None and not out.exists():
+            # Observable: LastDB has started placing the attached file.
+            bproc.send_signal(signal.SIGKILL)
+            download_killed = True
+            break
+    try:
+        getter.wait(timeout=30)
+    except subprocess.TimeoutExpired as error:
+        getter.kill()
+        getter.wait(timeout=10)
+        raise ProofError("interrupted download did not exit") from error
+    if second_holder.get("proc") is not None:
+        try:
+            second_holder["proc"].wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            second_holder["proc"].kill()
+            second_holder["proc"].wait(timeout=10)
+    require(download_killed, "the interrupted download finished before placement started")
+    require(not out.exists(), "interrupted download left an output file")
+    print("interrupted download left no output file", flush=True)
+
+    if second_holder.get("log") is not None:
+        second_holder["log"].close()
+        second_holder["log"] = None
+    second_holder["proc"], second_holder["log"] = start_node(
+        daemon, binary, second_home, relay, Path(work) / "device-b.log")
+    print("second device restarted after the interrupted download", flush=True)
+
     got = second([
         "file", "get", file_id, "--db", database, "--out", str(out),
     ], timeout=180)
@@ -1200,7 +1313,8 @@ def prove_large_file(lastdb_env, database, *, second, owner_home):
     require(size == LARGE_BYTES and got_digest == digest == got.get("sha256"),
             "the second device download of the 100 MiB file did not match its hash")
     require(got.get("size") == LARGE_BYTES, "file get reported the wrong size")
-    print("second device downloaded the 100 MiB file with a matching hash", flush=True)
+    print("second device downloaded the 100 MiB file with a matching hash after retry",
+          flush=True)
 
     after = _route_counts(relay_log)
     for route in _RETIRED_BLOB_ROUTES:
@@ -1221,7 +1335,8 @@ def prove_large_file(lastdb_env, database, *, second, owner_home):
     text = refused.stderr or ""
     require(str(CHUNKED_FILE_LIMIT) in text and "holds at most" in text,
             "a file over 256 MiB was not refused with LastDB's chunked limit")
-    print("large file round trip passed with no retired blob routes", flush=True)
+    print("large file round trip passed with interrupt retries and no retired blob routes",
+          flush=True)
 
 
 def _png_chunk(tag, data):
@@ -6284,7 +6399,12 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
             prove_large_file(
                 lastdb_env, database,
                 second=paired["second_app"],
-                owner_home=paired["owner_home"])
+                second_holder=second,
+                owner_home=paired["owner_home"],
+                binary=binary,
+                daemon=daemon,
+                relay=paired["relay"],
+                work=work)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])

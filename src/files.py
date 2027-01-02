@@ -20,13 +20,13 @@ later edits of the source cannot change what was stored. The thumbnail is
 built from that same snapshot. LastDB links the attached path, so a
 successful write keeps the snapshot. A failed write removes the snapshot
 only after a read confirms that FileVersion was not written. Download checks
-the stored size and SHA-256 before writing the bytes, and fetches only the
-requested version's attached file. Open downloads that same checked version
-for text, images, and PDFs only; any other type is refused so the caller
-uses file get. Listings read FileVersion without the attached file, so a
-second device sees names before any download. Version list sorts by version
-id, so the same actions and FileVersion set yield the same list and the same
-conflict copies in any arrival order.
+the stored size and SHA-256 on the path LastDB placed, then copies that path
+in chunks so a large file is never held in memory. Open uses that same
+checked path for text, images, and PDFs only; any other type is refused so
+the caller uses file get. Listings read FileVersion without the attached
+file, so a second device sees names before any download. Version list sorts
+by version id, so the same actions and FileVersion set yield the same list
+and the same conflict copies in any arrival order.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import tempfile
 from pathlib import Path
 
 from drive import FILE_SCHEMA, _stamp_text, action_id, latest_action_id, prepare_action, require_name
@@ -243,6 +244,27 @@ def _digest(path):
             hasher.update(chunk)
             size += len(chunk)
     return size, hasher.hexdigest()
+
+
+def _copy_checked(source, *, out, expected_size, expected_hash):
+    """Copy a placed file to out without loading it, then check size and hash."""
+    destination = Path(out)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=destination.name + ".", suffix=".partial", dir=destination.parent)
+    os.close(handle)
+    temporary = Path(tmp_name)
+    try:
+        shutil.copyfile(source, temporary)
+        written_size, written_hash = _digest(temporary)
+        if written_size != expected_size or written_hash != expected_hash:
+            temporary.unlink(missing_ok=True)
+            raise AppError("download failed the size or SHA-256 check")
+        temporary.replace(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    return str(destination)
 
 
 def _media_type(name):
@@ -895,9 +917,6 @@ def _load_version(client, database, *, file_id, version_id=None):
         raise AppError("download failed the size or SHA-256 check")
     if isinstance(marker_size, int) and marker_size != expected_size:
         raise AppError("download failed the size or SHA-256 check")
-    payload = placed.read_bytes()
-    if len(payload) != expected_size or hashlib.sha256(payload).hexdigest() != expected_hash:
-        raise AppError("download failed the size or SHA-256 check")
     return {
         "database": database,
         "drive": drive,
@@ -907,25 +926,14 @@ def _load_version(client, database, *, file_id, version_id=None):
         "size": expected_size,
         "sha256": expected_hash,
         "media_type": fields.get("file_media_type") or "",
-        "payload": payload,
+        "path": placed,
     }
-
-
-def _write_checked(payload, *, out, expected_size, expected_hash):
-    destination = Path(out)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(payload)
-    written_size, written_hash = _digest(destination)
-    if written_size != expected_size or written_hash != expected_hash:
-        destination.unlink(missing_ok=True)
-        raise AppError("download failed the size or SHA-256 check")
-    return str(destination)
 
 
 def _copy_version(client, database, *, file_id, out, version_id=None):
     loaded = _load_version(client, database, file_id=file_id, version_id=version_id)
-    path = _write_checked(
-        loaded["payload"],
+    path = _copy_checked(
+        loaded["path"],
         out=out,
         expected_size=loaded["size"],
         expected_hash=loaded["sha256"],
@@ -982,19 +990,20 @@ def open_file(client, database, *, file_id, out=None):
     }
     if kind == "text":
         try:
-            result["text"] = loaded["payload"].decode("utf-8")
+            with loaded["path"].open("r", encoding="utf-8", newline="") as handle:
+                result["text"] = handle.read()
         except UnicodeDecodeError as error:
             raise AppError("preview only opens UTF-8 text; use file get") from error
         if out:
-            result["out"] = _write_checked(
-                loaded["payload"],
+            result["out"] = _copy_checked(
+                loaded["path"],
                 out=out,
                 expected_size=loaded["size"],
                 expected_hash=loaded["sha256"],
             )
         return result
-    result["out"] = _write_checked(
-        loaded["payload"],
+    result["out"] = _copy_checked(
+        loaded["path"],
         out=out,
         expected_size=loaded["size"],
         expected_hash=loaded["sha256"],

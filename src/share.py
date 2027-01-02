@@ -520,11 +520,10 @@ def _load_stored_version(client, database, *, file_id, version_id):
     size, digest = _digest(placed)
     if size != item["size"] or digest != item["sha256"]:
         raise AppError("download failed the size or SHA-256 check")
-    payload = placed.read_bytes()
     return {
         "size": item["size"],
         "sha256": item["sha256"],
-        "payload": payload,
+        "path": placed,
     }
 
 
@@ -584,7 +583,7 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
     staging.mkdir(parents=True, exist_ok=True)
     source = staging / (version_id + ".bytes")
     try:
-        source.write_bytes(loaded["payload"])
+        shutil.copyfile(loaded["path"], source)
         prepared = _prepare_version(
             source, item=storage_id, version=version_id, stored_name=name,
             namespace=shared_database, media_type=meta.get("media_type") or "")
