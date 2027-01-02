@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.28 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.29 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders and Org team drives). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -53,7 +53,12 @@ path, so a successful add or replace keeps the snapshot. A failed write
 removes the snapshot only after confirming that FileVersion was not written.
 `lastdrive folder list` shows those thumbnails without reading the attached
 file. `lastdrive file get` downloads the current version and checks size and
-SHA-256, placing only that version's attached file. `lastdrive file open`
+SHA-256, placing only that version's attached file. When LastDB lists
+`transfersProgress`, `lastdrive transfers` lists active uploads and
+downloads, `file add --wait` follows the background upload on stderr, and
+`file get` or a pin download prints progress while a transfer row is active.
+JSON replies stay unchanged. A node that does not list that operation prints
+no progress lines, and `transfers` says progress needs a newer LastDB. `lastdrive file open`
 opens text, images, and PDFs the same way: it checks size and SHA-256, prints
 UTF-8 text, and writes an image or PDF to `--out`. Any other type is refused
 before the attached file is fetched, so the caller uses `file get`. A second

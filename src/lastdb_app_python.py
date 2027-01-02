@@ -13,7 +13,7 @@ import os
 import re
 import socket
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional, TypedDict, Union
+from typing import Any, Literal, Mapping, Optional, Sequence, TypedDict, Union
 from urllib.parse import quote, urlencode
 
 ERROR_HTTP_STATUS = {'busy': 503,
@@ -82,7 +82,8 @@ ROUTES = {'appBind': {'action_replies': {},
                          '413': 'ErrorEnvelope',
                          '500': 'ErrorEnvelope',
                          '503': 'ErrorEnvelope',
-                         '507': 'ErrorEnvelope'},
+                         '507': 'ErrorEnvelope',
+                         'default': 'ErrorEnvelope'},
              'request': 'AppBindExtensionRequest',
              'request_required': True},
  'appFeatures': {'action_replies': {},
@@ -107,7 +108,8 @@ ROUTES = {'appBind': {'action_replies': {},
                              '413': 'ErrorEnvelope',
                              '500': 'ErrorEnvelope',
                              '503': 'ErrorEnvelope',
-                             '507': 'ErrorEnvelope'},
+                             '507': 'ErrorEnvelope',
+                             'default': 'ErrorEnvelope'},
                  'request': None,
                  'request_required': False},
  'appVersion': {'action_replies': {},
@@ -132,7 +134,8 @@ ROUTES = {'appBind': {'action_replies': {},
                             '413': 'ErrorEnvelope',
                             '500': 'ErrorEnvelope',
                             '503': 'ErrorEnvelope',
-                            '507': 'ErrorEnvelope'},
+                            '507': 'ErrorEnvelope',
+                            'default': 'ErrorEnvelope'},
                 'request': None,
                 'request_required': False},
  'changes': {'action_replies': {},
@@ -157,7 +160,8 @@ ROUTES = {'appBind': {'action_replies': {},
                          '413': 'ErrorEnvelope',
                          '500': 'ErrorEnvelope',
                          '503': 'ErrorEnvelope',
-                         '507': 'ErrorEnvelope'},
+                         '507': 'ErrorEnvelope',
+                         'default': 'ErrorEnvelope'},
              'request': 'ChangesRequest',
              'request_required': True},
  'databases': {'action_replies': {'accept': 'DatabasesDatabaseReply',
@@ -201,7 +205,8 @@ ROUTES = {'appBind': {'action_replies': {},
                            '413': 'ErrorEnvelope',
                            '500': 'ErrorEnvelope',
                            '503': 'ErrorEnvelope',
-                           '507': 'ErrorEnvelope'},
+                           '507': 'ErrorEnvelope',
+                           'default': 'ErrorEnvelope'},
                'request': 'DatabasesRequest',
                'request_required': True},
  'mailbox': {'action_replies': {'fetch': 'MailboxFetchReply',
@@ -233,7 +238,8 @@ ROUTES = {'appBind': {'action_replies': {},
                          '413': 'ErrorEnvelope',
                          '500': 'ErrorEnvelope',
                          '503': 'ErrorEnvelope',
-                         '507': 'ErrorEnvelope'},
+                         '507': 'ErrorEnvelope',
+                         'default': 'ErrorEnvelope'},
              'request': 'MailboxRequest',
              'request_required': True},
  'read': {'action_replies': {},
@@ -263,9 +269,36 @@ ROUTES = {'appBind': {'action_replies': {},
                       '413': 'ErrorEnvelope',
                       '500': 'ErrorEnvelope',
                       '503': 'ErrorEnvelope',
-                      '507': 'ErrorEnvelope'},
+                      '507': 'ErrorEnvelope',
+                      'default': 'ErrorEnvelope'},
           'request': 'ReadRequest',
           'request_required': True},
+ 'transfersProgress': {'action_replies': {},
+                       'batch_limit': None,
+                       'header_params': {'x-lastdb-app': {'name': 'X-LastDB-App',
+                                                          'required': False,
+                                                          'schema': {'pattern': '^[a-z0-9-]{1,40}$',
+                                                                     'type': 'string'}},
+                                         'x-lastdb-client': {'name': 'X-LastDB-Client',
+                                                             'required': False,
+                                                             'schema': {'type': 'string'}}},
+                       'headers': ['X-LastDB-App', 'X-LastDB-Client'],
+                       'method': 'POST',
+                       'path': '/app/v6/transfers',
+                       'path_params': {},
+                       'query_params': {},
+                       'replies': {'200': 'TransfersProgressReply',
+                                   '400': 'ErrorEnvelope',
+                                   '403': 'ErrorEnvelope',
+                                   '404': 'ErrorEnvelope',
+                                   '409': 'ErrorEnvelope',
+                                   '413': 'ErrorEnvelope',
+                                   '500': 'ErrorEnvelope',
+                                   '503': 'ErrorEnvelope',
+                                   '507': 'ErrorEnvelope',
+                                   'default': 'ErrorEnvelope'},
+                       'request': 'TransfersProgressRequest',
+                       'request_required': True},
  'write': {'action_replies': {},
            'batch_limit': {'constant': 'MAX_MUTATIONS',
                            'field': 'mutations',
@@ -298,7 +331,8 @@ ROUTES = {'appBind': {'action_replies': {},
                        '413': 'ErrorEnvelope',
                        '500': 'ErrorEnvelope',
                        '503': 'ErrorEnvelope',
-                       '507': 'ErrorEnvelope'},
+                       '507': 'ErrorEnvelope',
+                       'default': 'ErrorEnvelope'},
            'request': 'WriteRequest',
            'request_required': True}}
 SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
@@ -394,7 +428,13 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
                                         'bind_eligible'],
                            'type': 'object'},
  'AppFeaturesReply': {'additionalProperties': True,
-                      'properties': {'operations': {'items': {'type': 'string'}, 'type': 'array'}},
+                      'properties': {'actions': {'additionalProperties': {'items': {'type': 'string'},
+                                                                          'type': 'array'},
+                                                 'type': 'object'},
+                                     'operations': {'items': {'type': 'string'}, 'type': 'array'},
+                                     'request_options': {'additionalProperties': {'items': {'type': 'string'},
+                                                                                  'type': 'array'},
+                                                         'type': 'object'}},
                       'required': ['operations'],
                       'type': 'object'},
  'AppInstall': {'additionalProperties': True,
@@ -443,9 +483,13 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
                               'access'],
                  'type': 'object'},
  'AppMetadata': {'additionalProperties': True,
-                 'properties': {'description': {'type': 'string'},
+                 'properties': {'category': {'type': 'string'},
+                                'description': {'type': 'string'},
                                 'display_name': {'type': 'string'},
-                                'homepage_url': {'type': 'string'}},
+                                'homepage_url': {'type': 'string'},
+                                'native_apps': {'items': {'$ref': '#/components/schemas/NativeAppLink'},
+                                                'type': 'array'},
+                                'tags': {'items': {'type': 'string'}, 'type': 'array'}},
                  'required': ['display_name', 'description'],
                  'type': 'object'},
  'AppRun': {'additionalProperties': True,
@@ -653,7 +697,8 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
  'DatabasesHeadsReply': {'additionalProperties': True,
                          'properties': {'database': {'type': 'string'},
                                         'heads': {'items': {'$ref': '#/components/schemas/DatabasesHead'},
-                                                  'type': 'array'}},
+                                                  'type': 'array'},
+                                        'next_cursor': {'type': ['string', 'null']}},
                          'required': ['database', 'heads'],
                          'type': 'object'},
  'DatabasesHeadsRequest': {'additionalProperties': False,
@@ -677,7 +722,8 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
  'DatabasesListReply': {'additionalProperties': True,
                         'properties': {'databases': {'items': {'$ref': '#/components/schemas/DatabasesListItem'},
                                                      'type': 'array'},
-                                       'next_cursor': {'type': ['string', 'null']}},
+                                       'next_cursor': {'type': ['string', 'null']},
+                                       'sync_notice': {'$ref': '#/components/schemas/DatabasesSyncNotice'}},
                         'required': ['databases', 'next_cursor'],
                         'type': 'object'},
  'DatabasesListRequest': {'additionalProperties': False,
@@ -825,6 +871,14 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
                                          'status': {'$ref': '#/components/schemas/PendingWriteState'}},
                           'required': ['mutation_id', 'status'],
                           'type': 'object'},
+ 'DatabasesSyncNotice': {'additionalProperties': True,
+                         'properties': {'billing_after_ms': {'maximum': 9007199254740991,
+                                                             'minimum': 0,
+                                                             'type': 'integer'},
+                                        'billing_host': {'type': 'string'},
+                                        'state': {'type': 'string'}},
+                         'required': ['state'],
+                         'type': 'object'},
  'DatabasesWriteStatusRequest': {'additionalProperties': False,
                                  'properties': {'action': {'const': 'write_status'},
                                                 'database': {'$ref': '#/components/schemas/DatabaseSelector'},
@@ -952,6 +1006,7 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
  'FileInfo': {'additionalProperties': True,
               'properties': {'local': {'type': ['string', 'null']},
                              'media_type': {'type': ['string', 'null']},
+                             'missing': {'type': 'boolean'},
                              'name': {'type': ['string', 'null']},
                              'path': {'type': ['string', 'null']},
                              'size': {'maximum': 9007199254740991,
@@ -965,6 +1020,24 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
                              'path': {'type': 'string'}},
               'required': ['path'],
               'type': 'object'},
+ 'FileTransferProgress': {'additionalProperties': True,
+                          'properties': {'bytes_done': {'maximum': 9007199254740991,
+                                                        'minimum': 0,
+                                                        'type': 'integer'},
+                                         'bytes_total': {'maximum': 9007199254740991,
+                                                         'minimum': 0,
+                                                         'type': 'integer'},
+                                         'chunks_done': {'maximum': 9007199254740991,
+                                                         'minimum': 0,
+                                                         'type': 'integer'},
+                                         'chunks_total': {'maximum': 9007199254740991,
+                                                          'minimum': 0,
+                                                          'type': 'integer'},
+                                         'direction': {'$ref': '#/components/schemas/TransferDirection'},
+                                         'sha': {'type': 'string'},
+                                         'state': {'$ref': '#/components/schemas/TransferState'}},
+                          'required': ['sha', 'direction', 'bytes_done', 'bytes_total', 'state'],
+                          'type': 'object'},
  'GrantPublicationState': {'oneOf': [{'enum': ['pending', 'published'], 'type': 'string'}],
                            'x-lastdb-open': True},
  'GranteeSelector': {'oneOf': [{'pattern': '^[0-9a-f]{64}$', 'type': 'string'}, {'const': 'any'}]},
@@ -1190,6 +1263,10 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
                       'type': 'array'},
  'ManifestSchemaSide': {'oneOf': [{'$ref': '#/components/schemas/AllSchemas'},
                                   {'$ref': '#/components/schemas/ManifestNameList'}]},
+ 'NativeAppLink': {'additionalProperties': True,
+                   'properties': {'platform': {'type': 'string'}, 'url': {'type': 'string'}},
+                   'required': ['platform', 'url'],
+                   'type': 'object'},
  'OrderValue': {'maximum': 9007199254740991, 'type': ['string', 'integer', 'boolean']},
  'PendingWriteState': {'oneOf': [{'enum': ['pending', 'published', 'not_accepted'],
                                   'type': 'string'},
@@ -1519,6 +1596,18 @@ SCHEMAS = {'AllSchemas': {'enum': ['*'], 'type': 'string'},
                        'properties': {'cause': {'type': 'string'}},
                        'required': ['cause'],
                        'type': 'object'},
+ 'TransferDirection': {'oneOf': [{'enum': ['up', 'down'], 'type': 'string'}],
+                       'x-lastdb-open': True},
+ 'TransferState': {'oneOf': [{'enum': ['transferring', 'complete', 'failed'], 'type': 'string'}],
+                   'x-lastdb-open': True},
+ 'TransfersProgressReply': {'additionalProperties': True,
+                            'properties': {'transfers': {'items': {'$ref': '#/components/schemas/FileTransferProgress'},
+                                                         'type': 'array'}},
+                            'required': ['transfers'],
+                            'type': 'object'},
+ 'TransfersProgressRequest': {'additionalProperties': False,
+                              'properties': {'sha': {'type': 'string'}},
+                              'type': 'object'},
  'UnknownFieldsDetail': {'additionalProperties': True,
                          'properties': {'available_fields': {'items': {'type': 'string'},
                                                              'type': 'array'},
@@ -1635,8 +1724,12 @@ class _AppDeclareSchemaReplyRequired(TypedDict):
 class AppDeclareSchemaReply(_AppDeclareSchemaReplyRequired, total=False):
     retention: AppDeclareRetention
 
-class AppFeaturesReply(TypedDict):
+class _AppFeaturesReplyRequired(TypedDict):
     operations: list[str]
+
+class AppFeaturesReply(_AppFeaturesReplyRequired, total=False):
+    actions: dict[str, Any]
+    request_options: dict[str, Any]
 
 class _AppInstallRequired(TypedDict):
     links: list[InstallLink]
@@ -1674,7 +1767,10 @@ class _AppMetadataRequired(TypedDict):
     display_name: str
 
 class AppMetadata(_AppMetadataRequired, total=False):
+    category: str
     homepage_url: str
+    native_apps: list[NativeAppLink]
+    tags: list[str]
 
 class AppRun(TypedDict):
     entrypoint: str
@@ -1817,9 +1913,12 @@ class DatabasesHead(TypedDict):
     seq: int
     stream: str
 
-class DatabasesHeadsReply(TypedDict):
+class _DatabasesHeadsReplyRequired(TypedDict):
     database: str
     heads: list[DatabasesHead]
+
+class DatabasesHeadsReply(_DatabasesHeadsReplyRequired, total=False):
+    next_cursor: Union[str, None]
 
 class _DatabasesHeadsRequestRequired(TypedDict):
     action: Literal['heads']
@@ -1839,9 +1938,12 @@ class DatabasesListItem(_DatabasesListItemRequired, total=False):
     publish: DatabasesPublish
     role: Literal['read', 'submit', 'write']
 
-class DatabasesListReply(TypedDict):
+class _DatabasesListReplyRequired(TypedDict):
     databases: list[DatabasesListItem]
     next_cursor: Union[str, None]
+
+class DatabasesListReply(_DatabasesListReplyRequired, total=False):
+    sync_notice: DatabasesSyncNotice
 
 class DatabasesListRequest(TypedDict):
     action: Literal['list']
@@ -1928,6 +2030,13 @@ class DatabasesStatusReply(TypedDict):
     mutation_id: str
     status: PendingWriteState
 
+class _DatabasesSyncNoticeRequired(TypedDict):
+    state: str
+
+class DatabasesSyncNotice(_DatabasesSyncNoticeRequired, total=False):
+    billing_after_ms: int
+    billing_host: str
+
 class _DatabasesWriteStatusRequestRequired(TypedDict):
     action: Literal['write_status']
     mutation_id: str
@@ -1980,6 +2089,7 @@ class _FileInfoRequired(TypedDict):
     size: int
 
 class FileInfo(_FileInfoRequired, total=False):
+    missing: bool
     path: Union[str, None]
 
 class _FileLinkRequired(TypedDict):
@@ -1988,6 +2098,17 @@ class _FileLinkRequired(TypedDict):
 class FileLink(_FileLinkRequired, total=False):
     media_type: str
     name: str
+
+class _FileTransferProgressRequired(TypedDict):
+    bytes_done: int
+    bytes_total: int
+    direction: TransferDirection
+    sha: str
+    state: TransferState
+
+class FileTransferProgress(_FileTransferProgressRequired, total=False):
+    chunks_done: int
+    chunks_total: int
 
 class InlineFileInfo(TypedDict):
     blob_id: str
@@ -2121,6 +2242,10 @@ class ManifestAccess(TypedDict):
     extensions: ManifestNameList
     read: ManifestSchemaSide
     write: ManifestSchemaSide
+
+class NativeAppLink(TypedDict):
+    platform: str
+    url: str
 
 class RangeAll(TypedDict):
     hash: str
@@ -2315,6 +2440,12 @@ class SchemasListReply(TypedDict):
 class StorageFullDetail(TypedDict):
     cause: str
 
+class TransfersProgressReply(TypedDict):
+    transfers: list[FileTransferProgress]
+
+class TransfersProgressRequest(TypedDict, total=False):
+    sha: str
+
 class UnknownFieldsDetail(TypedDict):
     available_fields: list[str]
     schema: str
@@ -2414,12 +2545,64 @@ SchemaName = str
 SchemaOrderPart = Union[str, SchemaOrderedField]
 SchemaRecordKeyKind = Union[Literal['hash', 'hash_range']]
 SchemaState = Union[Literal['available', 'blocked']]
+TransferDirection = Union[Literal['up', 'down']]
+TransferState = Union[Literal['transferring', 'complete', 'failed']]
 WriteItem = Union[WriteCreate, WriteReplace, WriteDelete]
 WriteReply = Union[WriteResult, WritePending]
 ErrorDetail = Union[_ErrorDetail_CasConflictDetail, _ErrorDetail_FieldValueTooLargeDetail, _ErrorDetail_StorageFullDetail, _ErrorDetail_UnknownFieldsDetail, _UnknownErrorDetail]
 ListingSchemaSide = Union[AllSchemas, DefinitionMap]
 MailboxReply = Union[MailboxIdentityReply, MailboxSignReply, MailboxVerifyReply, MailboxSealReply, MailboxOpenReply, MailboxRegisterVoucherReply, MailboxUploadReply, MailboxFetchReply]
 ManifestSchemaSide = Union[AllSchemas, ManifestNameList]
+
+def _record_problem(value: Any, where: str) -> Optional[str]:
+    """Refuse conversions that would turn an exact Python integer into a wire float."""
+    if isinstance(value, int) and not -(1 << 63) <= value < (1 << 64):
+        return f"{where}: integer exceeds the exact LastDB JSON integer range"
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"{where}: number is not finite"
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                return f"{where}: field names must be strings"
+            problem = _record_problem(child, f"{where}.{key}")
+            if problem:
+                return problem
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            problem = _record_problem(child, f"{where}[{index}]")
+            if problem:
+                return problem
+    elif value is not None and not isinstance(value, (str, int, float)):
+        return f"{where}: expected a JSON value"
+    return None
+
+
+def _replacement(schema: str, current: Record, changes: Mapping[str, Any],
+                 remove: Sequence[str], database: Optional[str]) -> dict[str, Any]:
+    if not isinstance(changes, Mapping):
+        raise ContractError("update.set must be a field map")
+    problem = _mismatch(SCHEMAS["Record"], current, "update.current")
+    if problem:
+        raise ContractError(problem)
+    key = {name: current["key"][name] for name in ("hash", "range") if current["key"][name] is not None}
+    if not key.get("hash") or not current["revision"]:
+        raise ContractError("update needs the primary key and read revision")
+    if (isinstance(remove, str) or not isinstance(remove, Sequence)
+            or any(not isinstance(k, str) or not k for k in remove)):
+        raise ContractError("update.remove must list field names")
+    if not changes and not remove:
+        raise ContractError("update needs fields to set or remove")
+    fields = {**current["record"], **changes}
+    for name in remove:
+        if name in changes:
+            raise ContractError(f"update cannot both set and remove {name}")
+        fields.pop(name, None)
+    item = {"op": "replace", "schema": schema, "key": key,
+            "record": fields, "revision": current["revision"]}
+    request: dict[str, Any] = {"mutations": [item]}
+    if database is not None:
+        request["database"] = database
+    return request
 
 
 class ContractError(ValueError):
@@ -2462,36 +2645,49 @@ class ApiError(RuntimeError):
         return None if self.retry_after is None else self.retry_after * 1000
 
 
-def _mismatch(schema: Any, value: Any, where: str) -> Optional[str]:
-    """Tagged objects include their fallback branch in the schema. Only other
-    open enums accept unfamiliar strings or externally tagged objects here."""
-    problem = _shape_mismatch(schema, value, where)
-    if problem and isinstance(schema, dict) and schema.get("x-lastdb-open") is True and schema.get("type") != "object":
-        if isinstance(value, str) or (isinstance(value, dict) and len(value) == 1):
+def _mismatch(schema: Any, value: Any, where: str, strict: bool = False) -> Optional[str]:
+    """Allow unfamiliar values only in the shapes an open enum declares."""
+    problem = _shape_mismatch(schema, value, where, strict)
+    if not problem or strict or not isinstance(schema, dict) or schema.get("x-lastdb-open") is not True:
+        return problem
+    if schema.get("type") == "object":
+        return problem  # Tagged replies already include a fallback branch.
+    branches = schema.get("oneOf", [])
+    types = {schema.get("type")} | {branch.get("type") for branch in branches}
+    if isinstance(value, str) and "string" in types:
+        return None
+    if isinstance(value, dict) and len(value) == 1 and "object" in types:
+        known = {name for branch in branches for name in branch.get("properties", {})}
+        if next(iter(value)) not in known:
             return None
     return problem
 
 
-def _shape_mismatch(schema: Any, value: Any, where: str) -> Optional[str]:
+def _shape_mismatch(schema: Any, value: Any, where: str, strict: bool) -> Optional[str]:
     if isinstance(value, float) and not math.isfinite(value):
         return f"{where}: number is not finite"
+    if schema is SCHEMAS["FieldValues"] and isinstance(value, dict):
+        problem = _record_problem(value, where)
+        if problem:
+            raise ContractError(problem)
+        return None
     if schema is True:
         return None
     if schema is False:
         return f"{where}: no value is allowed here"
     if "$ref" in schema:
-        return _mismatch(SCHEMAS[schema["$ref"].rsplit("/", 1)[1]], value, where)
+        return _mismatch(SCHEMAS[schema["$ref"].rsplit("/", 1)[1]], value, where, strict)
     if value is None and schema.get("nullable"):
         return None
-    if "not" in schema and _mismatch(schema["not"], value, where) is None:
+    if "not" in schema and _mismatch(schema["not"], value, where, strict) is None:
         return f"{where}: matches an excluded schema"
     for branch in schema.get("allOf", []):
-        problem = _mismatch(branch, value, where)
+        problem = _mismatch(branch, value, where, strict)
         if problem:
             return problem
     branches = schema.get("oneOf") or schema.get("anyOf")
     if branches:
-        problems = [_mismatch(branch, value, where) for branch in branches]
+        problems = [_mismatch(branch, value, where, strict) for branch in branches]
         matches = problems.count(None)
         if not matches or ("oneOf" in schema and matches != 1):
             return f"{where}: does not match the required alternatives"
@@ -2513,7 +2709,7 @@ def _shape_mismatch(schema: Any, value: Any, where: str) -> Optional[str]:
             child = properties.get(name, extra)
             if child is False:
                 return f"{where}: unknown field {name}"
-            problem = _mismatch(child, item, f"{where}.{name}")
+            problem = _mismatch(child, item, f"{where}.{name}", strict)
             if problem:
                 return problem
         if len(value) < schema.get("minProperties", 0):
@@ -2528,7 +2724,7 @@ def _shape_mismatch(schema: Any, value: Any, where: str) -> Optional[str]:
         if schema.get("uniqueItems") and len({json.dumps(item, sort_keys=True) for item in value}) != len(value):
             return f"{where}: items must be unique"
         for index, item in enumerate(value):
-            problem = _mismatch(schema.get("items", True), item, f"{where}[{index}]")
+            problem = _mismatch(schema.get("items", True), item, f"{where}[{index}]", strict)
             if problem:
                 return problem
     elif isinstance(value, str):
@@ -2648,7 +2844,7 @@ class LastDbClient:
         if body is not None and not route["request"]:
             raise ContractError(f"{operation_id}: no request body declared")
         if body is not None:
-            problem = _mismatch(SCHEMAS[route["request"]], body, f"{operation_id} request")
+            problem = _mismatch(SCHEMAS[route["request"]], body, f"{operation_id} request", True)
             if problem:
                 raise ContractError(problem)
             action = body.get("action")
@@ -2664,7 +2860,7 @@ class LastDbClient:
             if path_params is None or name not in path_params:
                 raise ContractError(f"{operation_id}: missing path parameter {name}")
             value = str(path_params[name])
-            problem = _mismatch(parameter["schema"], value, f"{operation_id} path {name}")
+            problem = _mismatch(parameter["schema"], value, f"{operation_id} path {name}", True)
             if problem:
                 raise ContractError(problem)
             path = path.replace("{" + name + "}", quote(value, safe=""))
@@ -2676,7 +2872,7 @@ class LastDbClient:
                 if parameter["required"] and name not in query:
                     raise ContractError(f"{operation_id}: missing query parameter {name}")
             for name, value in query.items():
-                problem = _mismatch(route["query_params"][name]["schema"], value, f"{operation_id} query {name}")
+                problem = _mismatch(route["query_params"][name]["schema"], value, f"{operation_id} query {name}", True)
                 if problem:
                     raise ContractError(problem)
             path += "?" + urlencode(query, doseq=True)
@@ -2692,7 +2888,7 @@ class LastDbClient:
                 raise ContractError(f"{operation_id}: header {name!r} is not declared")
             parameter = route["header_params"].get(name.lower())
             if parameter:
-                problem = _mismatch(parameter["schema"], value, f"{operation_id} header {name}")
+                problem = _mismatch(parameter["schema"], value, f"{operation_id} header {name}", True)
                 if problem:
                     raise ContractError(problem)
         for name, parameter in route["header_params"].items():
@@ -2728,6 +2924,8 @@ class LastDbClient:
             if problem:
                 raise ContractError(problem)
             code = decoded["error"]["code"]
+            # A known code on a status the route does not declare reads under `default` when the
+            # status is the code's own, on app and owner routes alike.
             if code in ERROR_HTTP_STATUS and ERROR_HTTP_STATUS[code] != status:
                 raise ContractError(f"{operation_id}: HTTP {status} does not match {code}")
             raise ApiError(operation_id, status, decoded, retry_after)
@@ -2741,6 +2939,13 @@ class LastDbClient:
             raise ContractError(problem)
         _check_batch(route, body, status, decoded, operation_id)
         return status, decoded
+
+    def update(self, *, schema: str, current: Record, set: Optional[Mapping[str, Any]] = None,
+               remove: Sequence[str] = (), database: Optional[str] = None,
+               headers: Optional[Mapping[str, str]] = None) -> WriteReply:
+        """Edit top-level fields at the read revision. None as a field value stores JSON null."""
+        request = _replacement(schema, current, {} if set is None else set, remove, database)
+        return self.call("write", request, headers=headers)
 
     def check_version(self) -> Any:
         reply = self.call("appVersion")

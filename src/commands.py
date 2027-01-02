@@ -6,6 +6,7 @@ from files import add_file, get_file, get_version, list_files, list_versions, op
 from move import move_file
 from pin import list_pins, pin_folder, unpin_folder
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
+from transfer_progress import list_transfers
 from share import (
     accept_share,
     create_link,
@@ -136,6 +137,9 @@ def dispatch(client, args):
         if database:
             database_name(database)
         return show_usage(client, database)
+    if args.noun == "transfers":
+        require_on(client)
+        return list_transfers(client)
     require_on(client)
     if args.noun == "activity":
         database_name(args.db)
@@ -151,8 +155,9 @@ def dispatch(client, args):
         return not_built("folder " + args.verb)
     if args.noun == "file":
         if args.verb == "add":
-            return add_file(client, args.db, path=args.path, parent_id=args.parent or "",
-                            name=args.name)
+            return add_file(
+                client, args.db, path=args.path, parent_id=args.parent or "",
+                name=args.name, wait=bool(getattr(args, "wait", False)))
         if args.verb == "get":
             return get_file(client, args.db, file_id=args.file_id, out=args.out)
         if args.verb == "open":
