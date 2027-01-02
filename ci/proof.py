@@ -1504,6 +1504,39 @@ def prove_pin_offline(lastdb_env, database, *, second, second_holder, owner_home
                "the second device did not list the file added after pin")
     print("file added after pin listed on the second device", flush=True)
 
+    # A trashed pin must still be removable; unpin matches the saved folder id.
+    doomed = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "TrashMe",
+    ])
+    doomed_id = (doomed.get("folder") or {}).get("id")
+    require(isinstance(doomed_id, str) and doomed_id, "TrashMe create returned no id")
+
+    def second_sees_trashme():
+        try:
+            body = second(["folder", "list", "--db", database])
+        except ProofError:
+            return None
+        rows = body.get("items") if isinstance(body.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("id") == doomed_id for row in rows):
+            return body
+        return None
+
+    poll_until(time.monotonic() + 60, second_sees_trashme,
+               "the second device did not list TrashMe")
+    pinned_trash = second(["pin", doomed_id, "--db", database])
+    require(pinned_trash.get("pinned") is True, "pin of TrashMe failed")
+    second(["trash", "put", "--db", database, "--item", doomed_id])
+    cleared = second(["unpin", doomed_id, "--db", database])
+    require(cleared.get("pinned") is False, "unpin of a trashed folder failed")
+    leftover = second(["pinned", "--db", database])
+    left_rows = leftover.get("folders") if isinstance(leftover.get("folders"), list) else []
+    require(not any(
+        isinstance(row, dict) and (
+            row.get("folder_id") == doomed_id or row.get("source_folder_id") == doomed_id)
+        for row in left_rows),
+            "pinned still listed a trashed folder after unpin")
+    print("unpin cleared a pin after the folder was trashed", flush=True)
+
     _stop_session_relay(relay)
     print("local relay stopped for the pin offline check", flush=True)
 
@@ -1548,7 +1581,10 @@ def prove_pin_offline(lastdb_env, database, *, second, second_holder, owner_home
     require(unpinned.get("pinned") is False, "unpin did not clear the pin")
     listed = second(["pinned", "--db", database])
     rows = listed.get("folders") if isinstance(listed.get("folders"), list) else []
-    require(not any(isinstance(row, dict) and row.get("folder_id") == pin_id for row in rows),
+    require(not any(
+        isinstance(row, dict) and (
+            row.get("folder_id") == pin_id or row.get("source_folder_id") == pin_id)
+        for row in rows),
             "pinned still listed PinMe after unpin")
     print("unpin removed PinMe from the pinned list", flush=True)
     # Unpinned chunked offline refusal is deferred until LastDB fetches chunked

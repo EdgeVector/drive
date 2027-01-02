@@ -55,7 +55,21 @@ def read_pins(client):
         if not isinstance(folder_id, str):
             raise AppError("the LastDrive pins file names an invalid folder")
         name = row.get("name") if isinstance(row.get("name"), str) else ""
-        found.append({"database": database, "folder_id": folder_id, "name": name})
+        source_database = row.get("source_database")
+        if not isinstance(source_database, str) or not source_database:
+            source_database = database
+        source_folder_id = row.get("source_folder_id")
+        if source_folder_id is None:
+            source_folder_id = folder_id
+        if not isinstance(source_folder_id, str):
+            raise AppError("the LastDrive pins file names an invalid folder")
+        found.append({
+            "database": database,
+            "folder_id": folder_id,
+            "name": name,
+            "source_database": source_database,
+            "source_folder_id": source_folder_id,
+        })
     return found
 
 
@@ -166,6 +180,8 @@ def pin_folder(client, database, folder_id):
         "database": target["database"],
         "folder_id": target["folder_id"],
         "name": target["name"],
+        "source_database": target["source_database"],
+        "source_folder_id": target["source_folder_id"],
     })
     folders.sort(key=lambda row: (row["database"], row["folder_id"], row.get("name") or ""))
     write_pins(client, folders)
@@ -180,34 +196,72 @@ def pin_folder(client, database, folder_id):
     }
 
 
+def _database_id(client, database):
+    selector = require_name(database, "database with --db")
+    try:
+        return client.database_id(selector)
+    except AppError:
+        return selector
+
+
+def _source_matches(row, database_id, folder_id):
+    source_database = row.get("source_database") or row["database"]
+    source_folder_id = row.get("source_folder_id")
+    if source_folder_id is None:
+        source_folder_id = row["folder_id"]
+    return source_database == database_id and source_folder_id == folder_id
+
+
 def unpin_folder(client, database, folder_id):
+    """Clear a pin from the saved record, even if the folder is no longer visible."""
     folder_id = require_name(folder_id, "folder id")
-    target = _resolve_pin_target(client, database, folder_id)
-    key = _pin_key(target["database"], target["folder_id"])
+    database_id = _database_id(client, database)
     folders = read_pins(client)
-    kept = [row for row in folders if _pin_key(row["database"], row["folder_id"]) != key]
-    if len(kept) == len(folders):
+    removed = None
+    kept = []
+    for row in folders:
+        if removed is None and _source_matches(row, database_id, folder_id):
+            removed = row
+            continue
+        kept.append(row)
+    if removed is None:
+        # FolderLink pins store the shared database; match the resolved target
+        # when the source folder is still visible.
+        try:
+            target = _resolve_pin_target(client, database, folder_id)
+        except AppError as error:
+            raise AppError("that folder is not pinned on this device") from error
+        key = _pin_key(target["database"], target["folder_id"])
+        kept = []
+        for row in folders:
+            if removed is None and _pin_key(row["database"], row["folder_id"]) == key:
+                removed = row
+                continue
+            kept.append(row)
+    if removed is None:
         raise AppError("that folder is not pinned on this device")
     write_pins(client, kept)
     return {
         "pinned": False,
-        "database": target["database"],
-        "folder_id": target["folder_id"],
-        "name": target["name"],
-        "source_database": target["source_database"],
-        "source_folder_id": target["source_folder_id"],
+        "database": removed["database"],
+        "folder_id": removed["folder_id"],
+        "name": removed.get("name") or "",
+        "source_database": removed.get("source_database") or removed["database"],
+        "source_folder_id": removed.get("source_folder_id")
+        if removed.get("source_folder_id") is not None
+        else removed["folder_id"],
     }
 
 
 def list_pins(client, database=None):
     folders = read_pins(client)
     if database is not None:
-        selector = require_name(database, "database with --db")
-        try:
-            database_id = client.database_id(selector)
-        except AppError:
-            database_id = selector
-        folders = [row for row in folders if row["database"] == database_id]
+        database_id = _database_id(client, database)
+        folders = [
+            row for row in folders
+            if row["database"] == database_id
+            or (row.get("source_database") or row["database"]) == database_id
+        ]
     # Refresh known pins when listing, so newly synced files download.
     refreshed = []
     for row in folders:
@@ -218,6 +272,10 @@ def list_pins(client, database=None):
                 "database": row["database"],
                 "folder_id": row["folder_id"],
                 "name": row.get("name") or "",
+                "source_database": row.get("source_database") or row["database"],
+                "source_folder_id": row.get("source_folder_id")
+                if row.get("source_folder_id") is not None
+                else row["folder_id"],
                 "files": len(downloaded["files"]),
             })
         except AppError:
@@ -225,6 +283,10 @@ def list_pins(client, database=None):
                 "database": row["database"],
                 "folder_id": row["folder_id"],
                 "name": row.get("name") or "",
+                "source_database": row.get("source_database") or row["database"],
+                "source_folder_id": row.get("source_folder_id")
+                if row.get("source_folder_id") is not None
+                else row["folder_id"],
                 "files": 0,
             })
     refreshed.sort(key=lambda row: (row["database"], row["folder_id"], row["name"]))
