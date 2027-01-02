@@ -207,8 +207,8 @@ def _write_deletes(client, database, mutations):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
 
 
-def _personal_folder_link(client, personal_database, shared_database, link_folder_id=None):
-    """Return the personal FolderLink that publishes this shared database, if any.
+def _personal_folder_links(client, personal_database, shared_database, link_folder_id=None):
+    """Return every personal FolderLink that publishes this shared database.
 
     The saved link folder id is checked first. A published link can later sit
     outside the personal root, so every personal folder is checked as well.
@@ -225,9 +225,27 @@ def _personal_folder_link(client, personal_database, shared_database, link_folde
                 and isinstance(node, dict) and node.get("kind") == "folder"):
             candidates.append(item_id)
             seen.add(item_id)
+    found = []
     for folder_id in candidates:
         link = folder_link(client, personal_database, folder_id)
         if link is not None and link.get("database_id") == shared_database:
+            found.append(link)
+    return found
+
+
+def _personal_folder_link(client, personal_database, shared_database, link_folder_id=None):
+    """Return the personal FolderLink that publishes this shared database, if any."""
+    links = _personal_folder_links(
+        client, personal_database, shared_database, link_folder_id)
+    return links[0] if links else None
+
+
+def _first_visible_folder_link(client, personal_database, shared_database):
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    for link in _personal_folder_links(client, personal_database, shared_database):
+        node = items.get(link.get("folder_id"))
+        if isinstance(node, dict) and _visible(items, node):
             return link
     return None
 
@@ -235,30 +253,26 @@ def _personal_folder_link(client, personal_database, shared_database, link_folde
 def _visible_personal_folder_link(client, personal_database, shared_database):
     """Return a visible personal FolderLink, restoring a trashed link folder.
 
-    A published but hidden link is not treated as placed. If the link folder
-    itself is in trash, restore it. If it is still hidden after that, return
-    nothing so a new visible root link can be written.
+    A published but hidden link is not treated as placed. Search every matching
+    link, not only the first. If a link folder itself is in trash, restore it.
+    If every match is still hidden after that, return nothing so a new visible
+    root link can be written.
     """
-    existing = _personal_folder_link(client, personal_database, shared_database)
-    if existing is None:
-        return None
+    visible = _first_visible_folder_link(client, personal_database, shared_database)
+    if visible is not None:
+        return visible
     personal_database, _drive, items, _activity, _actions = load_tree(
         client, personal_database)
-    folder_id = existing["folder_id"]
-    node = items.get(folder_id)
-    if isinstance(node, dict) and _visible(items, node):
-        return existing
-    if isinstance(node, dict) and node.get("trashed"):
-        restore_item(client, personal_database, item_id=folder_id)
-        existing = _personal_folder_link(client, personal_database, shared_database)
-        if existing is None:
-            return None
-        personal_database, _drive, items, _activity, _actions = load_tree(
-            client, personal_database)
-        node = items.get(existing["folder_id"])
-        if isinstance(node, dict) and _visible(items, node):
-            return existing
-    return None
+    restored = False
+    for link in _personal_folder_links(client, personal_database, shared_database):
+        folder_id = link.get("folder_id")
+        node = items.get(folder_id)
+        if isinstance(node, dict) and node.get("trashed"):
+            restore_item(client, personal_database, item_id=folder_id)
+            restored = True
+    if not restored:
+        return None
+    return _first_visible_folder_link(client, personal_database, shared_database)
 
 
 def _clear_unpublished_shared(client, shared_database, personal_database):
