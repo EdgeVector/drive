@@ -19,6 +19,7 @@ from share import (
 from team import create_team_drive, list_team_drives, open_team_drive
 from trash import list_trash, purge_item, restore_item, trash_item
 from tree import create_folder, list_activity, list_folder
+from usage import show_usage
 
 
 REQUIRED_EXTENSIONS = ("databases", "changes")
@@ -129,6 +130,12 @@ def dispatch(client, args):
         require_on(client)
         database_name(args.db)
         return unpin_folder(client, args.db, args.folder_id)
+    if args.noun == "usage":
+        require_on(client)
+        database = getattr(args, "db", None)
+        if database:
+            database_name(database)
+        return show_usage(client, database)
     require_on(client)
     if args.noun == "activity":
         database_name(args.db)
