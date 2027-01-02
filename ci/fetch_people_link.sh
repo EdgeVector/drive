@@ -33,7 +33,7 @@ dest="${RUNNER_TEMP}/people-link-source"
 rm -rf "$dest"
 mkdir -p "$dest"
 git -C "$dest" init -q
-# repo-layer-check-ok: registry People is still older than 5.7.1; the link shard pins that source commit until the registry lists it
+# repo-layer-check-ok: registry People is still older than 5.7.1; the link shard pins that source commit until the registry lists it (#51)
 git -C "$dest" remote add origin https://github.com/EdgeVector/people.git
 git -C "$dest" fetch --depth 1 origin "$PEOPLE_LINK_SHA"
 git -C "$dest" checkout --detach FETCH_HEAD
