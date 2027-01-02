@@ -6719,6 +6719,34 @@ def _old_lastdrive_checkout(work):
     return dest
 
 
+def _prove_upgrade_names_refused_database(owner_home, database):
+    """A needs_upgrade refusal names the database that refused, not --db."""
+    from types import SimpleNamespace
+    from client import LastDBError
+    from lastdb_app_python import ApiError
+    from main import _error_line
+
+    previous = os.environ.get("LASTDB_SOCKET_PATH")
+    os.environ["LASTDB_SOCKET_PATH"] = str(Path(owner_home) / "owner.sock")
+    try:
+        refusal = ApiError(
+            "read", 409,
+            {"error": {"code": "needs_upgrade", "message": "needs upgrade"}},
+            None)
+        error = LastDBError(refusal, {"reads": [{"database": database}]})
+        line = _error_line(error, SimpleNamespace(db="other-folder"))
+    finally:
+        if previous is None:
+            os.environ.pop("LASTDB_SOCKET_PATH", None)
+        else:
+            os.environ["LASTDB_SOCKET_PATH"] = previous
+    require(line == "lastdrive has changes that need a newer LastDB on this device; "
+            "update LastDB to keep syncing it",
+            "the needs-upgrade line named --db instead of the refused database")
+    require("409" not in line and "HTTP" not in line and "other-folder" not in line,
+            "the needs-upgrade line still names an HTTP status or the wrong folder")
+
+
 def prove_compat(lastdb_env, database, *, binary, work, owner_chunks):
     """Chunking-off refusal, then LastDrive 0.0.24 on a drive that holds a chunked file.
 
@@ -6800,6 +6828,7 @@ def prove_compat(lastdb_env, database, *, binary, work, owner_chunks):
             "the needs-upgrade line does not name the folder")
     require("409" not in line and "HTTP" not in line,
             "the needs-upgrade line still names an HTTP status")
+    _prove_upgrade_names_refused_database(owner_home, database)
 
     old = _old_lastdrive_checkout(work)
     lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "install",

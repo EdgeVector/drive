@@ -36,7 +36,8 @@ with a plain line that names `LASTDB_FILE_CHUNKS=1`. Over 268435456 bytes is
 refused with LastDB's limit. LastDrive 0.0.24 lists and downloads a chunked
 file written by this version; its record fields stay the same. When LastDB
 refuses a call with `needs_upgrade`, LastDrive prints one line that names the
-folder and says to update LastDB, and does not print the HTTP status. LastDrive does no splitting of its own. The
+database that refused the call, including a shared folder reached from another
+`--db`, and says to update LastDB. It does not print the HTTP status. LastDrive does no splitting of its own. The
 FileVersion range id and the `add_file` action id are the same value.
 `lastdrive file replace`
 writes another FileVersion and a `replace_contents` action that share one
