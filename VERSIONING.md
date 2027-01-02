@@ -19,6 +19,9 @@ size and SHA-256.
 folder or team drive. Old versions and trash are not counted. A chunked file
 counts in full. `on_device_bytes` counts that size only when LastDB reports
 `file.local` on this device. Snapshot staging copies are not added again.
+A linked database is counted once when two visible folders point at it.
+A share this node can no longer read is listed as unavailable and left out
+of the total; the personal drive and other readable shares still report.
 `lastdrive folder create` and `lastdrive folder list` replay DriveAction
 records into the current tree. Name and parent are separate fields; each
 keeps the write with the highest action id. A move that would put a folder

@@ -140,7 +140,9 @@ a cache; `pinned` lists the folders. A later listing downloads files that
 arrived after the pin and leaves an unchanged placed file unread.
 `usage` shows the logical size of current files from LastDB, per folder and in
 total, including each shared folder and team drive. Old versions and trash are
-not counted. It also shows bytes LastDB reports on this device.
+not counted. It also shows bytes LastDB reports on this device. A linked
+database is counted once. A share this node can no longer read is listed as
+unavailable and left out of the total.
 
 ## Layout
 
