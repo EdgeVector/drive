@@ -309,6 +309,10 @@ def compile_sources():
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")
+    require('grep -Fxq "drive proof shard ${shard} passed"' in command,
+            "gates_command must fail unless the shard printed its pass line")
+    require("nightly link shard must use registry People 5.7.1" in command,
+            "gates_command must keep the nightly link shard on registry People 5.7.1")
     require("m1|share|move|roles|team|remove|link" in command,
             "gates_command must accept the seven proof shard names")
 

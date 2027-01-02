@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Link shard only. Registry People on stable/next is still older than 5.7.1,
-# which is the first release with `grant set/remove DB any`. Other shards keep
-# the registry People fetched by fetch_people.sh. When the registry lists
-# 5.7.1 or newer, this script leaves that release in place.
+# Link shard only. People 5.7.1 is the first release with
+# `grant set/remove DB any`. Next already lists 5.7.1, so the nightly link
+# shard keeps that registry release. Stable still lists an older People, so
+# only the stable link shard pins the 5.7.1 source commit until the registry
+# lists it there. Other shards keep the registry People from fetch_people.sh.
+# When the fetched registry release is already 5.7.1 or newer, this script
+# leaves that release in place.
 set -euo pipefail
 
 readonly PEOPLE_LINK_VERSION=5.7.1

@@ -43,9 +43,10 @@ fi
 real_cargo="$(command -v cargo)"
 test -n "$real_cargo"
 
-# Registry People is still 5.5.0 on stable and 5.7.0 on next. The link shard
-# needs 5.7.1 public-read grants. Pin that People commit until the registry
-# lists it; other shards keep the registry release.
+# The link shard needs People 5.7.1 public-read grants. Next already lists
+# 5.7.1, so nightly keeps that registry release. Stable still lists 5.5.0, so
+# only the stable link shard pins the 5.7.1 source commit. Other shards keep
+# the registry People fetched by gates_prepare.
 if [ "$shard" = link ]; then
   # shellcheck source=ci/fetch_people_link.sh
   source ci/fetch_people_link.sh
@@ -53,6 +54,27 @@ if [ "$shard" = link ]; then
   test -d "$PEOPLE_SOURCE"
   test -x "$PEOPLE_SOURCE/dist/people"
   test -x "$CARGO_TARGET_DIR/release/people"
+  if [ "${LASTDB_CHANNEL:?}" = nightly ]; then
+    case "$PEOPLE_SOURCE" in
+      */people-link-source)
+        echo "gates_command: nightly link shard must use registry People 5.7.1, not the stable pin" >&2
+        exit 1
+        ;;
+    esac
+    python3 - "${PEOPLE_VERSION:-}" <<'PY'
+import sys
+bits = (sys.argv[1] or "").split(".")
+ok = False
+if len(bits) >= 3:
+    try:
+        ok = tuple(int(bit) for bit in bits[:3]) >= (5, 7, 1)
+    except ValueError:
+        ok = False
+raise SystemExit(0 if ok else 1)
+PY
+    test "$(basename "$PEOPLE_SOURCE")" = people-source
+    echo "gates_command: nightly link shard using registry People ${PEOPLE_VERSION} ${PEOPLE_SHA}"
+  fi
 fi
 
 # macOS: /tmp and often $TMPDIR are symlinks; lastdb refuses those path components.
@@ -93,4 +115,8 @@ export PATH="$shim_dir:$PATH"
 
 lastdb --version
 python3 -B ci/proof.py --static
-python3 -B ci/proof.py --shard="$shard"
+# A shard job is green only when its proof printed the final pass line.
+# exit from a sourced helper can skip the proof and still leave the job green.
+proof_log="$work/proof-${shard}.log"
+python3 -B ci/proof.py --shard="$shard" | tee "$proof_log"
+grep -Fxq "drive proof shard ${shard} passed" "$proof_log"
