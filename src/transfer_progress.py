@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 
 from lastdb_app_python import connect
 
 
 _POLL_S = 0.05
+_START_S = 10
 _MIB = 1024 * 1024
 _STEP = _MIB
 _UNAVAILABLE = "transfer progress needs a newer LastDB"
@@ -113,10 +115,15 @@ def _follow(client, sha, name, direction, stop, *, until_done):
         return
     last_printed = None
     seen = False
+    started = time.monotonic()
     while not stop.is_set():
         row = _row_for(poller, sha)
         if row is None:
             if until_done and seen:
+                return
+            # A finished upload can leave no row. Do not wait out the
+            # transfer timeout when the first polls never saw one.
+            if until_done and not seen and time.monotonic() - started >= _START_S:
                 return
             stop.wait(_POLL_S)
             continue

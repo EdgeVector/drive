@@ -1211,18 +1211,34 @@ def _large_process_env(binary):
     return current
 
 
-def _progress_client(home):
+def _app_socket(home, binary):
+    """App socket path from `lastdb status --json` for one node home."""
+    result = subprocess.run(
+        [binary, "--data-dir", str(Path(home).resolve()), "status", "--json"],
+        capture_output=True, text=True, timeout=30)
+    require(result.returncode == 0, "lastdb status --json failed while finding the app socket")
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("lastdb status --json did not print an object") from error
+    sock = payload.get("app_socket") if isinstance(payload, dict) else None
+    require(isinstance(sock, str) and sock, "lastdb status --json did not name the app socket")
+    path = Path(sock)
+    require(path.exists(), "the node app socket from lastdb status is not present")
+    return path
+
+
+def _progress_client(home, binary):
     """App client for one node home."""
     from lastdb_app_python import connect
-    sock = Path(home) / "apps.sock"
-    require(sock.exists(), f"the node home has no app socket at {sock}")
+    sock = _app_socket(home, binary)
     client = connect(socket_path=str(sock), app_id="lastdrive", timeout=10)
     client.check_version()
     return client
 
 
-def _progress_advertised(home):
-    client = _progress_client(home)
+def _progress_advertised(home, binary):
+    client = _progress_client(home, binary)
     reply = client.call("appFeatures")
     operations = reply.get("operations") if isinstance(reply, dict) else None
     return isinstance(operations, list) and "transfersProgress" in operations
@@ -1273,61 +1289,27 @@ def _run_capture(argv, env, *, timeout):
     return proc.stdout, proc.stderr
 
 
-def _watch_background_upload(home, sha, *, timeout):
-    """Poll one content SHA until bytes_done rises and reaches bytes_total."""
-    client = _progress_client(home)
-    samples = []
-    totals = []
-    seen = False
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def _sample_transfer_field(home, binary, sha, field, samples, totals, stop):
+    """Record one transfer field until stop is set."""
+    client = _progress_client(home, binary)
+    while not stop.is_set():
         try:
             row = _transfer_row(client, sha)
         except Exception:
             row = None
-        if row is None:
-            if seen and samples and totals and max(samples) >= max(totals):
-                break
-            if seen and samples and _bytes_rose(samples):
-                # Finished rows drop; a missing row after progress counts as done.
-                break
+        if not isinstance(row, dict):
             continue
-        seen = True
-        done = row.get("bytes_done")
-        total = row.get("bytes_total")
-        if isinstance(done, int) and not isinstance(done, bool):
-            if not samples or done != samples[-1]:
-                samples.append(done)
+        value = row.get(field)
+        if isinstance(value, int) and not isinstance(value, bool):
+            if not samples or value != samples[-1]:
+                samples.append(value)
+        if totals is None:
+            continue
+        total_key = "bytes_total" if field == "bytes_done" else "chunks_total"
+        total = row.get(total_key)
         if isinstance(total, int) and not isinstance(total, bool) and total > 0:
             if not totals or total != totals[-1]:
                 totals.append(total)
-            if isinstance(done, int) and done >= total:
-                break
-        if row.get("state") in ("complete", "failed"):
-            break
-    return samples, totals
-
-
-def _watch_sync_download(home, sha, probe, *, timeout, message):
-    """Poll until probe succeeds, sampling chunks_done for one download SHA."""
-    client = _progress_client(home)
-    samples = []
-    deadline = time.monotonic() + timeout
-
-    def probe_and_sample():
-        try:
-            row = _transfer_row(client, sha)
-        except Exception:
-            row = None
-        if isinstance(row, dict):
-            chunks = row.get("chunks_done")
-            if isinstance(chunks, int) and not isinstance(chunks, bool):
-                if not samples or chunks != samples[-1]:
-                    samples.append(chunks)
-        return probe()
-
-    value = poll_until(deadline, probe_and_sample, message)
-    return value, samples
 
 
 def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
@@ -1386,11 +1368,32 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
     print("interrupted upload left the 100 MiB file unlisted", flush=True)
 
     upload_home = Path(owner_home)
-    upload_advertised = _progress_advertised(upload_home)
+    upload_advertised = _progress_advertised(upload_home, binary)
     download_home = Path(work) / "b"
-    download_advertised = _progress_advertised(download_home)
+    download_advertised = _progress_advertised(download_home, binary)
     if upload_advertised != download_advertised:
         raise ProofError("only one device advertised transfersProgress")
+    upload_samples = []
+    upload_totals = []
+    download_samples = []
+    progress_stop = threading.Event()
+    progress_threads = []
+    if upload_advertised:
+        # Start before the retry add returns. A later poll can miss the rise
+        # if the background upload or the second-device sync has already moved.
+        upload_thread = threading.Thread(
+            target=_sample_transfer_field,
+            args=(upload_home, binary, digest, "bytes_done", upload_samples,
+                  upload_totals, progress_stop),
+            daemon=True)
+        download_thread = threading.Thread(
+            target=_sample_transfer_field,
+            args=(download_home, binary, digest, "chunks_done", download_samples,
+                  None, progress_stop),
+            daemon=True)
+        upload_thread.start()
+        download_thread.start()
+        progress_threads.extend((upload_thread, download_thread))
     added_out, added_err = _run_capture(add_argv, env, timeout=180)
     try:
         created = json.loads(added_out)
@@ -1405,48 +1408,50 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
     print(f"writer attached 100 MiB file {file_id} after retry", flush=True)
     require(not _has_progress_line(added_err),
             "file add printed progress lines without --wait")
-    transfers_out, transfers_err = _run_capture(
-        [binary, "dev", "exec", "owner", "--", "lastdb", "app", "run",
-         "lastdrive", "lastdrive", "transfers"],
-        env, timeout=30)
-    if upload_advertised:
-        upload_samples, upload_totals = _watch_background_upload(
-            upload_home, digest, timeout=180)
-        require(_bytes_rose(upload_samples),
-                "upload bytes_done did not rise after file add returned")
-        require(upload_totals and max(upload_samples) >= max(upload_totals),
-                "upload bytes_done did not reach bytes_total")
-        print("background upload bytes_done rose and reached the total", flush=True)
-    else:
-        require("transfer progress needs a newer LastDB" in (transfers_out or "")
-                or "transfer progress needs a newer LastDB" in (transfers_err or ""),
-                "transfers did not say progress needs a newer LastDB")
-        require(not _has_progress_line(transfers_out)
-                and not _has_progress_line(transfers_err),
-                "transfers printed progress lines without transfersProgress")
+    try:
+        transfers_out, transfers_err = _run_capture(
+            [binary, "dev", "exec", "owner", "--", "lastdb", "app", "run",
+             "lastdrive", "lastdrive", "transfers"],
+            env, timeout=30)
+        if upload_advertised:
+            def upload_finished():
+                if (_bytes_rose(upload_samples) and upload_totals
+                        and max(upload_samples) >= max(upload_totals)):
+                    return True
+                return None
+            poll_until(time.monotonic() + 180, upload_finished,
+                       "upload bytes_done did not rise and reach bytes_total")
+            print("background upload bytes_done rose and reached the total", flush=True)
+        else:
+            require("transfer progress needs a newer LastDB" in (transfers_out or "")
+                    or "transfer progress needs a newer LastDB" in (transfers_err or ""),
+                    "transfers did not say progress needs a newer LastDB")
+            require(not _has_progress_line(transfers_out)
+                    and not _has_progress_line(transfers_err),
+                    "transfers printed progress lines without transfersProgress")
 
-    def second_lists_large():
-        try:
-            body = second(["file", "list", "--db", database], timeout=60)
-        except ProofError:
+        def second_lists_large():
+            try:
+                body = second(["file", "list", "--db", database], timeout=60)
+            except ProofError:
+                return None
+            if not isinstance(body, dict):
+                return None
+            for row in body.get("items") or []:
+                if isinstance(row, dict) and row.get("id") == file_id:
+                    return body
             return None
-        if not isinstance(body, dict):
-            return None
-        for row in body.get("items") or []:
-            if isinstance(row, dict) and row.get("id") == file_id:
-                return body
-        return None
 
-    if download_advertised:
-        _listed, download_chunks = _watch_sync_download(
-            download_home, digest, second_lists_large, timeout=120,
-            message="the second device did not list the 100 MiB file")
-        require(_bytes_rose(download_chunks),
-                "sync download chunks_done did not rise on the second device")
-        print("sync download chunks_done rose on the second device", flush=True)
-    else:
         poll_until(time.monotonic() + 120, second_lists_large,
                    "the second device did not list the 100 MiB file")
+        if download_advertised:
+            require(_bytes_rose(download_samples),
+                    "sync download chunks_done did not rise on the second device")
+            print("sync download chunks_done rose on the second device", flush=True)
+    finally:
+        progress_stop.set()
+        for thread in progress_threads:
+            thread.join(timeout=5)
     print("second device listed the 100 MiB file", flush=True)
 
     second_home = download_home
