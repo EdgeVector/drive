@@ -56,14 +56,14 @@ homes install People while the earlier M1 and M2 story runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on the paired second device.
-Product gates run two shards in parallel, each with its own local relay and
-devices: `--shard=m1-share` covers the offline proofs, M0/M1, empty
-shared-folder create, and sharing a live folder (including retry);
-`--shard=move-roles` covers file move and RolesBox grants. No flag runs the
-full story in one process for a local proof. `--manifest` stops after the
-checkout install. Nothing in this file sleeps. A command runs once.
-`lastdb dev up` returns when the node is ready. Sync and the second node are
-polled until ready.
+Product gates run three shards in parallel, each with its own local relay:
+`--shard=m1` covers the offline proofs and M0/M1 on two devices;
+`--shard=share` covers empty shared-folder create and sharing a live folder
+(including retry); `--shard=move-roles` covers file move and RolesBox grants.
+No flag runs the full story in one process for a local proof. `--manifest`
+stops after the checkout install. Nothing in this file sleeps. A command
+runs once. `lastdb dev up` returns when the node is ready. Sync and the
+second node are polled until ready.
 """
 
 from __future__ import annotations
@@ -227,19 +227,21 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 2,
-            "product-gates must pin two EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 3,
+            "product-gates must pin three EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
     require(re.search(r"(?m)^\s*(sleep|wait)\b", gates) is None, "product-gates waits")
     require("lastdrive-lastdb-gates-required" in gates, "the aggregate required job name is missing")
-    require("lastdrive-m1-share-required" in gates
+    require("lastdrive-m1-required" in gates
+            and "lastdrive-share-required" in gates
             and "lastdrive-move-roles-required" in gates,
             "product-gates must name each shard's dual-channel required job")
-    require("bash ci/gates_command.sh m1-share" in gates
+    require("bash ci/gates_command.sh m1" in gates
+            and "bash ci/gates_command.sh share" in gates
             and "bash ci/gates_command.sh move-roles" in gates,
-            "product-gates must run both proof shards")
+            "product-gates must run all three proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -261,8 +263,8 @@ def compile_sources():
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")
-    require("m1-share|move-roles" in command,
-            "gates_command must accept the two proof shard names")
+    require("m1|share|move-roles" in command,
+            "gates_command must accept the three proof shard names")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -4502,8 +4504,8 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1-share", "move-roles"):
-        raise ProofError("shard must be m1-share, move-roles, or omitted")
+    if shard not in (None, "m1", "share", "move-roles"):
+        raise ProofError("shard must be m1, share, move-roles, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -4565,9 +4567,25 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
         ready = app_json(lastdb_env, ["check"])
         require(ready.get("ready") is True and ready.get("app") == "lastdrive",
                 "installed lastdrive check did not report ready")
-        if exercise and shard == "move-roles":
-            # Own relay/devices for file move + roles. M0/M1 and share-existing
-            # coverage lives in the m1-share shard.
+        if exercise and shard == "share":
+            # Own relay/devices for empty shared-folder create and share-existing.
+            # M0/M1, file move, and roles live on the other shards.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            paired = _pair_second_device(
+                lastdb_env, binary=binary, daemon=daemon_bin(binary), work=work,
+                database=database, drive=drive)
+            second = paired["second"]
+            second_app = paired["second_app"]
+            prove_shared_folder_create(lastdb_env, database, second=second_app)
+            prove_share_existing_folder(lastdb_env, database, second=second_app)
+        elif exercise and shard == "move-roles":
+            # Own relay/devices for file move + roles. M0/M1 and share coverage
+            # live on the other shards.
             turned = app_json(lastdb_env, ["setting", "on"])
             database = turned.get("database")
             drive = turned.get("drive")
@@ -4890,9 +4908,9 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
             measure_attached_files(lambda args: app_json(lastdb_env, args), database)
             measure_attached_files(second_app, database)
             print("full M1 story passed on two devices", flush=True)
-            prove_shared_folder_create(lastdb_env, database, second=second_app)
-            prove_share_existing_folder(lastdb_env, database, second=second_app)
             if shard is None:
+                prove_shared_folder_create(lastdb_env, database, second=second_app)
+                prove_share_existing_folder(lastdb_env, database, second=second_app)
                 prove_file_move_across(
                     lastdb_env, database, second=second_app,
                     shared_id=movebox_id, movebox_link=movebox_link,
@@ -4944,10 +4962,10 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1-share", "move-roles"):
-        raise ProofError("shard must be m1-share or move-roles")
+    if shard not in (None, "m1", "share", "move-roles"):
+        raise ProofError("shard must be m1, share, or move-roles")
     compile_sources()
-    if shard in (None, "m1-share"):
+    if shard in (None, "m1"):
         prove_replay_order_independence()
         prove_version_order_independence()
         prove_conflict_order_independence()

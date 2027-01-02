@@ -21,19 +21,32 @@ permissions:
   contents: read
 
 jobs:
-  m1-share:
-    name: M1 and share
+  m1:
+    name: M1
     permissions:
       contents: read
     uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@fc6a0f1858d73d9c90bfb2f38333714629510855
     with:
       stable-refresh: ${{ (github.event_name == 'schedule' && contains(github.workflow_ref, '/.github/workflows/product-gates.yml@')) || (github.event_name == 'workflow_dispatch' && inputs.stable_refresh == true) }}
       setup-command: bash ci/gates_prepare.sh
-      command: bash ci/gates_command.sh m1-share
+      command: bash ci/gates_command.sh m1
       python-version: "3.12"
       # Prebuilt lastdb/lastdbd on macos-15. Each shard owns a local relay.
       timeout-minutes: 7
-      required-job-name: lastdrive-m1-share-required
+      required-job-name: lastdrive-m1-required
+
+  share:
+    name: Share
+    permissions:
+      contents: read
+    uses: EdgeVector/.github/.github/workflows/app-lastdb-gates.yml@fc6a0f1858d73d9c90bfb2f38333714629510855
+    with:
+      stable-refresh: ${{ (github.event_name == 'schedule' && contains(github.workflow_ref, '/.github/workflows/product-gates.yml@')) || (github.event_name == 'workflow_dispatch' && inputs.stable_refresh == true) }}
+      setup-command: bash ci/gates_prepare.sh
+      command: bash ci/gates_command.sh share
+      python-version: "3.12"
+      timeout-minutes: 7
+      required-job-name: lastdrive-share-required
 
   move-roles:
     name: Move and roles
@@ -50,17 +63,19 @@ jobs:
 
   lastdb-gates-required:
     name: lastdrive-lastdb-gates-required
-    needs: [m1-share, move-roles]
+    needs: [m1, share, move-roles]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every proof shard on both channels
         env:
-          M1_SHARE: ${{ needs.m1-share.result }}
+          M1: ${{ needs.m1.result }}
+          SHARE: ${{ needs.share.result }}
           MOVE_ROLES: ${{ needs.move-roles.result }}
         run: |
           set -euo pipefail
-          echo "m1-share=$M1_SHARE move-roles=$MOVE_ROLES"
-          test "$M1_SHARE" = success
+          echo "m1=$M1 share=$SHARE move-roles=$MOVE_ROLES"
+          test "$M1" = success
+          test "$SHARE" = success
           test "$MOVE_ROLES" = success
