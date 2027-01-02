@@ -4,6 +4,7 @@ from drive import create_drive, show_action, write_action
 from errors import AppError
 from files import add_file, get_file, get_version, list_files, list_versions, open_file, replace_file
 from move import move_file
+from pin import list_pins, pin_folder, unpin_folder
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
 from share import (
     accept_share,
@@ -114,6 +115,20 @@ def dispatch(client, args):
         if args.verb == "list":
             return list_team_drives(client)
         raise AppError("unknown command")
+    if args.noun == "pinned":
+        require_on(client)
+        database = getattr(args, "db", None)
+        if database:
+            database_name(database)
+        return list_pins(client, database)
+    if args.noun == "pin":
+        require_on(client)
+        database_name(args.db)
+        return pin_folder(client, args.db, args.folder_id)
+    if args.noun == "unpin":
+        require_on(client)
+        database_name(args.db)
+        return unpin_folder(client, args.db, args.folder_id)
     require_on(client)
     if args.noun == "activity":
         database_name(args.db)

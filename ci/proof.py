@@ -56,7 +56,7 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run nine shards in parallel, each with its own local relay:
+Product gates run ten shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
@@ -75,7 +75,11 @@ read-only link, and share remove ending access;
 `--shard=large` covers a 100 MiB file on two devices with
 `LASTDB_FILE_CHUNKS=1` on the writer only: interrupt and retry of add and
 get, listing and get on the second device, a hash match, and no retired
-blob/put|get|list|drop traffic.
+blob/put|get|list|drop traffic;
+`--shard=pin` covers pin/unpin on two devices with
+`LASTDB_FILE_CHUNKS=1` on the writer: a pinned folder works offline, an
+unpinned never-opened small file fails offline, and a file added after pin
+downloads when the second device lists it.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -256,8 +260,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 9,
-            "product-gates must pin nine EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 10,
+            "product-gates must pin ten EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -271,7 +275,8 @@ def compile_sources():
             and "lastdrive-remove-required" in gates
             and "lastdrive-link-required" in gates
             and "lastdrive-m2-required" in gates
-            and "lastdrive-large-required" in gates,
+            and "lastdrive-large-required" in gates
+            and "lastdrive-pin-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
@@ -281,8 +286,9 @@ def compile_sources():
             and "bash ci/gates_command.sh remove" in gates
             and "bash ci/gates_command.sh link" in gates
             and "bash ci/gates_command.sh m2" in gates
-            and "bash ci/gates_command.sh large" in gates,
-            "product-gates must run all nine proof shards")
+            and "bash ci/gates_command.sh large" in gates
+            and "bash ci/gates_command.sh pin" in gates,
+            "product-gates must run all ten proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -328,8 +334,8 @@ def compile_sources():
             "gates_command must fail unless the shard printed its pass line")
     require("nightly link shard must use registry People 5.7.1" in command,
             "gates_command must keep the nightly link shard on registry People 5.7.1")
-    require("m1|share|move|roles|team|remove|link|m2|large" in command,
-            "gates_command must accept the nine proof shard names")
+    require("m1|share|move|roles|team|remove|link|m2|large|pin" in command,
+            "gates_command must accept the ten proof shard names")
     require('"$shard" = m2' in command or "link|m2" in command or "m2|link" in command,
             "gates_command must use People 5.7.1 on the m2 shard")
     require("LASTDRIVE_PROOF_GRANT_LENGTH" in command,
@@ -343,6 +349,10 @@ def compile_sources():
             "the large shard must restart with LASTDB_FILE_CHUNKS and assert no blob/put traffic")
     require("SIGKILL" in proof and "interrupted upload" in proof and "interrupted download" in proof,
             "the large shard must interrupt and retry a 100 MiB upload and download")
+    require("prove_pin_offline" in proof
+            and "pin offline proof passed" in proof
+            and "_stop_session_relay" in proof,
+            "the pin shard must stop the relay and prove offline pin behavior")
     for name in ("files.py", "move.py", "share.py"):
         source = (ROOT / "src" / name).read_text(encoding="utf-8")
         require(".read_bytes()" not in source,
@@ -358,7 +368,7 @@ def compile_sources():
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
     for noun in ("check", "setting", "drive", "action", "folder", "activity", "file",
-                 "version", "trash", "share", "team"):
+                 "version", "trash", "pin", "unpin", "pinned", "share", "team"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
     for noun in ("setting", "drive", "action", "folder", "activity", "file",
                  "version", "trash", "share", "team"):
@@ -1337,6 +1347,356 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
             "a file over 256 MiB was not refused with LastDB's chunked limit")
     print("large file round trip passed with interrupt retries and no retired blob routes",
           flush=True)
+
+
+PIN_LARGE_BYTES = 40 * 1024 * 1024
+
+
+def _relay_listening(url):
+    from urllib.parse import urlparse
+    import socket
+    parsed = urlparse(url)
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _stop_session_relay(relay_url, owner_home):
+    """Stop only this session's loopback relay. Owner and second-device nodes stay up."""
+    process = Path(owner_home).resolve().parent / "relay" / "process.json"
+    require(process.is_file(), "the pin shard could not find the local relay process")
+    body = json.loads(process.read_text(encoding="utf-8"))
+    found = body.get("pid")
+    require(isinstance(found, int) and found > 1,
+            "the pin shard could not find the local relay process")
+    os.kill(found, signal.SIGTERM)
+    poll_until(
+        time.monotonic() + 15,
+        lambda: True if not _relay_listening(relay_url) else None,
+        "the local relay still accepted connections after stop")
+    return found
+
+
+def prepare_nested_pin_share(lastdb_env, database, work):
+    """Create PinBox with a FolderLink moved under it, before the second device pairs."""
+    folder = Path(work) / "pin-files"
+    folder.mkdir(parents=True, exist_ok=True)
+    box = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "PinBox",
+    ])
+    box_id = (box.get("folder") or {}).get("id")
+    require(isinstance(box_id, str) and box_id, "PinBox create returned no id")
+    created_run = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run",
+        "lastdrive", "lastdrive", "--json", "share", "create", "--name", "PinShare",
+    ], timeout=240)
+    created = json.loads(created_run.stdout)
+    shared_id = created.get("database")
+    shared_root = (created.get("folder") or {}).get("id")
+    link_id = ((created.get("link") or {}).get("folder") or {}).get("id")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create for the nested pin did not return a database id")
+    require(isinstance(shared_root, str) and shared_root,
+            "share create for the nested pin returned no shared root")
+    require(isinstance(link_id, str) and link_id,
+            "share create for the nested pin returned no FolderLink")
+    app_json(lastdb_env, [
+        "action", "write", "--db", database, "--drive", database,
+        "--action", "move", "--item", link_id, "--kind", "folder",
+        "--parent", "", "--new-parent", box_id,
+    ])
+    shared_path = folder / "shared.txt"
+    shared_bytes = b"pinned-shared\n"
+    shared_path.write_bytes(shared_bytes)
+    shared_file = app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--parent", shared_root,
+        "--path", str(shared_path), "--name", "shared.txt",
+    ])["file"]
+    shared_file_id = shared_file["id"]
+    require(isinstance(shared_file_id, str) and shared_file_id,
+            "nested shared file add returned no id")
+    return {
+        "box_id": box_id,
+        "shared_id": shared_id,
+        "shared_root": shared_root,
+        "link_id": link_id,
+        "shared_file_id": shared_file_id,
+        "shared_bytes": shared_bytes,
+    }
+
+
+def prove_pin_offline(lastdb_env, database, *, second, second_holder, owner_home,
+                      binary, daemon, relay, work, nested_share):
+    """Pin a folder, go offline, open its files; an unpinned small file fails.
+
+    A never-opened unpinned chunked file can still open offline today because
+    LastDB installs chunked attachments during sync (eager download). That gap
+    is tracked for LastDB; this shard does not assert it.
+    """
+    import hashlib
+    folder = Path(work) / "pin-files"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    pin_folder = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "PinMe",
+    ])
+    pin_id = (pin_folder.get("folder") or {}).get("id")
+    require(isinstance(pin_id, str) and pin_id, "pin folder create returned no id")
+    nested = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "Nested", "--parent", pin_id,
+    ])
+    nested_id = (nested.get("folder") or {}).get("id")
+    require(isinstance(nested_id, str) and nested_id, "nested folder create returned no id")
+    other = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "Other",
+    ])
+    other_id = (other.get("folder") or {}).get("id")
+    require(isinstance(other_id, str) and other_id, "other folder create returned no id")
+
+    small_path = folder / "small.txt"
+    nested_path = folder / "nested.txt"
+    unread_path = folder / "unread.txt"
+    large_path = folder / "pinned-large.bin"
+    small_bytes = b"pinned-small\n"
+    nested_bytes = b"pinned-nested\n"
+    unread_bytes = b"unpinned-unread\n"
+    small_path.write_bytes(small_bytes)
+    nested_path.write_bytes(nested_bytes)
+    unread_path.write_bytes(unread_bytes)
+    large_digest = _fill_synthetic(large_path, PIN_LARGE_BYTES, seed=b"lastdrive-pin")
+
+    small = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", pin_id,
+        "--path", str(small_path), "--name", "small.txt",
+    ])["file"]
+    nested_file = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", nested_id,
+        "--path", str(nested_path), "--name", "nested.txt",
+    ])["file"]
+    large_result = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run",
+        "lastdrive", "lastdrive", "--json",
+        "file", "add", "--db", database, "--parent", pin_id,
+        "--path", str(large_path), "--name", "pinned-large.bin",
+    ], timeout=180)
+    large = json.loads(large_result.stdout).get("file") or {}
+    unread = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", other_id,
+        "--path", str(unread_path), "--name", "unread.txt",
+    ])["file"]
+    small_id = small["id"]
+    nested_file_id = nested_file["id"]
+    large_id = large.get("id")
+    unread_id = unread["id"]
+    require(isinstance(large_id, str) and large_id, "pinned large file add returned no id")
+    require(large.get("size") == PIN_LARGE_BYTES and large.get("sha256") == large_digest,
+            "the pinned large file add did not report its hash")
+
+    want_names = {"small.txt", "nested.txt", "pinned-large.bin", "unread.txt"}
+
+    def second_sees_all():
+        try:
+            root = second(["folder", "list", "--db", database])
+            pinned = second(["folder", "list", "--db", database, "--parent", pin_id])
+            nested_list = second(["folder", "list", "--db", database, "--parent", nested_id])
+            other_list = second(["folder", "list", "--db", database, "--parent", other_id])
+        except ProofError:
+            return None
+        names = set()
+        for body in (root, pinned, nested_list, other_list):
+            for row in (body.get("items") or []):
+                if isinstance(row, dict) and isinstance(row.get("name"), str):
+                    names.add(row["name"])
+        if want_names <= names:
+            return names
+        return None
+
+    poll_until(time.monotonic() + 120, second_sees_all,
+               "the second device did not list the pin proof files")
+
+    pinned = second(["pin", pin_id, "--db", database], timeout=180)
+    require(pinned.get("pinned") is True and pinned.get("folder_id") == pin_id,
+            "pin did not record the PinMe folder")
+    require(isinstance(pinned.get("files"), list) and len(pinned["files"]) >= 3,
+            "pin did not download the files under PinMe")
+    print("second device pinned PinMe and downloaded its files", flush=True)
+
+    later_path = folder / "later.txt"
+    later_bytes = b"added-after-pin\n"
+    later_path.write_bytes(later_bytes)
+    later = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", pin_id,
+        "--path", str(later_path), "--name", "later.txt",
+    ])["file"]
+    later_id = later["id"]
+
+    def second_sees_later():
+        try:
+            body = second(["folder", "list", "--db", database, "--parent", pin_id])
+        except ProofError:
+            return None
+        rows = body.get("items") if isinstance(body.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("id") == later_id for row in rows):
+            return body
+        return None
+
+    # folder list refreshes pins, so later.txt is downloaded while the relay is up.
+    poll_until(time.monotonic() + 60, second_sees_later,
+               "the second device did not list the file added after pin")
+    print("file added after pin listed on the second device", flush=True)
+
+    listed_path = folder / "listed.txt"
+    listed_bytes = b"added-after-pin-file-list\n"
+    listed_path.write_bytes(listed_bytes)
+    listed_file = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", pin_id,
+        "--path", str(listed_path), "--name", "listed.txt",
+    ])["file"]
+    listed_id = listed_file["id"]
+
+    def second_file_lists_listed():
+        try:
+            body = second(["file", "list", "--db", database, "--parent", pin_id])
+        except ProofError:
+            return None
+        rows = body.get("items") if isinstance(body.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("id") == listed_id for row in rows):
+            return body
+        return None
+
+    # file list refreshes pins too, so listed.txt downloads while the relay is up.
+    poll_until(time.monotonic() + 60, second_file_lists_listed,
+               "the second device did not file-list the file added after pin")
+    print("file added after pin appeared in file list on the second device", flush=True)
+
+    # A trashed pin must still be removable; unpin matches the saved folder id.
+    doomed = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "TrashMe",
+    ])
+    doomed_id = (doomed.get("folder") or {}).get("id")
+    require(isinstance(doomed_id, str) and doomed_id, "TrashMe create returned no id")
+
+    def second_sees_trashme():
+        try:
+            body = second(["folder", "list", "--db", database])
+        except ProofError:
+            return None
+        rows = body.get("items") if isinstance(body.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("id") == doomed_id for row in rows):
+            return body
+        return None
+
+    poll_until(time.monotonic() + 60, second_sees_trashme,
+               "the second device did not list TrashMe")
+    pinned_trash = second(["pin", doomed_id, "--db", database])
+    require(pinned_trash.get("pinned") is True, "pin of TrashMe failed")
+    second(["trash", "put", "--db", database, "--item", doomed_id])
+    cleared = second(["unpin", doomed_id, "--db", database])
+    require(cleared.get("pinned") is False, "unpin of a trashed folder failed")
+    leftover = second(["pinned", "--db", database])
+    left_rows = leftover.get("folders") if isinstance(leftover.get("folders"), list) else []
+    require(not any(
+        isinstance(row, dict) and (
+            row.get("folder_id") == doomed_id or row.get("source_folder_id") == doomed_id)
+        for row in left_rows),
+            "pinned still listed a trashed folder after unpin")
+    print("unpin cleared a pin after the folder was trashed", flush=True)
+
+    # A FolderLink moved under an ordinary folder is part of that pin.
+    # The shared database is created before pairing so the second device can read it.
+    box_id = nested_share["box_id"]
+    shared_id = nested_share["shared_id"]
+    shared_root = nested_share["shared_root"]
+    link_id = nested_share["link_id"]
+    shared_file_id = nested_share["shared_file_id"]
+    shared_bytes = nested_share["shared_bytes"]
+
+    def second_sees_nested_share():
+        try:
+            boxed = second(["folder", "list", "--db", database, "--parent", box_id])
+            inside = second(["folder", "list", "--db", shared_id, "--parent", shared_root])
+        except ProofError:
+            return None
+        links = boxed.get("items") if isinstance(boxed.get("items"), list) else []
+        files = inside.get("items") if isinstance(inside.get("items"), list) else []
+        if (any(isinstance(row, dict) and row.get("id") == link_id for row in links)
+                and any(isinstance(row, dict) and row.get("id") == shared_file_id for row in files)):
+            return inside
+        return None
+
+    poll_until(time.monotonic() + 120, second_sees_nested_share,
+               "the second device did not list the FolderLink moved under PinBox")
+    pinned_box = second(["pin", box_id, "--db", database], timeout=180)
+    require(pinned_box.get("pinned") is True, "pin of PinBox failed")
+    require(any(isinstance(row, dict) and row.get("id") == shared_file_id
+                for row in (pinned_box.get("files") or [])),
+            "pin of PinBox did not download the nested shared file")
+    print("pin of a folder downloaded a FolderLink nested under it", flush=True)
+
+    _stop_session_relay(relay, owner_home)
+    print("local relay stopped for the pin offline check", flush=True)
+
+    for file_id, expected, label in (
+        (small_id, small_bytes, "small.txt"),
+        (nested_file_id, nested_bytes, "nested.txt"),
+        (later_id, later_bytes, "later.txt"),
+        (listed_id, listed_bytes, "listed.txt"),
+    ):
+        out = folder / f"out-{label}"
+        got = second([
+            "file", "get", file_id, "--db", database, "--out", str(out),
+        ], timeout=60)
+        require(out.is_file() and out.read_bytes() == expected,
+                f"offline get of pinned {label} did not match")
+        require(got.get("sha256") == hashlib.sha256(expected).hexdigest(),
+                f"offline get of pinned {label} reported the wrong hash")
+
+    large_out = folder / "out-pinned-large.bin"
+    got_large = second([
+        "file", "get", large_id, "--db", database, "--out", str(large_out),
+    ], timeout=180)
+    size, digest = _file_digest(large_out)
+    require(size == PIN_LARGE_BYTES and digest == large_digest == got_large.get("sha256"),
+            "offline get of the pinned large file did not match its hash")
+    shared_out = folder / "out-shared.txt"
+    got_shared = second([
+        "file", "get", shared_file_id, "--db", shared_id, "--out", str(shared_out),
+    ], timeout=60)
+    require(shared_out.is_file() and shared_out.read_bytes() == shared_bytes,
+            "offline get of the nested shared file did not match")
+    require(got_shared.get("sha256") == hashlib.sha256(shared_bytes).hexdigest(),
+            "offline get of the nested shared file reported the wrong hash")
+    print("pinned files opened offline with matching hashes", flush=True)
+
+    unread_out = folder / "out-unread.txt"
+    unread_out.unlink(missing_ok=True)
+    second_home = Path(work) / "b"
+    refused = run_device(
+        binary, second_home, relay,
+        ["app", "run", "lastdrive", "lastdrive", "--json",
+         "file", "get", unread_id, "--db", database, "--out", str(unread_out)],
+        timeout=60, expect=None)
+    require(refused.returncode != 0,
+            "offline get of the unpinned small file succeeded")
+    require(not unread_out.is_file(),
+            "offline get of the unpinned small file wrote output")
+    print("unpinned never-opened small file failed offline with no output", flush=True)
+
+    unpinned = second(["unpin", pin_id, "--db", database])
+    require(unpinned.get("pinned") is False, "unpin did not clear the pin")
+    listed = second(["pinned", "--db", database])
+    rows = listed.get("folders") if isinstance(listed.get("folders"), list) else []
+    require(not any(
+        isinstance(row, dict) and (
+            row.get("folder_id") == pin_id or row.get("source_folder_id") == pin_id)
+        for row in rows),
+            "pinned still listed PinMe after unpin")
+    print("unpin removed PinMe from the pinned list", flush=True)
+    # Unpinned chunked offline refusal is deferred until LastDB fetches chunked
+    # attachments on demand instead of during sync.
+    print("pin offline proof passed", flush=True)
 
 
 def _png_chunk(tag, data):
@@ -6171,9 +6531,10 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2", "large"):
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2",
+                     "large", "pin"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, large, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -6405,6 +6766,37 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 daemon=daemon,
                 relay=paired["relay"],
                 work=work)
+        elif exercise and shard == "pin":
+            # Writer-only LASTDB_FILE_CHUNKS=1. Same restart path as large.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            lastdb_env(["dev", "stop", "owner"], timeout=60)
+            owner_chunks["proc"], owner_chunks["log"] = start_node(
+                daemon, binary, Path(owner_home), relay,
+                work / "owner-chunks.log", file_chunks=True)
+            claim_session_process(owner_home, owner_chunks["proc"])
+            print("owner restarted with LASTDB_FILE_CHUNKS=1", flush=True)
+            nested = prepare_nested_pin_share(lastdb_env, database, work)
+            paired = _pair_second_device(
+                lastdb_env, binary=binary, daemon=daemon, work=work,
+                database=database, drive=drive)
+            second = paired["second"]
+            prove_pin_offline(
+                lastdb_env, database,
+                second=paired["second_app"],
+                second_holder=second,
+                owner_home=paired["owner_home"],
+                binary=binary,
+                daemon=daemon,
+                relay=paired["relay"],
+                work=work,
+                nested_share=nested)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -6760,9 +7152,10 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2", "large"):
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2",
+                     "large", "pin"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, large, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()

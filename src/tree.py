@@ -433,6 +433,9 @@ def list_folder(client, database, *, parent_id=""):
         link = folder_link(client, database, parent_id)
         if link is not None:
             linked = follow_shared_folder(client, database, parent_id, link)
+            # Listing a FolderLink is when this device sees the shared tree.
+            from pin import refresh_pins_for_database
+            refresh_pins_for_database(client, link["database_id"])
             return {
                 "database": database,
                 "drive": drive,
@@ -454,6 +457,10 @@ def list_folder(client, database, *, parent_id=""):
     attach_thumbnails(
         client, database, children, drive=drive, items=items, actions=actions)
     children.sort(key=lambda item: (item["name"], item["id"]))
+    # A listing is when this device sees the tree. Download newly synced files
+    # under pins here; LastDrive has no follower process of its own.
+    from pin import refresh_pins_for_database
+    refresh_pins_for_database(client, database)
     return {
         "database": database,
         "drive": drive,

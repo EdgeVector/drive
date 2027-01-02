@@ -7,14 +7,15 @@
 # Org team drives. remove covers share remove / grant ending. link covers
 # Deliver public-read links. m2 is the short cross-feature M2 story. large
 # covers a 100 MiB file with LASTDB_FILE_CHUNKS=1 on the writer only, including
-# interrupt-and-retry of add and get. Each shard brings up its own local
-# relay; share, m1, move, and large also pair a second local device. Roles,
-# team, remove, link, and m2 do not pair a second device.
+# interrupt-and-retry of add and get. pin covers keep-on-this-device offline
+# folders with LASTDB_FILE_CHUNKS=1 on the writer. Each shard brings up its own
+# local relay; share, m1, move, large, and pin also pair a second local device.
+# Roles, team, remove, link, and m2 do not pair a second device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2|large>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove|link|m2|large|pin>}"
 case "$shard" in
-  m1|share|move|roles|team|remove|link|m2|large) ;;
+  m1|share|move|roles|team|remove|link|m2|large|pin) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2
