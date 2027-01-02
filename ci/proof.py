@@ -1188,23 +1188,32 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
     ]
     env = _large_process_env(binary)
     print("+ " + " ".join(shlex.quote(part) for part in add_argv), flush=True)
+    owner_data = Path(owner_home).resolve().parent / "apps" / Path(owner_home).name / "lastdrive" / "data"
     uploader = subprocess.Popen(
         add_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         cwd=ROOT, env=env)
     upload_killed = False
     deadline = time.monotonic() + 180
     while uploader.poll() is None and time.monotonic() < deadline:
-        # Observable: the add process is still running after launch.
-        uploader.send_signal(signal.SIGKILL)
-        upload_killed = True
-        break
+        versions = owner_data / "file-versions"
+        started = False
+        if versions.is_dir():
+            for path in versions.rglob("*"):
+                if path.is_file() and path.name in ("bytes.partial", "bytes"):
+                    started = True
+                    break
+        if started and uploader.poll() is None:
+            # Observable: LastDrive has started the private snapshot copy.
+            uploader.send_signal(signal.SIGKILL)
+            upload_killed = True
+            break
     try:
         uploader.wait(timeout=30)
     except subprocess.TimeoutExpired as error:
         uploader.kill()
         uploader.wait(timeout=10)
         raise ProofError("interrupted upload did not exit") from error
-    require(upload_killed, "the interrupted upload finished before it could be killed")
+    require(upload_killed, "the interrupted upload finished before the snapshot copy started")
     listed = app_json(lastdb_env, ["file", "list", "--db", database])
     names = [
         row.get("name") for row in listed.get("items") or []
@@ -1264,10 +1273,15 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
         bproc = second_holder.get("proc")
         require(bproc is not None and bproc.poll() is None,
                 "the second device was not running during download")
-        # Observable: get is in flight and B's daemon is still up.
-        bproc.send_signal(signal.SIGKILL)
-        download_killed = True
-        break
+        files_dir = Path(work) / "b-apps" / "lastdrive" / "data" / "files"
+        started = placed.exists()
+        if not started and files_dir.is_dir():
+            started = any(path.is_file() for path in files_dir.iterdir())
+        if started and getter.poll() is None and not out.exists():
+            # Observable: LastDB has started placing the attached file.
+            bproc.send_signal(signal.SIGKILL)
+            download_killed = True
+            break
     try:
         getter.wait(timeout=30)
     except subprocess.TimeoutExpired as error:
@@ -1280,7 +1294,7 @@ def prove_large_file(lastdb_env, database, *, second, second_holder, owner_home,
         except subprocess.TimeoutExpired:
             second_holder["proc"].kill()
             second_holder["proc"].wait(timeout=10)
-    require(download_killed, "the interrupted download finished before the daemon could be killed")
+    require(download_killed, "the interrupted download finished before placement started")
     require(not out.exists(), "interrupted download left an output file")
     print("interrupted download left no output file", flush=True)
 

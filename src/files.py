@@ -37,6 +37,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import tempfile
 from pathlib import Path
 
 from drive import FILE_SCHEMA, _stamp_text, action_id, latest_action_id, prepare_action, require_name
@@ -249,7 +250,10 @@ def _copy_checked(source, *, out, expected_size, expected_hash):
     """Copy a placed file to out without loading it, then check size and hash."""
     destination = Path(out)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(destination.name + ".partial")
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=destination.name + ".", suffix=".partial", dir=destination.parent)
+    os.close(handle)
+    temporary = Path(tmp_name)
     try:
         shutil.copyfile(source, temporary)
         written_size, written_hash = _digest(temporary)
@@ -986,7 +990,7 @@ def open_file(client, database, *, file_id, out=None):
     }
     if kind == "text":
         try:
-            with loaded["path"].open("r", encoding="utf-8") as handle:
+            with loaded["path"].open("r", encoding="utf-8", newline="") as handle:
                 result["text"] = handle.read()
         except UnicodeDecodeError as error:
             raise AppError("preview only opens UTF-8 text; use file get") from error
