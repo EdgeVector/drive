@@ -64,3 +64,27 @@ def require_grant(client, database):
     if may_flags(client, database)["grant"]:
         return
     raise AppError("only the owner can grant access")
+
+
+def require_owner_remove(client, database):
+    if may_flags(client, database)["grant"]:
+        return
+    raise AppError("only the owner can remove access")
+
+
+def can_read(client, database):
+    """True when this node may still read the shared database."""
+    row = None
+    for item in client.databases_list().get("databases") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("id") == database or item.get("name") == database:
+            row = item
+            break
+    if not row:
+        return False
+    may = row.get("may") if isinstance(row.get("may"), dict) else None
+    if may is None:
+        # Local-only databases without may keep full access.
+        return True
+    return may.get("read") is True

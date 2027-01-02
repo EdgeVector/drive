@@ -4,14 +4,14 @@
 # disposable-node M0/M1 story on two devices. share covers empty shared-folder
 # create and share create --folder from live content (including retry).
 # move covers file move both ways. roles covers RolesBox grants. team covers
-# Org team drives. Each shard brings up its own local relay; share, m1, and
-# move also pair a second local device. Roles and team do not pair a second
-# device.
+# Org team drives. remove covers share remove / grant ending. Each shard brings
+# up its own local relay; share, m1, and move also pair a second local device.
+# Roles, team, and remove do not pair a second device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove>}"
 case "$shard" in
-  m1|share|move|roles|team) ;;
+  m1|share|move|roles|team|remove) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2

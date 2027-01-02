@@ -64,14 +64,20 @@ matches. A conflict copy is copied even when its original file has moved out of
 that folder. When the folder name is already at the personal root, the link is
 named `NAME (shared)`. `folder list` on the personal drive shows the link, and
 listing it follows into the shared database. `share accept` also places a
-FolderLink in the member's My Drive. `lastdrive team create --name NAME` creates
-an Org team drive through People, attaches LastDrive, and links it with
-FolderLink `kind=team`. `team open` links an Org database only for its
-publisher; members join with `share grant` / `share accept`. Writers need write
-to attach files. Pairing copies shared databases
-that already exist, so a second device paired after the shared folder exists
-can list that folder. A create, add, or move into that
-link folder is refused; write in the shared database with `--db NAME`. It grants
+FolderLink in the member's My Drive. `lastdrive share remove FOLDER --person
+NAME` stops renewing that person's grant (owner only). Access ends at the
+current grant end; there is no revoke. `share remove` prints when access ends
+and that renewal has stopped. `share members` shows each `access_until` date
+and a pending end after remove. Files the member already downloaded stay on
+their device. Their FolderLink stays in My Drive; listing or opening the
+shared folder after the end fails with `access to FOLDER ended on DATE`.
+`lastdrive team create --name NAME` creates an Org team drive through People,
+attaches LastDrive, and links it with FolderLink `kind=team`. `team open`
+links an Org database only for its publisher; members join with `share grant`
+/ `share accept`. Writers need write to attach files. Pairing copies shared
+databases that already exist, so a second device paired after the shared
+folder exists can list that folder. A create, add, or move into that link
+folder is refused; write in the shared database with `--db NAME`. It grants
 nobody. `lastdrive file move FILE_ID --db SOURCE --to-db DEST` copies a live file
 into another drive database, checks every hash, then trashes the original, in
 both directions between the personal drive and a shared folder. An interrupted
@@ -86,5 +92,5 @@ and FolderLink.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, and team-drive proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

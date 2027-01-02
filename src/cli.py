@@ -166,9 +166,30 @@ def parser():
     share_accept.add_argument(
         "--name",
         help="Local database name")
+    share_remove = share.add_parser(
+        "remove", parents=[shared],
+        help=(
+            "Stop renewing one person's grant. Access ends at the current grant "
+            "end; there is no revoke. Files already downloaded stay on their "
+            "device. Only the owner can remove"
+        ),
+        description=(
+            "Stop renewing one person's grant. Access ends at the current grant "
+            "end; there is no revoke. Files already downloaded stay on their "
+            "device. Only the owner can remove."
+        ))
+    share_remove.add_argument(
+        "folder",
+        help="Shared folder or team drive name, FolderLink id, or database id")
+    share_remove.add_argument(
+        "--person", required=True,
+        help="Saved People contact name")
     share_members = share.add_parser(
         "members", parents=[shared],
-        help="List who has access and whether proposals wait on the owner")
+        help=(
+            "List who has access, each access_until date, and whether a remove "
+            "is pending until that end"
+        ))
     share_members.add_argument(
         "folder",
         help="Shared folder or team drive name, FolderLink id, or database id")

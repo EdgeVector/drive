@@ -65,10 +65,23 @@ def _people_failure(result, fallback):
     raise AppError(detail)
 
 
-def _run_people(argv, *, timeout=180, stdin=None):
+def _proof_grant_length():
+    """Optional short People grant length for the remove proof only.
+
+    Production grants keep People's default. The remove shard sets
+    LASTDRIVE_PROOF_GRANT_LENGTH so share grant writes a short period.
+    """
+    value = os.environ.get("LASTDRIVE_PROOF_GRANT_LENGTH")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _run_people(argv, *, timeout=180, stdin=None, root_flags=None):
     people = _people_command()
     home = _home()
-    full = [people, "--data-dir", home, "--json", *argv]
+    extra = [flag for flag in (root_flags or ()) if isinstance(flag, str) and flag]
+    full = [people, "--data-dir", home, "--json", *extra, *argv]
     try:
         result = subprocess.run(
             full, capture_output=True, text=True, timeout=timeout,
@@ -222,11 +235,15 @@ def grant_role(database, person, role):
     person = person.strip()
     if role not in _ROLES:
         raise AppError("role must be read, submit, or write")
+    # Root --grant-length only when the remove proof asks for a short period.
+    length = _proof_grant_length()
+    root_flags = ("--grant-length", length) if length else ()
     applied = None
     for _attempt in range(4):
         if applied is None:
             preview = _run_people(
-                ["grant", "set", database, person, "--role", role], timeout=120)
+                ["grant", "set", database, person, "--role", role],
+                timeout=120, root_flags=root_flags)
             if not isinstance(preview, dict):
                 raise AppError("People did not preview the grant")
             token = preview.get("token")
@@ -235,6 +252,40 @@ def grant_role(database, person, role):
             try:
                 applied = _run_people(
                     ["grant", "set", database, person, "--role", role,
+                     "--apply", "--token", token],
+                    timeout=180, root_flags=root_flags)
+            except AppError as error:
+                if "sharing changed since the preview" in str(error):
+                    applied = None
+                    continue
+                raise
+        else:
+            applied = _run_people(
+                ["db", "retry", database], timeout=180, root_flags=root_flags)
+        if _grant_confirmed(applied, database):
+            return applied
+    raise AppError("People did not confirm the grant")
+
+
+def grant_remove(database, person):
+    """Preview then apply People grant remove: renewal stops at the current end."""
+    database = _database_id(database)
+    if not isinstance(person, str) or not person.strip():
+        raise AppError("name the person with --person")
+    person = person.strip()
+    applied = None
+    for _attempt in range(4):
+        if applied is None:
+            preview = _run_people(
+                ["grant", "remove", database, person], timeout=120)
+            if not isinstance(preview, dict):
+                raise AppError("People did not preview the grant remove")
+            token = preview.get("token")
+            if not isinstance(token, str) or not token:
+                raise AppError("People did not return a grant remove preview token")
+            try:
+                applied = _run_people(
+                    ["grant", "remove", database, person,
                      "--apply", "--token", token],
                     timeout=180)
             except AppError as error:
@@ -246,7 +297,7 @@ def grant_role(database, person, role):
             applied = _run_people(["db", "retry", database], timeout=180)
         if _grant_confirmed(applied, database):
             return applied
-    raise AppError("People did not confirm the grant")
+    raise AppError("People did not confirm the grant remove")
 
 
 def mint_consent(database, person, out_path):

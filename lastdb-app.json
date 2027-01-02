@@ -1,7 +1,7 @@
 {
   "app_id": "lastdrive",
   "app_api_version": 6,
-  "version": "0.0.22",
+  "version": "0.0.23",
   "source": "https://github.com/EdgeVector/drive.git",
   "audience": "public",
   "metadata": {
@@ -105,7 +105,7 @@
     {
       "name": "FolderLink",
       "descriptive_name": "Folder link",
-      "purpose_statement": "In the personal drive only: this folder is really the shared database with this id. The hash coordinate is the folder id. Optional kind marks a team drive. A well-known marker record in the shared database itself may carry the same kind so members learn it after accept.",
+      "purpose_statement": "In the personal drive only: this folder is really the shared database with this id. The hash coordinate is the folder id. Optional kind marks a team drive. Optional access_until is the UTC date a removed member's grant ends. A well-known marker record in the shared database itself may carry the same kind so members learn it after accept. Per-member access-until notices in that database use hash key access-until:<nodeKey>.",
       "record_keys": {
         "primary": {
           "kind": "hash"
@@ -119,6 +119,10 @@
         "kind": {
           "type": "string",
           "description": "Optional link kind. team means an Org team drive. Absent on ordinary shared folders and on older LastDrive writes."
+        },
+        "access_until": {
+          "type": "string",
+          "description": "Optional UTC date YYYY-MM-DD when a removed member's current grant ends. Absent until removal. Older LastDrive versions ignore it. The FolderLink stays after access ends; files already downloaded stay on the device."
         }
       }
     }

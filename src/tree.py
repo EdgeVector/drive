@@ -354,6 +354,8 @@ def open_drive(client, database):
 
 def load_tree(client, database):
     database, drive = open_drive(client, database)
+    from access import ensure_readable_shared
+    ensure_readable_shared(client, database)
     actions = list_actions(client, database, drive)
     items, activity = replay(actions)
     return database, drive, items, activity, actions
@@ -408,10 +410,11 @@ def list_folder(client, database, *, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from access import follow_shared_folder
         from links import folder_link
         link = folder_link(client, database, parent_id)
         if link is not None:
-            linked = list_folder(client, link["database_id"], parent_id="")
+            linked = follow_shared_folder(client, database, parent_id, link)
             return {
                 "database": database,
                 "drive": drive,
