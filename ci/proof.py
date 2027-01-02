@@ -352,8 +352,9 @@ def compile_sources():
             and "accept_consent" in people_src and "list_grants" in people_src
             and "grant_remove" in people_src,
             "People helpers must wrap grant, invite, accept, grant list, and grant remove")
-    require("LASTDRIVE_PROOF_GRANT_LENGTH" in people_src,
-            "People grant_role must honor the proof-only short grant length env")
+    require("LASTDRIVE_PROOF_GRANT_LENGTH" in people_src
+            and "lastdrive-proof-grant-length" in people_src,
+            "People grant_role must honor the proof-only short grant length")
     require("create_org_database" in people_src and "attach_app" in people_src,
             "People helpers must wrap org create and attach-app for team drives")
     require("grant_access" in share_src and "accept_share" in share_src
@@ -4602,6 +4603,8 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
                 f"owner did not save contact {label}")
 
         os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = _REMOVE_PROOF_GRANT_LENGTH
+        proof_length_file = Path(owner_home) / "lastdrive-proof-grant-length"
+        proof_length_file.write_text(_REMOVE_PROOF_GRANT_LENGTH + "\n", encoding="utf-8")
         try:
             consent = remove_root / "removereader.consent"
             granted = app_json(lastdb_env, [
@@ -4609,12 +4612,28 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
                 "--out", str(consent),
             ])
         finally:
+            try:
+                proof_length_file.unlink()
+            except OSError:
+                pass
             if previous_length is None:
                 os.environ.pop("LASTDRIVE_PROOF_GRANT_LENGTH", None)
             else:
                 os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = previous_length
         require(granted.get("database") == shared_id and granted.get("role") == "read",
                 "share grant did not give RemoveReader the read role")
+        roster_after_grant = app_json(lastdb_env, ["share", "members", "RemoveBox"])
+        grant_until = None
+        for row in roster_after_grant.get("members") or []:
+            if isinstance(row, dict) and (
+                    row.get("person") == label or row.get("node_key") == key):
+                grant_until = row.get("access_until_ms")
+                break
+        require(type(grant_until) is int,
+                "share members did not report access_until_ms after the proof grant")
+        remaining_ms = grant_until - int(time.time() * 1000)
+        require(0 < remaining_ms <= 60_000,
+                "proof grant length did not stay at or under 60s; check --grant-length 15s")
 
         accepted = _person_app(
             binary, home, relay, apps,
@@ -4626,8 +4645,9 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
         member_link_id = member_link_folder.get("id")
         require(isinstance(member_link_id, str) and member_link_id,
                 "RemoveReader share accept did not place a FolderLink")
-        member_personal = _person_app(
-            binary, home, relay, apps, ["setting", "show"]).get("database")
+        member_shown = _person_app(
+            binary, home, relay, apps, ["setting", "show"])
+        member_personal = member_shown.get("drive") or member_shown.get("database")
         require(isinstance(member_personal, str) and member_personal,
                 "RemoveReader setting show did not name the personal drive")
 
@@ -5128,10 +5148,14 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
     def lastdb_env(args, timeout, *, expect=0):
         shown = " ".join(shlex.quote(part) for part in [binary, *args])
         print("+ " + shown, flush=True)
+        current = os.environ.copy()
+        current["XDG_STATE_HOME"] = str(state)
+        current["TMPDIR"] = str(work)
+        current["PATH"] = str(launcher.parent) + os.pathsep + current.get("PATH", os.defpath)
         try:
             result = subprocess.run(
                 [binary, *args], capture_output=True, text=True,
-                timeout=timeout, cwd=ROOT, env=env)
+                timeout=timeout, cwd=ROOT, env=current)
         except subprocess.TimeoutExpired as error:
             raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
         if expect is not None and result.returncode != expect:

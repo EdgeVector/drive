@@ -51,6 +51,11 @@ export TMPDIR="$work"
 export LASTDB_RELEASE_VERSION="${LASTDB_VERSION:?}"
 export LASTDB_SOURCE_COMMIT="${LASTDB_REVISION:?}"
 export LASTDB_CHANNEL="${LASTDB_CHANNEL:?}"
+# Proof-only short People grant length for the remove shard. Production
+# grants keep People's 24h default; this env is unread outside that shard.
+if [ "$shard" = remove ]; then
+  export LASTDRIVE_PROOF_GRANT_LENGTH="${LASTDRIVE_PROOF_GRANT_LENGTH:-15s}"
+fi
 
 # Published People registry-prepare.sh always runs cargo build. lastdb
 # also points CARGO_TARGET_DIR at the staged install copy, so later

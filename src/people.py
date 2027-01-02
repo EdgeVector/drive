@@ -69,11 +69,21 @@ def _proof_grant_length():
     """Optional short People grant length for the remove proof only.
 
     Production grants keep People's default. The remove shard sets
-    LASTDRIVE_PROOF_GRANT_LENGTH so share grant writes a short period.
+    LASTDRIVE_PROOF_GRANT_LENGTH, and also writes the same length into
+    LASTDB_HOME so the sandboxed LastDrive process can read it.
     """
     value = os.environ.get("LASTDRIVE_PROOF_GRANT_LENGTH")
     if isinstance(value, str) and value.strip():
         return value.strip()
+    home = os.environ.get("LASTDB_HOME")
+    if isinstance(home, str) and home:
+        path = os.path.join(home, "lastdrive-proof-grant-length")
+        try:
+            text = open(path, encoding="utf-8").read().strip()
+        except OSError:
+            text = ""
+        if text:
+            return text
     return None
 
 
