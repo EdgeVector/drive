@@ -138,22 +138,25 @@ def parser():
         help="Copy this live personal folder into a new shared database")
     share_grant = share.add_parser(
         "grant", parents=[shared],
-        help="Grant one person a role on a shared folder and write a consent file")
+        help=(
+            "Grant one person a role on a shared folder or team drive and write "
+            "a consent file. Writers need write to attach files"
+        ))
     share_grant.add_argument(
         "folder",
-        help="Shared folder name, FolderLink id, or database id")
+        help="Shared folder or team drive name, FolderLink id, or database id")
     share_grant.add_argument(
         "--person", required=True,
         help="Saved People contact name")
     share_grant.add_argument(
         "--role", required=True, choices=("read", "submit", "write"),
-        help="People role: read, submit, or write")
+        help="People role: read, submit, or write. Writers need write to attach files")
     share_grant.add_argument(
         "--out", required=True,
         help="Where to write the consent file")
     share_accept = share.add_parser(
         "accept", parents=[shared],
-        help="Accept a shared-folder consent file from the owner")
+        help="Accept a consent file and place a FolderLink in My Drive")
     share_accept.add_argument(
         "consent",
         help="Consent file from share grant")
@@ -168,6 +171,34 @@ def parser():
         help="List who has access and whether proposals wait on the owner")
     share_members.add_argument(
         "folder",
-        help="Shared folder name, FolderLink id, or database id")
+        help="Shared folder or team drive name, FolderLink id, or database id")
+
+    team = nouns.add_parser(
+        "team",
+        help=(
+            "Org team drives through People. Writers need the write role to "
+            "attach files"
+        )).add_subparsers(dest="verb", required=True, metavar="VERB")
+    team_create = team.add_parser(
+        "create", parents=[shared],
+        help=(
+            "Create an Org team drive, attach LastDrive, and link it in My Drive. "
+            "Writers need write to attach files"
+        ))
+    team_create.add_argument(
+        "--name", required=True,
+        help="Organization / team drive name")
+    team_open = team.add_parser(
+        "open", parents=[shared],
+        help=(
+            "Link an Org database this node publishes as a team drive. "
+            "Writers need write to attach files"
+        ))
+    team_open.add_argument(
+        "--name", required=True,
+        help="Organization database name or id")
+    team.add_parser(
+        "list", parents=[shared],
+        help="List team-drive FolderLinks in My Drive")
 
     return command

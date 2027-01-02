@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 
 from drive import DRIVE_SCHEMA, DRIVE_SCHEMAS, prepare_action, require_name, write_action
 from errors import AppError
@@ -34,7 +35,7 @@ from files import (
     conflict_losers,
     published_versions,
 )
-from links import folder_link, write_folder_link
+from links import TEAM_KIND, folder_link, read_drive_kind, write_folder_link
 from people import (
     accept_consent,
     create_app_database,
@@ -50,6 +51,7 @@ from trash import (
     _revision,
     _version_key,
     list_trash,
+    restore_item,
 )
 from tree import (
     _visible,
@@ -60,6 +62,8 @@ from tree import (
     load_tree,
     shown_parent,
 )
+
+_ACCEPT_WAIT_S = 60
 
 
 _NAME_LIMIT = 128
@@ -203,8 +207,8 @@ def _write_deletes(client, database, mutations):
         client.write(database, mutations[start:start + _WRITE_LIMIT])
 
 
-def _personal_folder_link(client, personal_database, shared_database, link_folder_id=None):
-    """Return the personal FolderLink that publishes this shared database, if any.
+def _personal_folder_links(client, personal_database, shared_database, link_folder_id=None):
+    """Return every personal FolderLink that publishes this shared database.
 
     The saved link folder id is checked first. A published link can later sit
     outside the personal root, so every personal folder is checked as well.
@@ -221,11 +225,54 @@ def _personal_folder_link(client, personal_database, shared_database, link_folde
                 and isinstance(node, dict) and node.get("kind") == "folder"):
             candidates.append(item_id)
             seen.add(item_id)
+    found = []
     for folder_id in candidates:
         link = folder_link(client, personal_database, folder_id)
         if link is not None and link.get("database_id") == shared_database:
+            found.append(link)
+    return found
+
+
+def _personal_folder_link(client, personal_database, shared_database, link_folder_id=None):
+    """Return the personal FolderLink that publishes this shared database, if any."""
+    links = _personal_folder_links(
+        client, personal_database, shared_database, link_folder_id)
+    return links[0] if links else None
+
+
+def _first_visible_folder_link(client, personal_database, shared_database):
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    for link in _personal_folder_links(client, personal_database, shared_database):
+        node = items.get(link.get("folder_id"))
+        if isinstance(node, dict) and _visible(items, node):
             return link
     return None
+
+
+def _visible_personal_folder_link(client, personal_database, shared_database):
+    """Return a visible personal FolderLink, restoring a trashed link folder.
+
+    A published but hidden link is not treated as placed. Search every matching
+    link, not only the first. If a link folder itself is in trash, restore it.
+    If every match is still hidden after that, return nothing so a new visible
+    root link can be written.
+    """
+    visible = _first_visible_folder_link(client, personal_database, shared_database)
+    if visible is not None:
+        return visible
+    personal_database, _drive, items, _activity, _actions = load_tree(
+        client, personal_database)
+    restored = False
+    for link in _personal_folder_links(client, personal_database, shared_database):
+        folder_id = link.get("folder_id")
+        node = items.get(folder_id)
+        if isinstance(node, dict) and node.get("trashed"):
+            restore_item(client, personal_database, item_id=folder_id)
+            restored = True
+    if not restored:
+        return None
+    return _first_visible_folder_link(client, personal_database, shared_database)
 
 
 def _clear_unpublished_shared(client, shared_database, personal_database):
@@ -1241,8 +1288,98 @@ def grant_access(client, folder, *, person, role, out):
     }
 
 
+def _schemas_ready(client, database):
+    """True when LastDrive schemas are present on the joined database."""
+    try:
+        names = client.schema_names(database)
+    except AppError:
+        return False
+    wanted = {"lastdrive/DriveAction", "DriveAction"}
+    return any(name in wanted or str(name).endswith("/DriveAction") for name in names)
+
+
+def _await_accept_kind(client, database):
+    """Learn the drive kind after the shared log arrives. No sleeps: each probe waits on the node.
+
+    Readiness is schema presence, not whether the drive already holds actions, so a
+    fully synced empty shared folder can still be accepted.
+    """
+    deadline = time.monotonic() + _ACCEPT_WAIT_S
+    ready = False
+    while time.monotonic() < deadline:
+        kind = read_drive_kind(client, database)
+        if kind == TEAM_KIND:
+            return TEAM_KIND
+        if _schemas_ready(client, database):
+            ready = True
+            try:
+                actions = list_actions(client, database, database)
+            except AppError:
+                actions = None
+            kind = read_drive_kind(client, database)
+            if kind == TEAM_KIND:
+                return TEAM_KIND
+            # A published LastDrive share writes a root folder. Once those
+            # actions are visible and the team marker is absent, this is a
+            # shared folder. An empty drive keeps waiting for a team marker
+            # until the deadline, then accepts as a shared folder.
+            if isinstance(actions, list) and actions:
+                return None
+    if ready:
+        return TEAM_KIND if read_drive_kind(client, database) == TEAM_KIND else None
+    raise AppError("the shared database did not arrive in time")
+
+
+def _ensure_accept_folder_link(client, database, *, preferred_name, kind=None):
+    """Place a personal-root FolderLink for a joined shared folder or team drive."""
+    personal = show_drive(client)
+    personal_database = personal["database"]
+    existing = _visible_personal_folder_link(client, personal_database, database)
+    if existing is not None:
+        name = preferred_name
+        listed = list_folder(client, personal_database)
+        for item in listed.get("items") or []:
+            if isinstance(item, dict) and item.get("id") == existing["folder_id"]:
+                if isinstance(item.get("name"), str) and item["name"]:
+                    name = item["name"]
+                break
+        return {
+            "folder": {
+                "id": existing["folder_id"],
+                "kind": "folder",
+                "name": name,
+                "parent_id": "",
+            },
+            "database_id": database,
+            "kind": existing.get("kind"),
+            "revision": existing.get("revision"),
+            "existing": True,
+        }
+    preferred = preferred_name if isinstance(preferred_name, str) and preferred_name.strip() else "Shared"
+    preferred = preferred.strip()
+    taken = _personal_root_names(client, personal_database)
+    link_name = link_folder_name(preferred, taken)
+    personal_folder = create_folder(
+        client, personal_database, name=link_name, parent_id="")
+    link = write_folder_link(
+        client, personal_database,
+        folder_id=personal_folder["folder"]["id"],
+        linked_database=database,
+        kind=kind)
+    out = {
+        "folder": personal_folder["folder"],
+        "action_id": personal_folder["action_id"],
+        "database_id": link["database_id"],
+        "revision": link["revision"],
+        "existing": False,
+    }
+    if link.get("kind"):
+        out["kind"] = link["kind"]
+    return out
+
+
 def accept_share(client, consent, *, owner_key, name=None):
-    """Accept a consent file from the verified owner key."""
+    """Accept a consent file and place a personal FolderLink for display."""
     require_on(client)
     if not isinstance(consent, str) or not consent:
         raise AppError("pass the consent file to share accept")
@@ -1250,11 +1387,19 @@ def accept_share(client, consent, *, owner_key, name=None):
     database = body.get("database")
     if not _is_database_id(database):
         raise AppError("People did not return the shared database id")
+    preferred = body.get("name") if isinstance(body.get("name"), str) else name
+    if not isinstance(preferred, str) or not preferred.strip():
+        preferred = "Shared"
+    kind = _await_accept_kind(client, database)
+    link = _ensure_accept_folder_link(
+        client, database, preferred_name=preferred.strip(), kind=kind)
     return {
         "database": database,
-        "name": body.get("name") if isinstance(body.get("name"), str) else name,
+        "name": preferred.strip(),
         "owner_key": owner_key,
         "accepted": body,
+        "kind": kind,
+        "link": link,
     }
 
 

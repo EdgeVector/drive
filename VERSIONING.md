@@ -1,7 +1,7 @@
 # LastDrive compatibility
 
-LastDrive 0.0.21 requires App API 6 and People `^5.0.0` (People is used from M2
-for shared folders). LastDrive stays off until `lastdrive setting on`. With it
+LastDrive 0.0.22 requires App API 6 and People `^5.0.0` (People is used from M2
+for shared folders and Org team drives). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
 `lastdrive drive show` opens that same database again after a node restart.
@@ -76,6 +76,20 @@ Pairing copies shared databases that already exist. A second device paired
 after the shared folder exists can list that folder through the FolderLink.
 Creating, adding, or moving an item into that FolderLink folder is refused;
 open the shared database with `--db NAME` and write there. It grants nobody.
+`lastdrive share accept` places a FolderLink at the member's personal drive
+root after the shared database arrives (additive display only; grants are
+unchanged). When the preferred name is taken it uses `NAME (shared)` within
+the 128-character limit and refuses if that is taken too. Existing members may
+keep using `--db`. `lastdrive team create --name NAME` asks People for an Org
+database (`people db create NAME --org`), attaches LastDrive
+(`people db attach-app`), publishes optional FolderLink `kind=team` for
+members, writes a root folder, and places a team FolderLink in My Drive. The
+creator owns that team drive. `lastdrive team open --name NAME` links an Org
+database only when this node is its publisher. Members join with
+`share grant` / `share accept`; there are no member-created sibling drives.
+`lastdrive team list` lists team FolderLinks. Writers need the write role to
+attach files on a shared folder or team drive; org admins do not get write
+automatically. Older LastDrive versions ignore FolderLink.kind.
 `lastdrive file move FILE_ID --db SOURCE --to-db DEST [--parent DEST_PARENT]`
 copies one live file's published versions into another drive database, checks
 every hash, then trashes the original. Move works in both directions between
@@ -100,7 +114,8 @@ patch version on a compatible fix.
 Preserve the DriveAction, FileVersion and FolderLink schema names and primary
 keys. DriveAction is HashRange: drive, then a time-ordered action id.
 FileVersion is HashRange: file id, then version id, with `file_required`.
-FolderLink is Hash: folder id. LastDrive adds its own schemas and databases and
+FolderLink is Hash: folder id, with optional `kind` (`team` for Org team
+drives). LastDrive adds its own schemas and databases and
 changes nothing in how existing databases sync. New record fields are optional
 additions, so older LastDrive versions keep working.
 

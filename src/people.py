@@ -87,17 +87,22 @@ def _run_people(argv, *, timeout=180, stdin=None):
     return body
 
 
-def create_app_database(name):
-    """Ask People to create a whole-database share and place LastDrive schemas."""
+def _checked_share_name(name, *, label="shared folder"):
     if not isinstance(name, str) or not name.strip():
-        raise AppError("name the shared folder with --name")
+        raise AppError(f"name the {label} with --name")
     name = name.strip()
     if len(name) > 100:
-        raise AppError("the shared folder name must be at most 100 characters")
+        raise AppError(f"the {label} name must be at most 100 characters")
     if any(ord(ch) < 32 for ch in name):
-        raise AppError("the shared folder name has a control character")
+        raise AppError(f"the {label} name has a control character")
     if name == "lastdrive" or name == "personal":
-        raise AppError("choose a shared folder name other than the personal drive")
+        raise AppError(f"choose a {label} name other than the personal drive")
+    return name
+
+
+def create_app_database(name):
+    """Ask People to create a whole-database share and place LastDrive schemas."""
+    name = _checked_share_name(name)
 
     # Same argv shape as people-client createAppDatabase(name, appId).
     body = _run_people(["db", "create", f"--app={APP_ID}", "--", name], timeout=180)
@@ -121,6 +126,66 @@ def create_app_database(name):
         "app_version": body.get("appVersion"),
         "schemas": list(schemas),
     }
+
+
+def create_org_database(name):
+    """Ask People to create an empty Org database (writers get write grants later)."""
+    name = _checked_share_name(name, label="team drive")
+    body = _run_people(["db", "create", "--org", "--", name], timeout=180)
+    if not isinstance(body, dict):
+        raise AppError("People did not return an organization database object")
+    database_id = body.get("databaseId") or body.get("id") or body.get("database")
+    if not isinstance(database_id, str) or len(database_id) != 64:
+        raise AppError("People did not return an organization database id")
+    if any(ch not in HEX32 for ch in database_id):
+        raise AppError("People returned an invalid organization database id")
+    return {
+        "database": database_id,
+        "name": body.get("name") if isinstance(body.get("name"), str) else name,
+    }
+
+
+def attach_app(database, app=APP_ID, *, org=None, command=None):
+    """Prepare an installed app on an owned or joined Org database and save its binding."""
+    if not isinstance(database, str) or not database.strip():
+        raise AppError("name the organization database")
+    database = database.strip()
+    if len(database) == 64 and all(ch in HEX32 for ch in database):
+        database = _database_id(database)
+    if not isinstance(app, str) or not app.strip():
+        raise AppError("name the app to attach")
+    app = app.strip()
+    argv = ["db", "attach-app", database, app]
+    if isinstance(org, str) and org.strip():
+        argv.extend(["--org", org.strip()])
+    if isinstance(command, str) and command.strip():
+        argv.extend(["--command", command.strip()])
+    body = _run_people(argv, timeout=180)
+    if not isinstance(body, dict):
+        raise AppError("People did not return an app binding")
+    database_id = body.get("databaseId")
+    if not isinstance(database_id, str) or len(database_id) != 64:
+        raise AppError("People did not return a bound database id")
+    if any(ch not in HEX32 for ch in database_id):
+        raise AppError("People returned an invalid bound database id")
+    return {
+        "org": body.get("org") if isinstance(body.get("org"), str) else org,
+        "app_id": body.get("appId") if isinstance(body.get("appId"), str) else app,
+        "database": database_id,
+        "command": body.get("command") if isinstance(body.get("command"), str) else app,
+    }
+
+
+def list_databases():
+    """List owned and received People databases."""
+    body = _run_people(["db", "list"], timeout=60)
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        rows = body.get("databases") or body.get("items")
+        if isinstance(rows, list):
+            return rows
+    raise AppError("People did not list databases")
 
 
 _ROLES = frozenset({"read", "submit", "write"})

@@ -12,6 +12,7 @@ from share import (
     list_members,
     share_existing_folder,
 )
+from team import create_team_drive, list_team_drives, open_team_drive
 from trash import list_trash, purge_item, restore_item, trash_item
 from tree import create_folder, list_activity, list_folder
 
@@ -95,6 +96,15 @@ def dispatch(client, args):
         if args.verb == "members":
             return list_members(client, args.folder)
         return not_built("share " + args.verb)
+    if args.noun == "team":
+        require_on(client)
+        if args.verb == "create":
+            return create_team_drive(client, args.name)
+        if args.verb == "open":
+            return open_team_drive(client, args.name)
+        if args.verb == "list":
+            return list_team_drives(client)
+        raise AppError("unknown command")
     require_on(client)
     if args.noun == "activity":
         database_name(args.db)

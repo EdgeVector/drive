@@ -42,6 +42,7 @@ def may_flags(client, database):
 
 def require_attach(client, database):
     if not may_flags(client, database)["attach_files"]:
+        # Shared folders and team drives both need write to attach files.
         raise AppError("a write role is needed to attach files")
 
 

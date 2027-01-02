@@ -56,11 +56,13 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run four shards in parallel, each with its own local relay:
+Product gates run five shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
-`--shard=roles` covers RolesBox grants.
+`--shard=roles` covers RolesBox grants; `--shard=team` covers an Org team
+drive, the owner's FolderLink, a write grant plus accept, the member's
+FolderLink, a writer file add, and an owner hash match.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -193,6 +195,10 @@ def compile_sources():
             "FileVersion must say the thumbnail goes in inline_file")
     require(by_name["FolderLink"]["fields"].get("database_id", {}).get("type") == "string",
             "FolderLink must name the shared database id")
+    require(by_name["FolderLink"]["fields"].get("kind", {}).get("type") == "string",
+            "FolderLink must allow optional kind for team drives")
+    require("team" in by_name["FolderLink"]["fields"]["kind"]["description"],
+            "FolderLink.kind must name team")
     require(manifest["run"]["entrypoint"] == "src/lastdrive", "entrypoint is not src/lastdrive")
     require(manifest["install"]["links"] == [{"source": "src/lastdrive", "command": "lastdrive"}],
             "install link is not lastdrive")
@@ -228,8 +234,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 4,
-            "product-gates must pin four EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 5,
+            "product-gates must pin five EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -238,13 +244,15 @@ def compile_sources():
     require("lastdrive-m1-required" in gates
             and "lastdrive-share-required" in gates
             and "lastdrive-move-required" in gates
-            and "lastdrive-roles-required" in gates,
+            and "lastdrive-roles-required" in gates
+            and "lastdrive-team-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
             and "bash ci/gates_command.sh move" in gates
-            and "bash ci/gates_command.sh roles" in gates,
-            "product-gates must run all four proof shards")
+            and "bash ci/gates_command.sh roles" in gates
+            and "bash ci/gates_command.sh team" in gates,
+            "product-gates must run all five proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -275,8 +283,8 @@ def compile_sources():
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")
-    require("m1|share|move|roles" in command,
-            "gates_command must accept the four proof shard names")
+    require("m1|share|move|roles|team" in command,
+            "gates_command must accept the five proof shard names")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -292,10 +300,10 @@ def compile_sources():
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
     for noun in ("check", "setting", "drive", "action", "folder", "activity", "file",
-                 "version", "trash", "share"):
+                 "version", "trash", "share", "team"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
     for noun in ("setting", "drive", "action", "folder", "activity", "file",
-                 "version", "trash", "share"):
+                 "version", "trash", "share", "team"):
         help_text = run(
             [sys.executable, "-B", str(ROOT / "src" / "lastdrive"), noun, "--help"],
             timeout=15).stdout
@@ -307,16 +315,41 @@ def compile_sources():
             require("grant" in help_text, "lastdrive share --help does not list grant")
             require("accept" in help_text, "lastdrive share --help does not list accept")
             require("members" in help_text, "lastdrive share --help does not list members")
+            require("Writers need write" in help_text or "writers need write" in help_text.lower(),
+                    "share grant help must say writers need write to attach files")
+        if noun == "team":
+            require("create" in help_text, "lastdrive team --help does not list create")
+            require("open" in help_text, "lastdrive team --help does not list open")
+            require("list" in help_text, "lastdrive team --help does not list list")
+            require("write" in help_text.lower() and "attach" in help_text.lower(),
+                    "team help must say writers need write to attach files")
 
     people_src = (ROOT / "src" / "people.py").read_text(encoding="utf-8")
     share_src = (ROOT / "src" / "share.py").read_text(encoding="utf-8")
     roles_src = (ROOT / "src" / "roles.py").read_text(encoding="utf-8")
+    team_src = (ROOT / "src" / "team.py").read_text(encoding="utf-8")
+    links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     require("grant_role" in people_src and "mint_consent" in people_src
             and "accept_consent" in people_src and "list_grants" in people_src,
             "People helpers must wrap grant, invite, accept, and grant list")
+    require("create_org_database" in people_src and "attach_app" in people_src,
+            "People helpers must wrap org create and attach-app for team drives")
     require("grant_access" in share_src and "accept_share" in share_src
             and "list_members" in share_src and "proposals_waiting" in share_src,
             "share grant/accept/members must list members and waiting proposals")
+    require("_ensure_accept_folder_link" in share_src and "link_folder_name" in share_src,
+            "share accept must place a member FolderLink with the NAME (shared) rule")
+    require("_schemas_ready" in share_src and "schema_names" in share_src,
+            "share accept must wait for LastDrive schemas, not DriveAction records")
+    require("_visible_personal_folder_link" in share_src
+            and "_visible_personal_folder_link" in team_src,
+            "team open and share accept must require a visible FolderLink")
+    require("create_team_drive" in team_src and "open_team_drive" in team_src
+            and "list_team_drives" in team_src,
+            "team create/open/list must be implemented")
+    require("TEAM_KIND" in links_src and "write_drive_kind" in links_src
+            and "read_drive_kind" in links_src,
+            "FolderLink must support optional kind=team")
     require("a write role is needed to attach files" in roles_src,
             "role refusals must say a write role is needed to attach files")
     require("write_status" in client and "pending_proposal_count" in client
@@ -324,17 +357,16 @@ def compile_sources():
             "client.write must poll write_status for submit proposals")
     require(("time" + ".sleep") not in client and ("asyncio" + ".sleep") not in client,
             "the client waits with sleep")
-    links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
     files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
     drive_src = (ROOT / "src" / "drive.py").read_text(encoding="utf-8")
     require("owner.sock" not in people_src and "owner.sock" not in share_src
-            and "owner.sock" not in links_src,
+            and "owner.sock" not in links_src and "owner.sock" not in team_src,
             "shared-folder code must not name the owner socket path")
     require("/api/v2/" not in people_src and "/api/v2/" not in share_src
-            and "/api/v2/" not in links_src,
+            and "/api/v2/" not in links_src and "/api/v2/" not in team_src,
             "shared-folder code must stay on the app public boundary")
-    require("database_create" not in share_src,
+    require("database_create" not in share_src and "database_create" not in team_src,
             "share create must not create the database itself")
     require("create_app_database" in share_src and "create_folder" in share_src,
             "share create must ask People, then write the first folder")
@@ -4427,6 +4459,230 @@ def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
         _stop_role_people(prepared)
 
 
+_TEAM_PEOPLE = (("write", "TeamWriter"), ("submit", "TeamSubmitter"))
+
+
+def _start_team_people_prep(binary, daemon, relay, people_checkout, work):
+    """Install writer and submitter homes while the owner creates the team drive."""
+    team_root = Path(work) / "team"
+    team_root.mkdir(parents=True, exist_ok=True)
+    holder = {"people": {}, "error": None, "lock": threading.Lock(), "thread": None, "stop": False}
+
+    def worker():
+        try:
+            for role, label in _TEAM_PEOPLE:
+                if holder.get("stop"):
+                    return
+                _prepare_role_person(
+                    binary, daemon, relay, people_checkout, team_root, role, label, holder)
+            print("team writer and submitter are ready on the local relay", flush=True)
+        except Exception as error:  # noqa: BLE001 - proof thread boundary
+            holder["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    holder["thread"] = thread
+    thread.start()
+    print("preparing team people on the local relay", flush=True)
+    return holder
+
+
+def _await_team_people_prep(holder):
+    thread = holder.get("thread")
+    if thread is not None:
+        thread.join()
+    if holder.get("error") is not None:
+        raise holder["error"]
+    people = holder.get("people") or {}
+    require(set(people) == {role for role, _label in _TEAM_PEOPLE},
+            "team person setup did not finish for write and submit")
+    for role, label in _TEAM_PEOPLE:
+        row = people[role]
+        require(isinstance(row.get("key"), str) and len(row["key"]) == 64,
+                f"{label} was not ready before team grant")
+    return people
+
+
+def prove_team_drive(lastdb_env, personal_database, *, binary, daemon, relay,
+                     owner_home, people_checkout, work, prepared=None):
+    """M2-6: Org team drive listed; writer accepts, gets a FolderLink, and adds a file."""
+    import hashlib
+
+    team_root = Path(work) / "team"
+    team_root.mkdir(parents=True, exist_ok=True)
+    sample = team_root / "team-note.txt"
+    sample.write_bytes(b"team-drive-v1\n")
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+
+    if prepared is None:
+        prepared = _start_team_people_prep(
+            binary, daemon, relay, people_checkout, work)
+
+    created = app_json(lastdb_env, ["team", "create", "--name", "TeamDrive"])
+    team_id = created.get("database")
+    link_folder = ((created.get("link") or {}).get("folder") or {})
+    link_id = link_folder.get("id")
+    require(isinstance(team_id, str) and len(team_id) == 64,
+            "team create did not return a team database id")
+    require(isinstance(link_id, str) and link_id,
+            "team create did not return a FolderLink id")
+    require(created.get("kind") == "team"
+            or (created.get("link") or {}).get("kind") == "team",
+            "team create FolderLink did not set kind=team")
+    owner_list = app_json(lastdb_env, ["folder", "list", "--db", personal_database])
+    matches = [
+        row for row in (owner_list.get("items") or [])
+        if isinstance(row, dict) and row.get("id") == link_id
+    ]
+    require(len(matches) == 1, "My Drive did not show the TeamDrive FolderLink")
+    require(matches[0].get("shared") is True and matches[0].get("database_id") == team_id,
+            "TeamDrive FolderLink did not name the team database")
+    require(matches[0].get("team") is True or matches[0].get("kind_link") == "team",
+            "TeamDrive FolderLink was not marked as a team drive")
+    listed_teams = app_json(lastdb_env, ["team", "list"])
+    require(any(isinstance(row, dict) and row.get("database_id") == team_id
+                for row in (listed_teams.get("items") or [])),
+            "team list did not include TeamDrive")
+    print("TeamDrive appeared in My Drive with kind=team", flush=True)
+
+    people = {}
+    try:
+        people = _await_team_people_prep(prepared)
+        writer = people["write"]
+        submitter = people["submit"]
+        owner_key = app_json(lastdb_env, ["check"]).get("signer")
+        require(isinstance(owner_key, str) and len(owner_key) == 64,
+                "lastdrive check did not return the owner node key")
+
+        for role, label in _TEAM_PEOPLE:
+            home = people[role]["home"]
+            apps = people[role]["apps"]
+            key = people[role]["key"]
+            contact = people[role]["contact"]
+            saved = lastdb_env([
+                "dev", "exec", "owner", "--", "lastdb", "app", "run", "people", "people",
+                "--json", "person", "add", label, "--node-key", key,
+                "--contact", str(contact),
+            ], timeout=60)
+            try:
+                body = json.loads(saved.stdout)
+            except ValueError as error:
+                raise ProofError(f"person add for {label} did not print JSON") from error
+            require(body.get("name") == label and body.get("nodeKey") == key,
+                    f"owner did not save contact {label}")
+
+            consent = team_root / (label.lower() + ".consent")
+            granted = app_json(lastdb_env, [
+                "share", "grant", "TeamDrive", "--person", label, "--role", role,
+                "--out", str(consent),
+            ])
+            require(granted.get("database") == team_id and granted.get("role") == role,
+                    f"share grant did not give {label} the {role} role on TeamDrive")
+            accepted = _person_app(
+                binary, home, relay, apps,
+                ["share", "accept", str(consent), "--from", owner_key, "--name", "TeamDrive"])
+            require(accepted.get("database") == team_id,
+                    f"{label} share accept did not join TeamDrive")
+            require((accepted.get("link") or {}).get("database_id") == team_id,
+                    f"{label} share accept did not place a FolderLink")
+            if role == "write":
+                require(accepted.get("kind") == "team"
+                        or (accepted.get("link") or {}).get("kind") == "team",
+                        "writer FolderLink did not set kind=team")
+
+            needed = _ROLE_MAY[role]
+
+            def role_ready(home=home, apps=apps, role=role, label=label):
+                body = _person_json(
+                    binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+                rows = body.get("databases") if isinstance(body, dict) else None
+                if not isinstance(rows, list):
+                    return None
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("id") != team_id:
+                        continue
+                    may = row.get("may") if isinstance(row.get("may"), dict) else {}
+                    if row.get("role") == role and all(
+                            may.get(flag) is True for flag in needed):
+                        return row
+                return None
+
+            poll_until(time.monotonic() + 60, role_ready,
+                       f"{label} did not receive the {role} role on TeamDrive")
+            print(f"{label} accepted the {role} grant on TeamDrive with a FolderLink",
+                  flush=True)
+
+        shown = _person_app(
+            binary, writer["home"], relay, writer["apps"], ["drive", "show"])
+        personal = shown.get("database")
+        require(isinstance(personal, str) and personal,
+                "writer drive show did not return a personal database")
+
+        def writer_sees_link():
+            try:
+                body = _person_app(
+                    binary, writer["home"], relay, writer["apps"],
+                    ["folder", "list", "--db", personal], timeout=30)
+            except ProofError:
+                return None
+            links = [
+                row for row in (body.get("items") or [])
+                if isinstance(row, dict) and row.get("database_id") == team_id
+            ]
+            if len(links) != 1:
+                return None
+            if links[0].get("team") is True or links[0].get("kind_link") == "team":
+                return links[0]
+            return None
+
+        poll_until(time.monotonic() + 60, writer_sees_link,
+                   "writer My Drive did not show the TeamDrive FolderLink")
+
+        written = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "add", "--db", team_id, "--path", str(sample),
+             "--name", "team-note.txt"])
+        file_item = written.get("file") if isinstance(written.get("file"), dict) else {}
+        file_id = file_item.get("id")
+        require(isinstance(file_id, str) and file_item.get("sha256") == digest,
+                "writer did not add team-note.txt to TeamDrive")
+
+        owner_out = team_root / "owner-team-out.txt"
+
+        def owner_sees_file():
+            try:
+                body = app_json(lastdb_env, ["folder", "list", "--db", team_id])
+            except ProofError:
+                return None
+            if not any(isinstance(row, dict) and row.get("id") == file_id
+                       for row in (body.get("items") or [])):
+                return None
+            try:
+                got = app_json(lastdb_env, [
+                    "file", "get", file_id, "--db", team_id, "--out", str(owner_out),
+                ])
+            except ProofError:
+                return None
+            if owner_out.read_bytes() == sample.read_bytes() and got.get("sha256") == digest:
+                return got
+            return None
+
+        poll_until(time.monotonic() + 60, owner_sees_file,
+                   "the owner did not list team-note.txt with a matching hash")
+        print("Org writer added a file to TeamDrive; owner listed it with a hash match",
+              flush=True)
+
+        refused = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["file", "add", "--db", team_id, "--path", str(sample),
+             "--name", "submit-nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused.stderr or ""),
+                "submit member add on TeamDrive did not ask for a write role")
+        print("submit member was refused when attaching a file on TeamDrive", flush=True)
+    finally:
+        _stop_role_people(prepared)
+
+
 def folder_tree(list_folder, database):
     def walk(current, parent):
         args = ["folder", "list", "--db", current]
@@ -4521,8 +4777,8 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1", "share", "move", "roles"):
-        raise ProofError("shard must be m1, share, move, roles, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team"):
+        raise ProofError("shard must be m1, share, move, roles, team, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -4553,6 +4809,7 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
     started = False
     second = {}
     role_prep = None
+    team_prep = None
     try:
         checked = lastdb_env(["dev", "check", "--json"], timeout=180)
         payload = json.loads(checked.stdout)
@@ -4647,6 +4904,24 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 binary=binary, daemon=daemon, relay=relay,
                 owner_home=owner_home, people_checkout=people, work=work,
                 prepared=role_prep)
+        elif exercise and shard == "team":
+            # Own relay for TeamDrive. No paired second device. Person homes
+            # install while the owner creates the team drive.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            team_prep = _start_team_people_prep(
+                binary, daemon, relay, people, work)
+            prove_team_drive(
+                lastdb_env, database,
+                binary=binary, daemon=daemon, relay=relay,
+                owner_home=owner_home, people_checkout=people, work=work,
+                prepared=team_prep)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -4948,8 +5223,16 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                     binary=binary, daemon=daemon, relay=relay,
                     owner_home=owner_home, people_checkout=people, work=work,
                     prepared=role_prep)
+                team_prep = _start_team_people_prep(
+                    binary, daemon, relay, people, work)
+                prove_team_drive(
+                    lastdb_env, database,
+                    binary=binary, daemon=daemon, relay=relay,
+                    owner_home=owner_home, people_checkout=people, work=work,
+                    prepared=team_prep)
     finally:
         _stop_role_people(role_prep)
+        _stop_role_people(team_prep)
         stop_node(second.get("proc"))
         log = second.get("log")
         if log is not None:
@@ -4990,8 +5273,8 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1", "share", "move", "roles"):
-        raise ProofError("shard must be m1, share, move, or roles")
+    if shard not in (None, "m1", "share", "move", "roles", "team"):
+        raise ProofError("shard must be m1, share, move, roles, team, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()
