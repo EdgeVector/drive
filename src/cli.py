@@ -154,12 +154,46 @@ def parser():
     share_grant.add_argument(
         "--out", required=True,
         help="Where to write the consent file")
+    share_link = share.add_parser(
+        "link", parents=[shared],
+        help=(
+            "Write a Deliver consent file for public read on a shared folder. "
+            "The link is the live folder. Only the owner can create a link. "
+            "Needs People 5.7.1 or newer"
+        ),
+        description=(
+            "Write a Deliver consent file for public read on a shared folder. "
+            "The link is the live folder. Only the owner can create a link. "
+            "Needs People 5.7.1 or newer."
+        ))
+    share_link.add_argument(
+        "folder",
+        help="Shared folder name, FolderLink id, or database id")
+    share_link.add_argument(
+        "--out", required=True,
+        help="Where to write the consent file")
+    share_link_end = share.add_parser(
+        "link-end", parents=[shared],
+        help=(
+            "Stop renewing public read on a shared folder. Access ends at the "
+            "current grant end. Prints when access ends and that renewal has "
+            "stopped. Only the owner can end a link. Needs People 5.7.1 or newer"
+        ),
+        description=(
+            "Stop renewing public read on a shared folder. Access ends at the "
+            "current grant end; there is no revoke. Prints when access ends and "
+            "that renewal has stopped. Files already downloaded stay on the "
+            "reader's device. Only the owner can end a link."
+        ))
+    share_link_end.add_argument(
+        "folder",
+        help="Shared folder name, FolderLink id, or database id")
     share_accept = share.add_parser(
         "accept", parents=[shared],
-        help="Accept a consent file and place a FolderLink in My Drive")
+        help="Accept a consent file from share grant or share link and place a FolderLink in My Drive")
     share_accept.add_argument(
         "consent",
-        help="Consent file from share grant")
+        help="Consent file from share grant or share link")
     share_accept.add_argument(
         "--from", required=True, dest="owner_key",
         help="Owner node key, verified independently of the consent file")
@@ -187,8 +221,8 @@ def parser():
     share_members = share.add_parser(
         "members", parents=[shared],
         help=(
-            "List who has access, each access_until date, and whether a remove "
-            "is pending until that end"
+            "List who has access, the public read entry when a link is present, "
+            "each access_until date, and whether a remove is pending until that end"
         ))
     share_members.add_argument(
         "folder",

@@ -7,7 +7,9 @@ from move import move_file
 from setting import require_on, show_drive, show_setting, turn_off, turn_on
 from share import (
     accept_share,
+    create_link,
     create_shared_folder,
+    end_link,
     grant_access,
     list_members,
     remove_access,
@@ -96,6 +98,10 @@ def dispatch(client, args):
                 name=getattr(args, "name", None))
         if args.verb == "remove":
             return remove_access(client, args.folder, person=args.person)
+        if args.verb == "link":
+            return create_link(client, args.folder, out=args.out)
+        if args.verb == "link-end":
+            return end_link(client, args.folder)
         if args.verb == "members":
             return list_members(client, args.folder)
         return not_built("share " + args.verb)

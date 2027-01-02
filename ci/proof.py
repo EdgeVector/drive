@@ -56,7 +56,7 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run six shards in parallel, each with its own local relay:
+Product gates run seven shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
@@ -64,7 +64,10 @@ Product gates run six shards in parallel, each with its own local relay:
 drive, the owner's FolderLink, a write grant plus accept, the member's
 FolderLink, a writer file add, and an owner hash match; `--shard=remove`
 covers share remove with a short proof-only grant length, still-readable
-before the grant end, refused after it, and the FolderLink end-date error.
+before the grant end, refused after it, and the FolderLink end-date error;
+`--shard=link` covers an owner Deliver link, an accountless reader who
+accepts, lists, and downloads, a refused write, the owner's replacement
+visible to the reader, and `share link-end` reporting the end.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -242,8 +245,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 6,
-            "product-gates must pin six EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 7,
+            "product-gates must pin seven EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -254,15 +257,17 @@ def compile_sources():
             and "lastdrive-move-required" in gates
             and "lastdrive-roles-required" in gates
             and "lastdrive-team-required" in gates
-            and "lastdrive-remove-required" in gates,
+            and "lastdrive-remove-required" in gates
+            and "lastdrive-link-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
             and "bash ci/gates_command.sh move" in gates
             and "bash ci/gates_command.sh roles" in gates
             and "bash ci/gates_command.sh team" in gates
-            and "bash ci/gates_command.sh remove" in gates,
-            "product-gates must run all six proof shards")
+            and "bash ci/gates_command.sh remove" in gates
+            and "bash ci/gates_command.sh link" in gates,
+            "product-gates must run all seven proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -293,8 +298,8 @@ def compile_sources():
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")
-    require("m1|share|move|roles|team|remove" in command,
-            "gates_command must accept the six proof shard names")
+    require("m1|share|move|roles|team|remove|link" in command,
+            "gates_command must accept the seven proof shard names")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -326,6 +331,24 @@ def compile_sources():
             require("accept" in help_text, "lastdrive share --help does not list accept")
             require("remove" in help_text, "lastdrive share --help does not list remove")
             require("members" in help_text, "lastdrive share --help does not list members")
+            require("link" in help_text, "lastdrive share --help does not list link")
+            require("link-end" in help_text, "lastdrive share --help does not list link-end")
+            link_help = run(
+                [sys.executable, "-B", str(ROOT / "src" / "lastdrive"),
+                 "share", "link", "--help"],
+                timeout=15).stdout
+            require("owner" in link_help.lower(),
+                    "share link help must say only the owner can create a link")
+            require("5.7.1" in link_help,
+                    "share link help must name People 5.7.1")
+            link_end_help = run(
+                [sys.executable, "-B", str(ROOT / "src" / "lastdrive"),
+                 "share", "link-end", "--help"],
+                timeout=15).stdout
+            require("renewal" in link_end_help.lower() and "ends" in link_end_help.lower(),
+                    "share link-end help must say access ends and renewal stopped")
+            require("owner" in link_end_help.lower(),
+                    "share link-end help must say only the owner can end a link")
             require("Writers need write" in help_text or "writers need write" in help_text.lower(),
                     "share grant help must say writers need write to attach files")
             remove_help = run(
@@ -350,8 +373,13 @@ def compile_sources():
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     require("grant_role" in people_src and "mint_consent" in people_src
             and "accept_consent" in people_src and "list_grants" in people_src
-            and "grant_remove" in people_src,
-            "People helpers must wrap grant, invite, accept, grant list, and grant remove")
+            and "grant_remove" in people_src
+            and "grant_public_read" in people_src and "mint_open_consent" in people_src,
+            "People helpers must wrap grant, invite, accept, grant list, grant remove, and public read")
+    require("needs People 5.7.1 or newer" in people_src
+            and "require_people_for_links" in people_src
+            and "_link_grant_length" in people_src,
+            "Deliver links must require People 5.7.1 and keep grant length in one place")
     require("LASTDRIVE_PROOF_GRANT_LENGTH" in people_src
             and "lastdrive-proof-grant-length" in people_src,
             "People grant_role must honor the proof-only short grant length")
@@ -359,8 +387,11 @@ def compile_sources():
             "People helpers must wrap org create and attach-app for team drives")
     require("grant_access" in share_src and "accept_share" in share_src
             and "remove_access" in share_src
-            and "list_members" in share_src and "proposals_waiting" in share_src,
-            "share grant/accept/remove/members must list members and waiting proposals")
+            and "list_members" in share_src and "proposals_waiting" in share_src
+            and "create_link" in share_src and "end_link" in share_src,
+            "share grant/accept/remove/link/members must list members and waiting proposals")
+    require("public_read" in share_src and "links are for shared folders only" in share_src,
+            "share members must show public read, and links must stay on shared folders")
     require("access_until" in share_src and "pending_end" in share_src
             and "renewal_stopped" in share_src,
             "share members must show access_until and pending end after remove")
@@ -4837,6 +4868,236 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
         _stop_role_people(prepared)
 
 
+_LINK_PEOPLE = (("read", "LinkReader"),)
+
+
+def _start_link_people_prep(binary, daemon, relay, people_checkout, work):
+    """Install one accountless reader home while the owner creates LinkBox."""
+    link_root = Path(work) / "link"
+    link_root.mkdir(parents=True, exist_ok=True)
+    holder = {"people": {}, "error": None, "lock": threading.Lock(), "thread": None, "stop": False}
+
+    def worker():
+        try:
+            for role, label in _LINK_PEOPLE:
+                if holder.get("stop"):
+                    return
+                _prepare_role_person(
+                    binary, daemon, relay, people_checkout, link_root, role, label, holder)
+            print("link reader is ready on the local relay", flush=True)
+        except Exception as error:  # noqa: BLE001 - proof thread boundary
+            holder["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    holder["thread"] = thread
+    thread.start()
+    print("preparing link reader on the local relay", flush=True)
+    return holder
+
+
+def _await_link_people_prep(holder):
+    thread = holder.get("thread")
+    if thread is not None:
+        thread.join()
+    if holder.get("error") is not None:
+        raise holder["error"]
+    people = holder.get("people") or {}
+    require(set(people) == {role for role, _label in _LINK_PEOPLE},
+            "link person setup did not finish for the reader")
+    for role, label in _LINK_PEOPLE:
+        row = people[role]
+        require(isinstance(row.get("key"), str) and len(row["key"]) == 64,
+                f"{label} was not ready before share link")
+    return people
+
+
+def prove_readonly_link(lastdb_env, personal_database, *, binary, daemon, relay,
+                        owner_home, people_checkout, work, prepared=None):
+    """M2-7: owner Deliver link; accountless reader lists and downloads; writes refused."""
+    import hashlib
+
+    manifest = json.loads((Path(people_checkout) / "lastdb-app.json").read_text(encoding="utf-8"))
+    version = manifest.get("version") or ""
+    parts = version.split(".")
+    require(len(parts) >= 3 and tuple(int(part) for part in parts[:3]) >= (5, 7, 1),
+            "the link shard needs People 5.7.1 or newer")
+
+    link_root = Path(work) / "link"
+    link_root.mkdir(parents=True, exist_ok=True)
+    sample = link_root / "link-note.txt"
+    sample.write_bytes(b"link-shared-v1\n")
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+    replaced = link_root / "link-note-v2.txt"
+    replaced.write_bytes(b"link-shared-v2\n")
+    replace_digest = hashlib.sha256(replaced.read_bytes()).hexdigest()
+
+    if prepared is None:
+        prepared = _start_link_people_prep(
+            binary, daemon, relay, people_checkout, work)
+
+    created = app_json(lastdb_env, ["share", "create", "--name", "LinkBox"])
+    shared_id = created.get("database")
+    link_folder = ((created.get("link") or {}).get("folder") or {})
+    link_id = link_folder.get("id")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create for LinkBox did not return a shared database id")
+    require(isinstance(link_id, str) and link_id,
+            "share create for LinkBox did not return a FolderLink id")
+
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--path", str(sample), "--name", "link-note.txt",
+    ])
+    file_item = added.get("file") if isinstance(added.get("file"), dict) else {}
+    file_id = file_item.get("id")
+    require(isinstance(file_id, str) and file_id,
+            "owner did not add link-note.txt to LinkBox")
+    require(file_item.get("sha256") == digest,
+            "owner add of link-note.txt lost its hash")
+
+    owner_key = app_json(lastdb_env, ["check"]).get("signer")
+    require(isinstance(owner_key, str) and len(owner_key) == 64,
+            "lastdrive check did not return the owner node key")
+
+    try:
+        people = _await_link_people_prep(prepared)
+        reader = people["read"]
+        home = reader["home"]
+        apps = reader["apps"]
+        key = reader["key"]
+        require(not (Path(home) / "cloud-credentials.json").exists(),
+                "the link reader must have no LastDB Cloud account")
+
+        consent = link_root / "linkbox.consent"
+        linked = app_json(lastdb_env, [
+            "share", "link", "LinkBox", "--out", str(consent),
+        ])
+        require(linked.get("database") == shared_id and linked.get("public_read") is True,
+                "share link did not grant public read on LinkBox")
+        require(consent.is_file() and consent.read_text(encoding="utf-8").startswith(
+            "people-consent-v1."),
+                "share link did not write a People consent file")
+        roster = app_json(lastdb_env, ["share", "members", "LinkBox"])
+        public_rows = [
+            row for row in (roster.get("members") or [])
+            if isinstance(row, dict) and (
+                row.get("public_read") is True or row.get("person") == "any"
+                or row.get("node_key") == "any")
+        ]
+        require(len(public_rows) >= 1, "share members did not show the public read entry")
+        require(any(row.get("role") == "read" for row in public_rows),
+                "share members public read entry is not the read role")
+        print("owner wrote a Deliver link for LinkBox", flush=True)
+
+        accepted = _person_app(
+            binary, home, relay, apps,
+            ["share", "accept", str(consent), "--from", owner_key, "--name", "LinkBox"])
+        require(accepted.get("database") == shared_id,
+                "LinkReader share accept did not join LinkBox")
+        member_link = (accepted.get("link") or {})
+        member_link_folder = member_link.get("folder") if isinstance(member_link.get("folder"), dict) else {}
+        require(isinstance(member_link_folder.get("id"), str) and member_link_folder.get("id"),
+                "LinkReader share accept did not place a FolderLink")
+
+        def role_ready():
+            body = _person_json(
+                binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+            rows = body.get("databases") if isinstance(body, dict) else None
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                if not isinstance(row, dict) or row.get("id") != shared_id:
+                    continue
+                may = row.get("may") if isinstance(row.get("may"), dict) else {}
+                if row.get("role") == "read" and may.get("read") is True:
+                    return row
+            return None
+
+        poll_until(time.monotonic() + 60, role_ready,
+                   "LinkReader did not receive public read on LinkBox")
+
+        def reader_lists_file():
+            try:
+                body = _person_app(
+                    binary, home, relay, apps,
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == file_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        listed = poll_until(time.monotonic() + 60, reader_lists_file,
+                            "LinkReader did not list link-note.txt")
+        require(any(isinstance(row, dict) and row.get("id") == file_id
+                    for row in (listed.get("items") or [])),
+                "LinkReader did not list link-note.txt")
+        out = link_root / "reader-out.txt"
+        got = _person_app(
+            binary, home, relay, apps,
+            ["file", "get", file_id, "--db", shared_id, "--out", str(out)])
+        require(out.read_bytes() == sample.read_bytes() and got.get("sha256") == digest,
+                "LinkReader download did not match the owner file")
+        print("LinkReader accepted the link, listed, and downloaded", flush=True)
+
+        refused_add = _person_app(
+            binary, home, relay, apps,
+            ["file", "add", "--db", shared_id, "--path", str(sample), "--name", "nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_add.stderr or ""),
+                "LinkReader add did not ask for a write role to attach files")
+        print("LinkReader write was refused", flush=True)
+
+        replaced_body = app_json(lastdb_env, [
+            "file", "replace", file_id, "--db", shared_id, "--path", str(replaced),
+        ])
+        require((replaced_body.get("file") or {}).get("sha256") == replace_digest,
+                "owner replace of link-note.txt lost its hash")
+
+        def reader_sees_replace():
+            try:
+                got_new = _person_app(
+                    binary, home, relay, apps,
+                    ["file", "get", file_id, "--db", shared_id,
+                     "--out", str(link_root / "reader-v2.txt")],
+                    timeout=30)
+            except ProofError:
+                return None
+            path = link_root / "reader-v2.txt"
+            if path.is_file() and path.read_bytes() == replaced.read_bytes() and (
+                    got_new.get("sha256") == replace_digest):
+                return got_new
+            return None
+
+        poll_until(time.monotonic() + 60, reader_sees_replace,
+                   "LinkReader did not see the owner's replaced bytes")
+        print("LinkReader saw the owner's replaced file", flush=True)
+
+        ended = app_json(lastdb_env, ["share", "link-end", "LinkBox"])
+        require(ended.get("database") == shared_id,
+                "share link-end did not name LinkBox")
+        require(ended.get("renewal_stopped") is True,
+                "share link-end did not say renewal has stopped")
+        until_ms = ended.get("access_until_ms")
+        until_date = ended.get("access_until")
+        ends_at = ended.get("access_ends_at")
+        require(type(until_ms) is int and until_ms > int(time.time() * 1000),
+                "share link-end did not report a future access_until_ms")
+        require(isinstance(until_date, str) and len(until_date) == 10,
+                "share link-end did not report access_until as YYYY-MM-DD")
+        require(isinstance(ends_at, str) and "T" in ends_at,
+                "share link-end did not print access_ends_at")
+        require(isinstance(ended.get("message"), str)
+                and "access ends at" in ended["message"]
+                and "renewal has stopped" in ended["message"],
+                "share link-end message must name the end and stopped renewal")
+        print(f"share link-end: access ends at {ends_at}; renewal has stopped", flush=True)
+        print("LinkBox Deliver link: reader listed and downloaded, write refused, replace visible, link-end reported",
+              flush=True)
+    finally:
+        _stop_role_people(prepared)
+
+
 _TEAM_PEOPLE = (("write", "TeamWriter"), ("submit", "TeamSubmitter"))
 
 
@@ -5155,8 +5416,8 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove"):
-        raise ProofError("shard must be m1, share, move, roles, team, remove, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link"):
+        raise ProofError("shard must be m1, share, move, roles, team, remove, link, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -5321,6 +5582,23 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 binary=binary, daemon=daemon, relay=relay,
                 owner_home=owner_home, people_checkout=people, work=work,
                 prepared=remove_prep)
+        elif exercise and shard == "link":
+            # Own relay for LinkBox Deliver links. One accountless reader home.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            link_prep = _start_link_people_prep(
+                binary, daemon, relay, people, work)
+            prove_readonly_link(
+                lastdb_env, database,
+                binary=binary, daemon=daemon, relay=relay,
+                owner_home=owner_home, people_checkout=people, work=work,
+                prepared=link_prep)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -5672,8 +5950,8 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove"):
-        raise ProofError("shard must be m1, share, move, roles, team, remove, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link"):
+        raise ProofError("shard must be m1, share, move, roles, team, remove, link, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()

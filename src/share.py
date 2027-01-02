@@ -45,15 +45,19 @@ from links import (
     write_folder_link,
 )
 from people import (
+    PUBLIC_READ,
     accept_consent,
     create_app_database,
+    grant_public_read,
     grant_remove,
     grant_role,
     list_grants,
     mint_consent,
+    mint_open_consent,
+    require_people_for_links,
     show_database,
 )
-from roles import require_grant, require_owner_remove
+from roles import require_grant, require_owner_link, require_owner_remove
 from setting import data_dir, require_on, show_drive
 from trash import (
     _drop_gone_snapshots,
@@ -1272,6 +1276,16 @@ def resolve_shared_folder(client, folder):
     raise AppError("no shared folder at that name or id")
 
 
+def require_shared_folder_link(client, database):
+    """Deliver links apply to whole-database shared folders only."""
+    personal = show_drive(client)
+    personal_database = personal.get("database") if isinstance(personal, dict) else None
+    if database == personal_database:
+        raise AppError("links are for shared folders only")
+    if read_drive_kind(client, database) == TEAM_KIND:
+        raise AppError("links are for shared folders only")
+
+
 def grant_access(client, folder, *, person, role, out):
     """Grant one saved contact a role and write the consent file."""
     require_on(client)
@@ -1410,6 +1424,87 @@ def remove_access(client, folder, *, person):
         "message": (
             f"access ends at {ends_at}; renewal has stopped. "
             "Files already downloaded stay on the member's device"
+        ),
+    }
+
+
+def create_link(client, folder, *, out):
+    """Grant public read on a shared folder and write a Deliver consent file.
+
+    The consent opens the live shared folder. Links last until ended, on
+    People's default grant length. Readers use the same `share accept`.
+    """
+    require_on(client)
+    require_people_for_links()
+    if not isinstance(out, str) or not out:
+        raise AppError("write the consent file with --out")
+    database = resolve_shared_folder(client, folder)
+    require_shared_folder_link(client, database)
+    require_owner_link(client, database)
+    applied = grant_public_read(database)
+    receipt = mint_open_consent(database, out)
+    return {
+        "database": database,
+        "out": out,
+        "consent": receipt.get("consent"),
+        "grant": applied,
+        "owner_key": client.node_public_key(),
+        "role": "read",
+        "public_read": True,
+    }
+
+
+def end_link(client, folder):
+    """Stop renewing public read. Access ends at the current grant end."""
+    require_on(client)
+    require_people_for_links()
+    database = resolve_shared_folder(client, folder)
+    require_shared_folder_link(client, database)
+    require_owner_link(client, database, ending=True)
+    applied = grant_remove(database, PUBLIC_READ)
+    try:
+        shown = show_database(database)
+    except AppError:
+        shown = {}
+    _sharing, ends, renew = _sharing_maps(shown)
+    until_ms = ends.get(PUBLIC_READ)
+    if type(until_ms) is not int and isinstance(applied, dict):
+        until_ms = applied.get("untilMs")
+        if type(until_ms) is not int:
+            rows = applied.get("databases") if isinstance(applied.get("databases"), list) else []
+            for row in rows:
+                if isinstance(row, dict) and type(row.get("untilMs")) is int:
+                    until_ms = row["untilMs"]
+                    break
+    if type(until_ms) is not int:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and type(until_ms) is not int:
+            try:
+                shown = show_database(database)
+            except AppError:
+                break
+            _sharing, ends, renew = _sharing_maps(shown)
+            until_ms = ends.get(PUBLIC_READ)
+            if type(until_ms) is int:
+                break
+    if type(until_ms) is not int:
+        raise AppError("People did not report when access ends for the link")
+    until_date = format_access_date(until_ms)
+    ends_at = format_access_ends_at(until_ms)
+    renew_ms = renew.get(PUBLIC_READ)
+    now_ms = int(time.time() * 1000)
+    renewal_stopped = type(renew_ms) is not int or renew_ms <= now_ms
+    return {
+        "database": database,
+        "public_read": True,
+        "access_ends_at": ends_at,
+        "access_until": until_date,
+        "access_until_ms": until_ms,
+        "renewal_stopped": renewal_stopped,
+        "remove": applied,
+        "message": (
+            f"access ends at {ends_at}; renewal has stopped. "
+            "Files already downloaded stay on the reader's device"
         ),
     }
 
@@ -1565,6 +1660,9 @@ def list_members(client, folder):
             "role": role,
             "proposals_waiting": waiting if key == self_key else 0,
         }
+        if key == PUBLIC_READ:
+            row["public_read"] = True
+            row["person"] = PUBLIC_READ
         until_ms = ends.get(key)
         if type(until_ms) is int:
             row["access_until_ms"] = until_ms
@@ -1604,6 +1702,13 @@ def list_members(client, folder):
             row.get("nodeKey") or row.get("node_key") or row.get("signer"),
             row.get("role"),
             row.get("user") or row.get("name") or row.get("person"))
+    sharing = shown.get("sharing") if isinstance(shown.get("sharing"), dict) else {}
+    if sharing.get("any") == "read" or PUBLIC_READ in seen:
+        add_member(PUBLIC_READ, "read", PUBLIC_READ)
+        for row in members:
+            if row.get("node_key") == PUBLIC_READ:
+                row["public_read"] = True
+                row["person"] = PUBLIC_READ
     row = client.database_row(database)
     if isinstance(row, dict):
         owner = row.get("owner")
