@@ -136,7 +136,8 @@ Drive. `team open` links an Org database this node already publishes.
 drive database, checks the hash, then removes the original from the source.
 `pin` keeps a folder's files on this device for offline use, including files in
 FolderLinks under that folder; `unpin` clears that promise and leaves exports as
-a cache; `pinned` lists the folders.
+a cache; `pinned` lists the folders. A later listing downloads files that
+arrived after the pin and leaves an unchanged placed file unread.
 
 ## Layout
 

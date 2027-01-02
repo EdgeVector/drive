@@ -5,7 +5,8 @@ synced. Pinning a folder downloads its current published files, including
 subfolders. A FolderLink pin follows the shared or team-drive database and
 keeps that whole tree. A pin on a parent folder also downloads files in
 FolderLinks nested under that folder. Listing a pinned database downloads
-files that arrived after the pin, so a long-running watcher is not required.
+files that arrived after the pin, and skips a file whose current version is
+already placed, so a long-running watcher is not required.
 Unpin removes the pin only; placed exports stay as a cache.
 """
 
@@ -17,6 +18,9 @@ from drive import require_name
 from errors import AppError
 from files import _load_version
 from links import folder_link
+from pin_placed import (
+    published_current, read_placed, remember_placed, unchanged_placed, write_placed)
+
 from roles import can_read
 from setting import data_dir
 from tree import _visible, descendants_under, load_tree
@@ -191,12 +195,27 @@ def ensure_placed(client, database, file_id):
 
 
 def download_pin(client, database, folder_id, *, strict=True):
-    """Download every visible file under a pin target."""
+    """Download every visible file under a pin target.
+
+    A listing refresh skips a file whose current published version is already
+    on disk at the recorded size. An explicit pin still checks size and SHA-256.
+    """
     database, targets = _files_under(client, database, folder_id)
     placed = []
+    cache = read_placed(client)
+    trees = {}
+    dirty = False
     for file_database, node in targets:
         try:
-            info = ensure_placed(client, file_database, node["id"])
+            info = None
+            if not strict:
+                current = published_current(client, file_database, node["id"], trees)
+                info = unchanged_placed(
+                    client, file_database, node["id"], current, cache)
+            if info is None:
+                info = ensure_placed(client, file_database, node["id"])
+                remember_placed(cache, file_database, info)
+                dirty = True
         except AppError:
             if strict:
                 raise
@@ -209,6 +228,8 @@ def download_pin(client, database, folder_id, *, strict=True):
             "size": info.get("size"),
             "version_id": info.get("version_id"),
         })
+    if dirty:
+        write_placed(client, cache)
     return {"database": database, "folder_id": folder_id or "", "files": placed}
 
 

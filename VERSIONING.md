@@ -11,7 +11,9 @@ A FolderLink pin follows the shared or team-drive database. Pinning a parent
 folder also downloads files in FolderLinks under that folder. `lastdrive unpin`
 clears the pin and leaves placed exports as a cache. `lastdrive pinned` lists
 pins on this device. Listing a pinned database downloads files that arrived
-after the pin; LastDrive has no follower process of its own.
+after the pin and skips a file whose current version is already placed;
+LastDrive has no follower process of its own. An explicit pin still checks
+size and SHA-256.
 `lastdrive folder create` and `lastdrive folder list` replay DriveAction
 records into the current tree. Name and parent are separate fields; each
 keeps the write with the highest action id. A move that would put a folder
