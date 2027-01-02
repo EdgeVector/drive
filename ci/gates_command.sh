@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
 # Product gate command for app-lastdb-gates (LastDB already on PATH).
-# M2-4: static checks, the disposable-node M1 story on two devices, then shared
-# folders through People: LastDrive stays off until it is turned on, creates one
-# personal drive, writes one action, finds that same drive after a restart,
-# rebuilds the folder tree, creates MoveBox, pairs a second local device, replays crossed moves,
-# round-trips files, lists thumbnails, lists three versions, keeps both offline
-# edits, trashes, restores, deletes forever, opens text, images and PDFs after
-# listings appear without downloading, requires the same tree on both devices,
-# asks People to create one empty shared database with a FolderLink in My Drive
-# on both devices, then copies a live personal folder with subfolders and
-# versions into another shared database and checks every hash, including a
-# conflict copy whose original file moved out of that folder, copied media
-# types that survive a rename, purge that leaves a pending personal snapshot,
-# and a retry that clears the unfinished shared database and recopies the live
-# source after a file was trashed, a file was moved out, and a conflict copy's
-# original moved out, matching a clean share of that live source. A renamed
-# conflict copy moved into a subfolder keeps that name and parent. Then file
-# move copies a file both ways between personal and shared, verifies hashes,
-# trashes the original only after those checks, and retries after an interrupted
-# move by clearing the unfinished destination copy.
+# One shard per invocation. m1 covers offline order proofs and the
+# disposable-node M0/M1 story on two devices. share covers empty shared-folder
+# create and share create --folder from live content (including retry).
+# move covers file move both ways. roles covers RolesBox grants. Each shard
+# brings up its own local relay; share, m1, and move also pair a second
+# local device. Roles do not pair a second device.
 set -euo pipefail
+
+shard="${1:?usage: gates_command.sh <m1|share|move|roles>}"
+case "$shard" in
+  m1|share|move|roles) ;;
+  *)
+    echo "gates_command: unknown shard: $shard" >&2
+    exit 2
+    ;;
+esac
 
 test -n "${LASTDB_BIN:-}"
 test -x "$LASTDB_BIN/lastdb"
 test -x "$LASTDB_BIN/lastdbd"
 test -n "${PEOPLE_SOURCE:-}"
 test -d "$PEOPLE_SOURCE"
+test -x "$PEOPLE_SOURCE/dist/people"
+test -n "${CARGO_TARGET_DIR:-}"
+test -x "$CARGO_TARGET_DIR/release/people"
 
 export PATH="$LASTDB_BIN:$PATH"
-# People install prepare builds with cargo. Keep the toolchain on PATH.
+# People install prepare builds with cargo. Keep the real toolchain available
+# for the shim below, then answer later people builds from the prebuilt binary.
 if ! cargo --version >/dev/null 2>&1; then
   export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
@@ -38,7 +38,8 @@ if ! cargo --version >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
     export PATH="${prefix}/bin:${PATH}"
   fi
 fi
-cargo --version >/dev/null
+real_cargo="$(command -v cargo)"
+test -n "$real_cargo"
 
 # macOS: /tmp and often $TMPDIR are symlinks; lastdb refuses those path components.
 work="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
@@ -50,6 +51,27 @@ export LASTDB_RELEASE_VERSION="${LASTDB_VERSION:?}"
 export LASTDB_SOURCE_COMMIT="${LASTDB_REVISION:?}"
 export LASTDB_CHANNEL="${LASTDB_CHANNEL:?}"
 
+# Published People registry-prepare.sh always runs cargo build. lastdb
+# also points CARGO_TARGET_DIR at the staged install copy, so later
+# prepares cannot see the directory gates_prepare wrote. Copy that
+# prebuilt binary into the staged target instead of compiling again.
+prebuilt="$CARGO_TARGET_DIR/release/people"
+shim_dir="$work/people-cargo-shim"
+mkdir -p "$shim_dir"
+cat >"$shim_dir/cargo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == build && " \$* " == *" --bin people "* && -x "$prebuilt" ]]; then
+  mkdir -p "\${CARGO_TARGET_DIR:?}/release"
+  cp "$prebuilt" "\$CARGO_TARGET_DIR/release/people"
+  chmod 755 "\$CARGO_TARGET_DIR/release/people"
+  exit 0
+fi
+exec "$real_cargo" "\$@"
+EOF
+chmod +x "$shim_dir/cargo"
+export PATH="$shim_dir:$PATH"
+
 lastdb --version
 python3 -B ci/proof.py --static
-python3 -B ci/proof.py
+python3 -B ci/proof.py --shard="$shard"

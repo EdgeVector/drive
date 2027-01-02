@@ -211,6 +211,21 @@ def prepare_action(client, database, *, drive, action, item_id, item_kind, paren
 
 def write_action(client, database, *, drive, action, item_id, item_kind, parent_id, name,
                  new_parent_id="", action_key=None, expected_version=None):
+    from roles import require_attach, require_propose, require_write
+    database = client.database_id(require_name(database, "database with --db"))
+    if action in ("add_file", "replace_contents"):
+        require_attach(client, database)
+    elif action == "delete_forever":
+        require_write(client, database, "delete forever")
+    elif action in ("create_folder", "rename", "move", "trash", "restore"):
+        label = {
+            "create_folder": "create a folder",
+            "rename": "rename",
+            "move": "move",
+            "trash": "trash",
+            "restore": "restore",
+        }[action]
+        require_propose(client, database, label)
     database, drive, key, record, mutation = prepare_action(
         client, database, drive=drive, action=action, item_id=item_id, item_kind=item_kind,
         parent_id=parent_id, name=name, new_parent_id=new_parent_id, action_key=action_key,

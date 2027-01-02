@@ -37,18 +37,34 @@ in My Drive. `share create --folder` then copies a live personal folder with
 subfolders and published versions into a new shared database, keeps the private
 copy and trash unchanged, writes the FolderLink only after every hash matches,
 and shows that link on both devices. A renamed conflict copy moved into a
-subfolder keeps that name and parent. A retry clears the unfinished shared
-database and copies the current live source again. `file move` then copies a
-file between the personal drive and a shared folder both ways, checks every
-hash, trashes the original only after those checks, and a retry after an
-interrupted move clears the unfinished destination copy. A conflict copy moves
-the same way, including back after its destination trash is purged. Returning
-a purged original leaves that original's live conflict copy readable. MoveBox
-is created before the second device is paired, so pairing copies that shared
-database and both devices can list the moved file inside it.
-`--manifest` stops after the checkout install. Nothing in this file sleeps.
-A command runs once. `lastdb dev up` returns when the node is ready. Sync
-and the second node are polled until ready.
+subfolder keeps that name and parent. The main share-existing path shows the
+ShareMe FolderLink on both devices. A retry then clears the unfinished shared
+database and copies the current live source again; that retry is checked on
+the owner, and does not wait for the second device to re-list the shared
+folder. `file move` then copies a file between the personal drive and a shared
+folder both ways, checks every hash, trashes the original only after those
+checks, and a retry after an interrupted move clears the unfinished
+destination copy. A conflict copy moves the same way, including back after
+its destination trash is purged. Returning a purged original leaves that
+original's live conflict copy readable. MoveBox is created before the second
+device is paired, so pairing copies that shared database and both devices can
+list the moved file inside it. Then one RolesBox folder and file are shared
+with three synthetic people on the local relay at read, submit, and write.
+Each allowed action works; each refusal names the role needed. share members
+shows a submit proposal waiting while the owner is stopped. The three person
+homes install People while the rest of that shard runs, so the roles
+section does not spend the gate budget on those installs. After each accept
+the proof polls until that person's granted role is live. The roles section
+does not re-list on a paired second device.
+Product gates run four shards in parallel, each with its own local relay:
+`--shard=m1` covers the offline proofs and M0/M1 on two devices;
+`--shard=share` covers empty shared-folder create and sharing a live folder
+(including retry); `--shard=move` covers file move both ways;
+`--shard=roles` covers RolesBox grants.
+No flag runs the full story in one process for a local proof. `--manifest`
+stops after the checkout install. Nothing in this file sleeps. A command
+runs once. `lastdb dev up` returns when the node is ready. Sync and the
+second node are polled until ready.
 """
 
 from __future__ import annotations
@@ -212,13 +228,23 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(f"app-lastdb-gates.yml@{pin_sha}" in gates,
-            "product-gates must pin EdgeVector/.github app-lastdb-gates to the reviewed revision")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 4,
+            "product-gates must pin four EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
     require(re.search(r"(?m)^\s*(sleep|wait)\b", gates) is None, "product-gates waits")
     require("lastdrive-lastdb-gates-required" in gates, "the aggregate required job name is missing")
+    require("lastdrive-m1-required" in gates
+            and "lastdrive-share-required" in gates
+            and "lastdrive-move-required" in gates
+            and "lastdrive-roles-required" in gates,
+            "product-gates must name each shard's dual-channel required job")
+    require("bash ci/gates_command.sh m1" in gates
+            and "bash ci/gates_command.sh share" in gates
+            and "bash ci/gates_command.sh move" in gates
+            and "bash ci/gates_command.sh roles" in gates,
+            "product-gates must run all four proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -236,9 +262,21 @@ def compile_sources():
     prepare = (ROOT / "ci" / "gates_prepare.sh").read_text(encoding="utf-8")
     command = (ROOT / "ci" / "gates_command.sh").read_text(encoding="utf-8")
     require("fetch_people.sh" in prepare, "gates_prepare must fetch People")
+    require("scripts/registry-prepare.sh" in prepare,
+            "gates_prepare must prebuild People once for every device install")
     require("PEOPLE_SOURCE" in command, "gates_command must require PEOPLE_SOURCE")
+    require('test -x "$PEOPLE_SOURCE/dist/people"' in command,
+            "gates_command must require the prebuilt People binary")
+    require("people-cargo-shim" in command and "--bin people" in command
+            and 'cp "$prebuilt"' in command,
+            "gates_command must reuse the prebuilt People binary on later cargo builds")
+    require("CARGO_TARGET_DIR" in command,
+            "gates_command must keep the shared People cargo target")
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
-    require("python3 -B ci/proof.py" in command, "gates_command must run the drive proof")
+    require('python3 -B ci/proof.py --shard="$shard"' in command,
+            "gates_command must run one drive proof shard")
+    require("m1|share|move|roles" in command,
+            "gates_command must accept the four proof shard names")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -266,9 +304,26 @@ def compile_sources():
             require("move" in help_text, "lastdrive file --help does not list move")
         if noun == "share":
             require("create" in help_text, "lastdrive share --help does not list create")
+            require("grant" in help_text, "lastdrive share --help does not list grant")
+            require("accept" in help_text, "lastdrive share --help does not list accept")
+            require("members" in help_text, "lastdrive share --help does not list members")
 
     people_src = (ROOT / "src" / "people.py").read_text(encoding="utf-8")
     share_src = (ROOT / "src" / "share.py").read_text(encoding="utf-8")
+    roles_src = (ROOT / "src" / "roles.py").read_text(encoding="utf-8")
+    require("grant_role" in people_src and "mint_consent" in people_src
+            and "accept_consent" in people_src and "list_grants" in people_src,
+            "People helpers must wrap grant, invite, accept, and grant list")
+    require("grant_access" in share_src and "accept_share" in share_src
+            and "list_members" in share_src and "proposals_waiting" in share_src,
+            "share grant/accept/members must list members and waiting proposals")
+    require("a write role is needed to attach files" in roles_src,
+            "role refusals must say a write role is needed to attach files")
+    require("write_status" in client and "pending_proposal_count" in client
+            and "_await_published" in client,
+            "client.write must poll write_status for submit proposals")
+    require(("time" + ".sleep") not in client and ("asyncio" + ".sleep") not in client,
+            "the client waits with sleep")
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     tree_src = (ROOT / "src" / "tree.py").read_text(encoding="utf-8")
     files_src = (ROOT / "src" / "files.py").read_text(encoding="utf-8")
@@ -366,6 +421,13 @@ def compile_sources():
             and share_existing_src.index("write_folder_link")
             < share_existing_src.index("_clear_progress"),
             "share create --folder must clear progress only after the FolderLink")
+    require("ShareMe (shared) appeared in My Drive on both devices" in proof,
+            "share-existing must still prove the FolderLink on the second device")
+    require(("both devices did not show the " + "RetryMe conflict copy") not in proof
+            and ("both devices did not show the " + "CleanMe conflict copy") not in proof
+            and ("the second device did not see the " + "RetryMe base version") not in proof
+            and ("the second device did not see the " + "CleanMe base version") not in proof,
+            "share-existing retry must not wait for a second-device re-list")
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
     require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
@@ -3136,26 +3198,27 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             and isinstance(retry_base_version, str) and retry_base_version,
             "retry notes file add returned no id")
 
-    def retry_second_sees_base():
-        try:
-            listed = second(["version", "list", retry_notes_id, "--db", personal_database])
-        except ProofError:
-            return None
-        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
-        if any(isinstance(row, dict) and row.get("version_id") == retry_base_version for row in rows):
-            return listed
-        return None
-
-    poll_until(time.monotonic() + 60, retry_second_sees_base,
-               "the second device did not see the RetryMe base version")
+    # Second-device visibility of a folder shared from existing content is already
+    # proven on ShareMe above. The retry section only needs a real conflict copy
+    # for the owner-side clear-and-recopy check, so wait on the second replace
+    # itself and on the owner's listing, not on a second-device re-list.
     retry_left_replace = app_json(lastdb_env, [
         "file", "replace", retry_notes_id, "--db", personal_database,
         "--path", str(retry_left), "--version", retry_base_version,
     ])
-    retry_right_replace = second([
-        "file", "replace", retry_notes_id, "--db", personal_database,
-        "--path", str(retry_right), "--version", retry_base_version,
-    ])
+
+    def retry_second_replace():
+        try:
+            return second([
+                "file", "replace", retry_notes_id, "--db", personal_database,
+                "--path", str(retry_right), "--version", retry_base_version,
+            ])
+        except ProofError:
+            return None
+
+    retry_right_replace = poll_until(
+        time.monotonic() + 60, retry_second_replace,
+        "the second device did not replace the RetryMe base version")
     retry_left_vid = (retry_left_replace.get("file") or {}).get("version_id") or retry_left_replace.get("action_id")
     retry_right_vid = (retry_right_replace.get("file") or {}).get("version_id") or retry_right_replace.get("action_id")
     require(isinstance(retry_left_vid, str) and isinstance(retry_right_vid, str)
@@ -3165,23 +3228,20 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     retry_loser_bytes = b"retry-right\n" if retry_loser == retry_right_vid else b"retry-left\n"
     retry_conflict_id = conflict_item_id(retry_loser)
 
-    def retry_conflict_ready():
+    def retry_owner_conflict_ready():
         try:
             listed = app_json(lastdb_env, [
                 "folder", "list", "--db", personal_database, "--parent", retry_id,
             ])
-            other = second(["folder", "list", "--db", personal_database, "--parent", retry_id])
         except ProofError:
-            return None
-        if listed.get("items") != other.get("items"):
             return None
         ids = _ids(listed)
         if retry_notes_id in ids and retry_conflict_id in ids:
             return listed
         return None
 
-    poll_until(time.monotonic() + 60, retry_conflict_ready,
-               "both devices did not show the RetryMe conflict copy")
+    poll_until(time.monotonic() + 60, retry_owner_conflict_ready,
+               "the owner did not show the RetryMe conflict copy")
     interrupted = lastdb_env(
         ["dev", "exec", "owner", "--", "lastdb", "app", "run",
          "lastdrive", "lastdrive", "--json", "share", "create", "--folder", retry_id],
@@ -3262,26 +3322,23 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
             and isinstance(clean_base_version, str) and clean_base_version,
             "clean notes file add returned no id")
 
-    def clean_second_sees_base():
-        try:
-            listed = second(["version", "list", clean_notes_id, "--db", personal_database])
-        except ProofError:
-            return None
-        rows = listed.get("items") if isinstance(listed.get("items"), list) else []
-        if any(isinstance(row, dict) and row.get("version_id") == clean_base_version for row in rows):
-            return listed
-        return None
-
-    poll_until(time.monotonic() + 60, clean_second_sees_base,
-               "the second device did not see the CleanMe base version")
     clean_left_replace = app_json(lastdb_env, [
         "file", "replace", clean_notes_id, "--db", personal_database,
         "--path", str(clean_left), "--version", clean_base_version,
     ])
-    clean_right_replace = second([
-        "file", "replace", clean_notes_id, "--db", personal_database,
-        "--path", str(clean_right), "--version", clean_base_version,
-    ])
+
+    def clean_second_replace():
+        try:
+            return second([
+                "file", "replace", clean_notes_id, "--db", personal_database,
+                "--path", str(clean_right), "--version", clean_base_version,
+            ])
+        except ProofError:
+            return None
+
+    clean_right_replace = poll_until(
+        time.monotonic() + 60, clean_second_replace,
+        "the second device did not replace the CleanMe base version")
     clean_left_vid = (clean_left_replace.get("file") or {}).get("version_id") or clean_left_replace.get("action_id")
     clean_right_vid = (clean_right_replace.get("file") or {}).get("version_id") or clean_right_replace.get("action_id")
     require(isinstance(clean_left_vid, str) and isinstance(clean_right_vid, str)
@@ -3291,23 +3348,20 @@ def prove_share_existing_folder(lastdb_env, personal_database, *, second=None):
     clean_loser_bytes = b"retry-right\n" if clean_loser == clean_right_vid else b"retry-left\n"
     clean_conflict_id = conflict_item_id(clean_loser)
 
-    def clean_conflict_ready():
+    def clean_owner_conflict_ready():
         try:
             listed = app_json(lastdb_env, [
                 "folder", "list", "--db", personal_database, "--parent", clean_id,
             ])
-            other = second(["folder", "list", "--db", personal_database, "--parent", clean_id])
         except ProofError:
-            return None
-        if listed.get("items") != other.get("items"):
             return None
         ids = _ids(listed)
         if clean_notes_id in ids and clean_conflict_id in ids:
             return listed
         return None
 
-    poll_until(time.monotonic() + 60, clean_conflict_ready,
-               "both devices did not show the CleanMe conflict copy")
+    poll_until(time.monotonic() + 60, clean_owner_conflict_ready,
+               "the owner did not show the CleanMe conflict copy")
     app_json(lastdb_env, [
         "action", "write", "--db", personal_database, "--drive", personal_database,
         "--action", "move", "--item", clean_notes_id, "--kind", "file",
@@ -3860,6 +3914,519 @@ def prove_file_move_across(lastdb_env, personal_database, *, second=None,
           flush=True)
 
 
+def _init_person_home(binary, home):
+    home = Path(home)
+    if home.exists():
+        raise ProofError(f"person home already exists: {home}")
+    home.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    phrase = home / "recovery-phrase.txt"
+    argv = [
+        binary, "admin", "backup", "init", "--into", str(home),
+        "--recovery-phrase-out", str(phrase), "--json",
+    ]
+    shown = " ".join(shlex.quote(part) for part in argv)
+    print("+ " + shown, flush=True)
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        show(result.stdout)
+        show(result.stderr)
+        raise ProofError(f"admin backup init failed for {home.name}")
+    show(result.stdout)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("admin backup init did not print JSON") from error
+    require(isinstance(body, dict) and isinstance(body.get("account_id"), str),
+            "admin backup init did not return an account id")
+    return body
+
+
+def _start_person(daemon, binary, home, relay, apps_root, log_path):
+    home = Path(home)
+    apps_root = Path(apps_root)
+    apps_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    log = open(log_path, "w", encoding="utf-8")
+    env = device_env(home, relay)
+    env["LASTDB_APPS_ROOT"] = str(apps_root)
+    proc = subprocess.Popen(
+        [daemon, "--data-dir", str(home)],
+        stdout=log, stderr=log, env=env)
+    try:
+        deadline = time.monotonic() + 30
+
+        def ready():
+            result = subprocess.run(
+                [binary, "--data-dir", str(home), "status", "--json", "--timeout", "2"],
+                capture_output=True, text=True, timeout=10, env=env)
+            if result.returncode == 0:
+                return True
+            return None
+
+        poll_until(deadline, ready, f"{home.name} did not become ready")
+    except Exception:
+        stop_node(proc)
+        log.close()
+        raise
+    return proc, log, env
+
+
+def _person_run(binary, home, relay, apps_root, args, *, timeout, expect=0):
+    env = device_env(home, relay)
+    env["LASTDB_APPS_ROOT"] = str(apps_root)
+    argv = [binary, "--data-dir", str(home), *args]
+    shown = " ".join(shlex.quote(part) for part in argv)
+    print("+ " + shown, flush=True)
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
+    if expect is not None and result.returncode != expect:
+        show(result.stdout)
+        show(result.stderr)
+        raise ProofError(f"command failed ({result.returncode}): lastdb {' '.join(args)}")
+    show(result.stdout)
+    return result
+
+
+def _person_json(binary, home, relay, apps_root, args, *, timeout=60):
+    result = _person_run(binary, home, relay, apps_root, args, timeout=timeout)
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("person command did not print JSON") from error
+    require(isinstance(body, dict), "person command did not print a JSON object")
+    return body
+
+
+def _person_app(binary, home, relay, apps_root, args, *, timeout=60, expect=0):
+    result = _person_run(
+        binary, home, relay, apps_root,
+        ["app", "run", "lastdrive", "lastdrive", "--json", *args],
+        timeout=timeout, expect=expect)
+    if expect != 0:
+        return result
+    try:
+        body = json.loads(result.stdout)
+    except ValueError as error:
+        raise ProofError("lastdrive on a person home did not print JSON") from error
+    require(isinstance(body, dict), "lastdrive on a person home did not print a JSON object")
+    return body
+
+
+def _person_people(binary, home, relay, apps_root, args, *, timeout=120):
+    return _person_json(
+        binary, home, relay, apps_root,
+        ["app", "run", "people", "people", "--json", *args],
+        timeout=timeout)
+
+
+_ROLE_PEOPLE = (("read", "Reader"), ("submit", "Submitter"), ("write", "Writer"))
+_ROLE_MAY = {
+    "read": ("read",),
+    "submit": ("read", "propose"),
+    # LastDB's write role attaches files and writes directly; propose is a
+    # submit flag and stays false on a write grant.
+    "write": ("read", "write", "attach_files"),
+}
+
+
+def _prepare_role_person(binary, daemon, relay, people_checkout, roles_root, role, label, holder):
+    home = roles_root / label.lower()
+    apps = roles_root / (label.lower() + "-apps")
+    _init_person_home(binary, home)
+    proc, log, _env = _start_person(
+        daemon, binary, home, relay, apps, roles_root / (label.lower() + ".log"))
+    row = {
+        "home": home, "apps": apps, "proc": proc, "log": log, "label": label, "role": role,
+    }
+    with holder["lock"]:
+        holder["people"][role] = row
+    _person_run(
+        binary, home, relay, apps,
+        ["app", "install", "--from-checkout", str(people_checkout), "--accept-install"],
+        timeout=240)
+    _person_run(
+        binary, home, relay, apps,
+        ["app", "install", "--from-checkout", str(ROOT), "--accept-install"],
+        timeout=120)
+    turned = _person_app(binary, home, relay, apps, ["setting", "on"])
+    require(turned.get("enabled") is True,
+            f"{label} setting on did not enable LastDrive")
+    contact = roles_root / (label.lower() + ".contact")
+    made = _person_people(
+        binary, home, relay, apps,
+        ["contact", "--out", str(contact)])
+    key = made.get("nodeKey")
+    require(isinstance(key, str) and len(key) == 64,
+            f"{label} contact did not return a node key")
+    row["key"] = key
+    row["contact"] = contact
+    return row
+
+
+def _stop_role_people(holder):
+    if not holder:
+        return
+    holder["stop"] = True
+    with holder["lock"]:
+        rows = list(holder["people"].values())
+    for row in rows:
+        stop_node(row.get("proc"))
+        row["proc"] = None
+        log = row.get("log")
+        if log is not None:
+            log.close()
+            row["log"] = None
+    thread = holder.get("thread")
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join()
+        with holder["lock"]:
+            rows = list(holder["people"].values())
+        for row in rows:
+            stop_node(row.get("proc"))
+            row["proc"] = None
+            log = row.get("log")
+            if log is not None:
+                log.close()
+                row["log"] = None
+
+
+def _start_role_people_prep(binary, daemon, relay, people_checkout, work):
+    """Install the three person homes on one background thread.
+
+    People prepare rebuilds the shared checkout, so the installs stay
+    sequential. They overlap the rest of the proof instead of the roles
+    section.
+    """
+    roles_root = Path(work) / "roles"
+    roles_root.mkdir(parents=True, exist_ok=True)
+    holder = {"people": {}, "error": None, "lock": threading.Lock(), "thread": None}
+
+    def worker():
+        try:
+            for role, label in _ROLE_PEOPLE:
+                if holder.get("stop"):
+                    return
+                _prepare_role_person(
+                    binary, daemon, relay, people_checkout, roles_root, role, label, holder)
+            print("three role people are ready on the local relay", flush=True)
+        except Exception as error:  # noqa: BLE001 - proof thread boundary
+            holder["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    holder["thread"] = thread
+    thread.start()
+    print("preparing three role people on the local relay", flush=True)
+    return holder
+
+
+def _await_role_people_prep(holder):
+    thread = holder.get("thread")
+    if thread is not None:
+        thread.join()
+    if holder.get("error") is not None:
+        raise holder["error"]
+    people = holder.get("people") or {}
+    require(set(people) == {role for role, _label in _ROLE_PEOPLE},
+            "role person setup did not finish for read, submit, and write")
+    for role, label in _ROLE_PEOPLE:
+        row = people[role]
+        require(isinstance(row.get("key"), str) and len(row["key"]) == 64,
+                f"{label} was not ready before share grant")
+    return people
+
+
+def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
+                       owner_home, people_checkout, work, prepared=None):
+    """M2-5: three synthetic people, one shared folder and file, role refusals."""
+    import hashlib
+    import threading
+
+    roles_root = Path(work) / "roles"
+    roles_root.mkdir(parents=True, exist_ok=True)
+    sample = roles_root / "roles-note.txt"
+    sample.write_bytes(b"roles-shared-v1\n")
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+
+    created = app_json(lastdb_env, ["share", "create", "--name", "RolesBox"])
+    shared_id = created.get("database")
+    link_folder = ((created.get("link") or {}).get("folder") or {})
+    link_id = link_folder.get("id")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create for RolesBox did not return a shared database id")
+    require(isinstance(link_id, str) and link_id,
+            "share create for RolesBox did not return a FolderLink id")
+    members_before = app_json(lastdb_env, ["share", "members", "RolesBox"])
+    require(isinstance(members_before.get("members"), list),
+            "share members before grants did not return a members list")
+    require(
+        all(isinstance(row, dict) and row.get("role") == "write"
+            for row in members_before["members"])
+        or members_before["members"] == []
+        or all(row.get("node_key") == app_json(lastdb_env, ["check"]).get("signer")
+               for row in members_before["members"]),
+        "an existing shared folder granted access before share grant")
+    print("RolesBox stayed owner-only before any grant", flush=True)
+
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--path", str(sample), "--name", "roles-note.txt",
+    ])
+    file_item = added.get("file") if isinstance(added.get("file"), dict) else {}
+    file_id = file_item.get("id")
+    require(isinstance(file_id, str) and file_id,
+            "owner did not add roles-note.txt to RolesBox")
+    require(file_item.get("sha256") == digest,
+            "owner add of roles-note.txt lost its hash")
+
+    owner_key = app_json(lastdb_env, ["check"]).get("signer")
+    require(isinstance(owner_key, str) and len(owner_key) == 64,
+            "lastdrive check did not return the owner node key")
+
+    if prepared is None:
+        prepared = _start_role_people_prep(
+            binary, daemon, relay, people_checkout, work)
+    people = {}
+    try:
+        people = _await_role_people_prep(prepared)
+        for role, label in _ROLE_PEOPLE:
+            home = people[role]["home"]
+            apps = people[role]["apps"]
+            key = people[role]["key"]
+            contact = people[role]["contact"]
+            saved = lastdb_env([
+                "dev", "exec", "owner", "--", "lastdb", "app", "run", "people", "people",
+                "--json", "person", "add", label, "--node-key", key,
+                "--contact", str(contact),
+            ], timeout=60)
+            try:
+                body = json.loads(saved.stdout)
+            except ValueError as error:
+                raise ProofError(f"person add for {label} did not print JSON") from error
+            require(body.get("name") == label and body.get("nodeKey") == key,
+                    f"owner did not save contact {label}")
+
+            consent = roles_root / (label.lower() + ".consent")
+            granted = app_json(lastdb_env, [
+                "share", "grant", "RolesBox", "--person", label, "--role", role,
+                "--out", str(consent),
+            ])
+            require(granted.get("database") == shared_id and granted.get("role") == role,
+                    f"share grant did not give {label} the {role} role")
+            require(consent.is_file() and consent.read_text(encoding="utf-8").startswith(
+                "people-consent-v1."),
+                f"share grant did not write a consent file for {label}")
+            accepted = _person_app(
+                binary, home, relay, apps,
+                ["share", "accept", str(consent), "--from", owner_key])
+            require(accepted.get("database") == shared_id,
+                    f"{label} share accept did not join RolesBox")
+
+            needed = _ROLE_MAY[role]
+
+            def role_ready():
+                body = _person_json(
+                    binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+                rows = body.get("databases") if isinstance(body, dict) else None
+                if not isinstance(rows, list):
+                    return None
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("id") != shared_id:
+                        continue
+                    may = row.get("may") if isinstance(row.get("may"), dict) else {}
+                    if row.get("role") == role and all(
+                            may.get(flag) is True for flag in needed):
+                        return row
+                return None
+
+            poll_until(time.monotonic() + 60, role_ready,
+                       f"{label} did not receive the {role} role on RolesBox")
+            print(f"{label} accepted the {role} grant on RolesBox", flush=True)
+
+        reader = people["read"]
+        submitter = people["submit"]
+        writer = people["write"]
+
+        def reader_lists_file():
+            try:
+                body = _person_app(
+                    binary, reader["home"], relay, reader["apps"],
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == file_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        listed = poll_until(time.monotonic() + 60, reader_lists_file,
+                            "read member did not list roles-note.txt")
+        require(any(isinstance(row, dict) and row.get("id") == file_id
+                    for row in (listed.get("items") or [])),
+                "read member did not list roles-note.txt")
+        out = roles_root / "reader-out.txt"
+        got = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "get", file_id, "--db", shared_id, "--out", str(out)])
+        require(out.read_bytes() == sample.read_bytes() and got.get("sha256") == digest,
+                "read member download did not match the owner file")
+        refused_add = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(sample), "--name", "nope.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_add.stderr or ""),
+                "read member add did not ask for a write role to attach files")
+        refused_rename = _person_app(
+            binary, reader["home"], relay, reader["apps"],
+            ["action", "write", "--db", shared_id, "--drive", shared_id,
+             "--action", "rename", "--item", file_id, "--kind", "file",
+             "--parent", "", "--name", "nope.txt"],
+            expect=1)
+        require("a submit role is needed to rename" in (refused_rename.stderr or ""),
+                "read member rename did not ask for a submit role")
+
+        refused_submit_add = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(sample), "--name", "submit.txt"],
+            expect=1)
+        require("a write role is needed to attach files" in (refused_submit_add.stderr or ""),
+                "submit member add did not ask for a write role to attach files")
+
+        lastdb_env(["dev", "stop", "owner"], timeout=60)
+        pending_box = {"done": False, "error": None, "result": None}
+
+        def submit_rename():
+            try:
+                pending_box["result"] = _person_app(
+                    binary, submitter["home"], relay, submitter["apps"],
+                    ["action", "write", "--db", shared_id, "--drive", shared_id,
+                     "--action", "rename", "--item", file_id, "--kind", "file",
+                     "--parent", "", "--name", "roles-renamed.txt"],
+                    timeout=180)
+            except Exception as error:  # noqa: BLE001 - proof thread boundary
+                pending_box["error"] = error
+            pending_box["done"] = True
+
+        thread = threading.Thread(target=submit_rename, daemon=True)
+        thread.start()
+
+        def submitter_waiting():
+            if pending_box["done"] and pending_box["error"] is not None:
+                raise pending_box["error"]
+            try:
+                body = _person_app(
+                    binary, submitter["home"], relay, submitter["apps"],
+                    ["share", "members", shared_id], timeout=30)
+            except ProofError:
+                return None
+            for row in body.get("members") or []:
+                if (isinstance(row, dict) and row.get("node_key") == submitter["key"]
+                        and row.get("proposals_waiting", 0) > 0):
+                    return body
+            return None
+
+        waiting = poll_until(
+            time.monotonic() + 60, submitter_waiting,
+            "share members did not show the submitter's proposal waiting on the owner")
+        require(any(row.get("proposals_waiting", 0) > 0 for row in waiting.get("members") or []),
+                "share members returned no waiting proposal count")
+        print("share members showed a submit proposal waiting on the owner", flush=True)
+
+        lastdb_env(["dev", "start", "owner"], timeout=60)
+        require_ready_owner(lastdb_env(["dev", "status", "--json"], timeout=30))
+        thread.join(timeout=180)
+        require(pending_box["done"], "submit rename did not finish after the owner returned")
+        if pending_box["error"] is not None:
+            raise pending_box["error"]
+        require(isinstance(pending_box["result"], dict),
+                "submit rename did not return JSON after publish")
+
+        def renamed():
+            try:
+                body = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+            except ProofError:
+                return None
+            names = [row.get("name") for row in body.get("items") or [] if isinstance(row, dict)]
+            if "roles-renamed.txt" in names:
+                return body
+            return None
+
+        poll_until(time.monotonic() + 60, renamed,
+                   "the owner did not see the submitter's published rename")
+        # Submit trash/restore await publish the same way as rename; keep the
+        # person-app timeout at least as long as _await_published (120s).
+        trashed = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["trash", "put", "--db", shared_id, "--item", file_id],
+            timeout=180)
+        require(trashed.get("item", {}).get("id") == file_id,
+                "submit member could not trash the renamed file")
+        restored = _person_app(
+            binary, submitter["home"], relay, submitter["apps"],
+            ["trash", "restore", "--db", shared_id, "--item", file_id],
+            timeout=180)
+        require(restored.get("item", {}).get("id") == file_id,
+                "submit member could not restore the trashed file")
+
+        writer_add = roles_root / "writer-note.txt"
+        writer_add.write_bytes(b"roles-writer-v1\n")
+        writer_digest = hashlib.sha256(writer_add.read_bytes()).hexdigest()
+        written = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "add", "--db", shared_id, "--path", str(writer_add),
+             "--name", "writer-note.txt"])
+        writer_file = written.get("file") if isinstance(written.get("file"), dict) else {}
+        writer_id = writer_file.get("id")
+        require(isinstance(writer_id, str) and writer_file.get("sha256") == writer_digest,
+                "write member did not add writer-note.txt")
+        replaced = roles_root / "writer-note-v2.txt"
+        replaced.write_bytes(b"roles-writer-v2\n")
+        replace_digest = hashlib.sha256(replaced.read_bytes()).hexdigest()
+        replaced_body = _person_app(
+            binary, writer["home"], relay, writer["apps"],
+            ["file", "replace", writer_id, "--db", shared_id, "--path", str(replaced)])
+        require((replaced_body.get("file") or {}).get("sha256") == replace_digest,
+                "write member replace did not keep the new hash")
+        # Confirm the replaced bytes on the owner without a second-device re-list.
+        owner_out = roles_root / "owner-writer-out.txt"
+
+        def writer_replaced():
+            try:
+                body = app_json(lastdb_env, ["folder", "list", "--db", shared_id])
+            except ProofError:
+                return None
+            ids = {row.get("id") for row in body.get("items") or [] if isinstance(row, dict)}
+            if writer_id not in ids:
+                return None
+            try:
+                got = app_json(lastdb_env, [
+                    "file", "get", writer_id, "--db", shared_id, "--out", str(owner_out),
+                ])
+            except ProofError:
+                return None
+            if owner_out.read_bytes() == replaced.read_bytes() and got.get("sha256") == replace_digest:
+                return got
+            return None
+
+        poll_until(time.monotonic() + 60, writer_replaced,
+                   "the owner did not see the write member's replaced file")
+
+        roster = app_json(lastdb_env, ["share", "members", "RolesBox"])
+        roles_by_person = {
+            row.get("person"): row.get("role")
+            for row in roster.get("members") or [] if isinstance(row, dict)
+        }
+        for label, role in (("Reader", "read"), ("Submitter", "submit"), ("Writer", "write")):
+            require(roles_by_person.get(label) == role,
+                    f"share members did not list {label} as {role}")
+        print("three roles on RolesBox: allowed actions worked and refusals named the role needed",
+              flush=True)
+    finally:
+        _stop_role_people(prepared)
+
+
 def folder_tree(list_folder, database):
     def walk(current, parent):
         args = ["folder", "list", "--db", current]
@@ -3887,8 +4454,75 @@ def folder_tree(list_folder, database):
     return walk(database, "")
 
 
-def check_manifest(*, stop=True, exercise=False):
+def _owner_session(lastdb_env):
+    """Owner home and loopback relay from the disposable lastdb dev session."""
+    session = json.loads(lastdb_env(["dev", "status", "--json"], timeout=30).stdout)
+    nodes = session.get("nodes") if isinstance(session, dict) else None
+    relay = (session.get("relay") or {}).get("url") if isinstance(session, dict) else None
+    require(isinstance(nodes, list) and nodes and isinstance(nodes[0].get("home"), str),
+            "lastdb dev status did not name the owner home")
+    require(isinstance(relay, str) and relay.startswith("http://127.0.0.1:"),
+            "lastdb dev status did not name the loopback relay")
+    return nodes[0]["home"], relay
+
+
+def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
+    """Pair a second local device onto the owner's personal drive. Returns helpers."""
+    owner_home, relay = _owner_session(lastdb_env)
+    second = {}
+    second_home = work / "b"
+    mailbox, mailbox_url = start_mailbox()
+    second["mailbox"] = mailbox
+    second["proc"], second["log"] = start_node(
+        daemon, binary, second_home, relay, work / "device-b.log")
+    fingerprint, code = pair_device(binary, owner_home, second_home, relay, mailbox_url)
+    stop_node(second["proc"])
+    second["proc"] = None
+    if second.get("log") is not None:
+        second["log"].close()
+        second["log"] = None
+    run_device(
+        binary, second_home, relay,
+        ["pair", "import", "--commit", code, "--confirm", fingerprint, "--json"],
+        timeout=60, pairing=True, mailbox=mailbox_url)
+    people = people_source()
+    second["proc"], second["log"] = start_node(
+        daemon, binary, second_home, relay, work / "device-b.log")
+    run_device(binary, second_home, relay, [
+        "app", "install", "--from-checkout", str(people), "--accept-install"], timeout=240)
+    run_device(binary, second_home, relay, [
+        "app", "install", "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
+
+    def second_has_drive():
+        body = device_json(binary, second_home, relay, ["db", "list", "--json"], timeout=30)
+        rows = body.get("databases") if isinstance(body, dict) else None
+        if isinstance(rows, list) and any(
+                isinstance(row, dict) and row.get("id") == database for row in rows):
+            return True
+        return None
+
+    poll_until(time.monotonic() + 60, second_has_drive,
+               "the second device did not receive the personal drive")
+    turned_b = app_on(binary, second_home, relay, ["setting", "on"])
+    require(turned_b.get("database") == database and turned_b.get("drive") == drive,
+            "the second device did not open the same personal drive")
+    print("second device opened the same personal drive", flush=True)
+    second_app = lambda args: app_on(binary, second_home, relay, args)
+    return {
+        "second": second,
+        "second_home": second_home,
+        "second_app": second_app,
+        "owner_home": owner_home,
+        "relay": relay,
+        "daemon": daemon,
+        "people": people,
+    }
+
+
+def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
+    if shard not in (None, "m1", "share", "move", "roles"):
+        raise ProofError("shard must be m1, share, move, roles, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -3918,6 +4552,7 @@ def check_manifest(*, stop=True, exercise=False):
 
     started = False
     second = {}
+    role_prep = None
     try:
         checked = lastdb_env(["dev", "check", "--json"], timeout=180)
         payload = json.loads(checked.stdout)
@@ -3949,7 +4584,70 @@ def check_manifest(*, stop=True, exercise=False):
         ready = app_json(lastdb_env, ["check"])
         require(ready.get("ready") is True and ready.get("app") == "lastdrive",
                 "installed lastdrive check did not report ready")
-        if exercise:
+        if exercise and shard == "share":
+            # Own relay/devices for empty shared-folder create and share-existing.
+            # M0/M1, file move, and roles live on the other shards.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            paired = _pair_second_device(
+                lastdb_env, binary=binary, daemon=daemon_bin(binary), work=work,
+                database=database, drive=drive)
+            second = paired["second"]
+            second_app = paired["second_app"]
+            prove_shared_folder_create(lastdb_env, database, second=second_app)
+            prove_share_existing_folder(lastdb_env, database, second=second_app)
+        elif exercise and shard == "move":
+            # Own relay/devices for file move both ways. M0/M1, share, and
+            # roles live on the other shards.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            movebox = app_json(lastdb_env, ["share", "create", "--name", "MoveBox"])
+            movebox_id = movebox.get("database")
+            movebox_link = ((movebox.get("link") or {}).get("folder") or {}).get("id")
+            require(isinstance(movebox_id, str) and len(movebox_id) == 64,
+                    "share create for MoveBox did not return a shared database id")
+            require(isinstance(movebox_link, str) and movebox_link,
+                    "share create for MoveBox did not return a FolderLink id")
+            print("MoveBox created before the second device is paired", flush=True)
+            daemon = daemon_bin(binary)
+            paired = _pair_second_device(
+                lastdb_env, binary=binary, daemon=daemon, work=work,
+                database=database, drive=drive)
+            second = paired["second"]
+            second_app = paired["second_app"]
+            notes_id, conflict_id = prove_file_conflicts(
+                lastdb_env, database, second_replace=second_app)
+            prove_file_move_across(
+                lastdb_env, database, second=second_app,
+                shared_id=movebox_id, movebox_link=movebox_link,
+                notes_id=notes_id, conflict_id=conflict_id)
+        elif exercise and shard == "roles":
+            # Own relay for RolesBox grants. Roles do not need a paired
+            # second device. Person homes install while RolesBox is created.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            role_prep = _start_role_people_prep(
+                binary, daemon, relay, people, work)
+            prove_shared_roles(
+                lastdb_env, database,
+                binary=binary, daemon=daemon, relay=relay,
+                owner_home=owner_home, people_checkout=people, work=work,
+                prepared=role_prep)
+        elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
             require(shown.get("enabled") is False, "LastDrive is not off after install")
@@ -4087,67 +4785,39 @@ def check_manifest(*, stop=True, exercise=False):
                     "folder list after restart did not rebuild the same tree")
             print("folder tree rebuilt from actions after restart", flush=True)
 
-            # Pairing copies databases that exist then, so MoveBox is created first.
-            movebox = app_json(lastdb_env, ["share", "create", "--name", "MoveBox"])
-            movebox_id = movebox.get("database")
-            movebox_link = ((movebox.get("link") or {}).get("folder") or {}).get("id")
-            require(isinstance(movebox_id, str) and len(movebox_id) == 64,
-                    "share create for MoveBox did not return a shared database id")
-            require(isinstance(movebox_link, str) and movebox_link,
-                    "share create for MoveBox did not return a FolderLink id")
-            owner_movebox = app_json(lastdb_env, [
-                "folder", "list", "--db", database, "--parent", movebox_link,
-            ])
-            require(owner_movebox.get("linked_database") == movebox_id,
-                    "listing MoveBox did not follow the FolderLink before pairing")
-            print("MoveBox created before the second device is paired", flush=True)
+            # File-move and roles live on their own shards. The full local
+            # proof still creates MoveBox before pairing so that path stays covered.
+            with_movebox = shard is None
+            movebox_id = None
+            movebox_link = None
+            if with_movebox:
+                movebox = app_json(lastdb_env, ["share", "create", "--name", "MoveBox"])
+                movebox_id = movebox.get("database")
+                movebox_link = ((movebox.get("link") or {}).get("folder") or {}).get("id")
+                require(isinstance(movebox_id, str) and len(movebox_id) == 64,
+                        "share create for MoveBox did not return a shared database id")
+                require(isinstance(movebox_link, str) and movebox_link,
+                        "share create for MoveBox did not return a FolderLink id")
+                owner_movebox = app_json(lastdb_env, [
+                    "folder", "list", "--db", database, "--parent", movebox_link,
+                ])
+                require(owner_movebox.get("linked_database") == movebox_id,
+                        "listing MoveBox did not follow the FolderLink before pairing")
+                print("MoveBox created before the second device is paired", flush=True)
 
-            session = json.loads(lastdb_env(["dev", "status", "--json"], timeout=30).stdout)
-            nodes = session.get("nodes") if isinstance(session, dict) else None
-            relay = (session.get("relay") or {}).get("url") if isinstance(session, dict) else None
-            require(isinstance(nodes, list) and nodes and isinstance(nodes[0].get("home"), str),
-                    "lastdb dev status did not name the owner home")
-            require(isinstance(relay, str) and relay.startswith("http://127.0.0.1:"),
-                    "lastdb dev status did not name the loopback relay")
-            owner_home = nodes[0]["home"]
             daemon = daemon_bin(binary)
-            second_home = work / "b"
-            mailbox, mailbox_url = start_mailbox()
-            second["mailbox"] = mailbox
-            second["proc"], second["log"] = start_node(
-                daemon, binary, second_home, relay, work / "device-b.log")
-            fingerprint, code = pair_device(binary, owner_home, second_home, relay, mailbox_url)
-            stop_node(second["proc"])
-            second["proc"] = None
-            if second.get("log") is not None:
-                second["log"].close()
-                second["log"] = None
-            run_device(
-                binary, second_home, relay,
-                ["pair", "import", "--commit", code, "--confirm", fingerprint, "--json"],
-                timeout=60, pairing=True, mailbox=mailbox_url)
-            second["proc"], second["log"] = start_node(
-                daemon, binary, second_home, relay, work / "device-b.log")
-            run_device(binary, second_home, relay, [
-                "app", "install", "--from-checkout", str(people), "--accept-install"], timeout=240)
-            run_device(binary, second_home, relay, [
-                "app", "install", "--from-checkout", str(ROOT), "--accept-install"], timeout=120)
-
-            def second_has_drive():
-                body = device_json(binary, second_home, relay, ["db", "list", "--json"], timeout=30)
-                rows = body.get("databases") if isinstance(body, dict) else None
-                if isinstance(rows, list) and any(
-                        isinstance(row, dict) and row.get("id") == database for row in rows):
-                    return True
-                return None
-
-            poll_until(time.monotonic() + 60, second_has_drive,
-                       "the second device did not receive the personal drive")
-            turned_b = app_on(binary, second_home, relay, ["setting", "on"])
-            require(turned_b.get("database") == database and turned_b.get("drive") == drive,
-                    "the second device did not open the same personal drive")
-            print("second device opened the same personal drive", flush=True)
-            from_b = app_on(binary, second_home, relay, [
+            paired = _pair_second_device(
+                lastdb_env, binary=binary, daemon=daemon, work=work,
+                database=database, drive=drive)
+            second = paired["second"]
+            second_home = paired["second_home"]
+            second_app = paired["second_app"]
+            owner_home = paired["owner_home"]
+            relay = paired["relay"]
+            if shard is None:
+                role_prep = _start_role_people_prep(
+                    binary, daemon, relay, people, work)
+            from_b = second_app([
                 "folder", "create", "--db", database, "--name", "FromB",
             ])
             from_b_id = (from_b.get("folder") or {}).get("id")
@@ -4157,7 +4827,7 @@ def check_manifest(*, stop=True, exercise=False):
             def trees():
                 try:
                     left = folder_tree(lambda args: app_json(lastdb_env, args), database)
-                    right = folder_tree(lambda args: app_on(binary, second_home, relay, args), database)
+                    right = folder_tree(second_app, database)
                 except ProofError:
                     return None
                 if left == right:
@@ -4166,8 +4836,11 @@ def check_manifest(*, stop=True, exercise=False):
 
             before = poll_until(time.monotonic() + 60, trees,
                                 "the two devices did not show the same tree before the crossed moves")
-            require(sorted(row["name"] for row in before) == ["Alpha", "Beta", "FromB", "MoveBox", "Proof"],
-                    "the shared tree did not list Alpha, Beta, FromB, MoveBox, and Proof")
+            expected_before = ["Alpha", "Beta", "FromB", "Proof"]
+            if with_movebox:
+                expected_before = ["Alpha", "Beta", "FromB", "MoveBox", "Proof"]
+            require(sorted(row["name"] for row in before) == expected_before,
+                    "the shared tree did not list the expected root folders before crossed moves")
 
             move_a = "99991231T235959000001Z-movea"
             move_b = "99991231T235959000002Z-moveb"
@@ -4176,23 +4849,27 @@ def check_manifest(*, stop=True, exercise=False):
                 "--action", "move", "--item", alpha_id, "--kind", "folder",
                 "--parent", "", "--new-parent", beta_id, "--id", move_a,
             ])
-            app_on(binary, second_home, relay, [
+            second_app([
                 "action", "write", "--db", database, "--drive", drive,
                 "--action", "move", "--item", beta_id, "--kind", "folder",
                 "--parent", "", "--new-parent", alpha_id, "--id", move_b,
             ])
 
+            expected_after = {"Beta", "FromB", "Proof"}
+            if with_movebox:
+                expected_after.add("MoveBox")
+
             def crossed():
                 try:
                     left = folder_tree(lambda args: app_json(lastdb_env, args), database)
-                    right = folder_tree(lambda args: app_on(binary, second_home, relay, args), database)
+                    right = folder_tree(second_app, database)
                 except ProofError:
                     return None
                 if left != right:
                     return None
                 roots = {row["name"]: row for row in left}
                 beta_row = roots.get("Beta")
-                if set(roots) != {"Beta", "FromB", "MoveBox", "Proof"} or not isinstance(beta_row, dict):
+                if set(roots) != expected_after or not isinstance(beta_row, dict):
                     return None
                 children = beta_row.get("children") or []
                 if [row.get("name") for row in children] != ["Alpha"]:
@@ -4215,8 +4892,7 @@ def check_manifest(*, stop=True, exercise=False):
                     return None
                 try:
                     first = app_json(lastdb_env, ["activity", "list", "--db", database])
-                    second_activity = app_on(
-                        binary, second_home, relay, ["activity", "list", "--db", database])
+                    second_activity = second_app(["activity", "list", "--db", database])
                 except ProofError:
                     return None
                 if crossed_activity(first) and crossed_activity(second_activity):
@@ -4239,7 +4915,6 @@ def check_manifest(*, stop=True, exercise=False):
             require(skewed == sorted(skewed) and len(set(skewed)) == len(skewed),
                     "folder creates after a future action id did not stay ordered")
             print("folder creates stayed writable after a future action id", flush=True)
-            second_app = lambda args: app_on(binary, second_home, relay, args)
             prove_file_round_trip(lastdb_env, database, second=second_app)
             prove_folder_thumbnails(lastdb_env, database, second=second_app)
             prove_file_versions(lastdb_env, database, second=second_app)
@@ -4261,13 +4936,20 @@ def check_manifest(*, stop=True, exercise=False):
             measure_attached_files(lambda args: app_json(lastdb_env, args), database)
             measure_attached_files(second_app, database)
             print("full M1 story passed on two devices", flush=True)
-            prove_shared_folder_create(lastdb_env, database, second=second_app)
-            prove_share_existing_folder(lastdb_env, database, second=second_app)
-            prove_file_move_across(
-                lastdb_env, database, second=second_app,
-                shared_id=movebox_id, movebox_link=movebox_link,
-                notes_id=notes_id, conflict_id=conflict_id)
+            if shard is None:
+                prove_shared_folder_create(lastdb_env, database, second=second_app)
+                prove_share_existing_folder(lastdb_env, database, second=second_app)
+                prove_file_move_across(
+                    lastdb_env, database, second=second_app,
+                    shared_id=movebox_id, movebox_link=movebox_link,
+                    notes_id=notes_id, conflict_id=conflict_id)
+                prove_shared_roles(
+                    lastdb_env, database,
+                    binary=binary, daemon=daemon, relay=relay,
+                    owner_home=owner_home, people_checkout=people, work=work,
+                    prepared=role_prep)
     finally:
+        _stop_role_people(role_prep)
         stop_node(second.get("proc"))
         log = second.get("log")
         if log is not None:
@@ -4281,28 +4963,42 @@ def check_manifest(*, stop=True, exercise=False):
             require(status.returncode != 0, "lastdb dev status still found the deleted session")
             print("disposable node stopped and deleted", flush=True)
     if exercise:
-        print("drive proof passed", flush=True)
+        if shard is None:
+            print("drive proof passed", flush=True)
+        else:
+            print(f"drive proof shard {shard} passed", flush=True)
     else:
         print("manifest check and checkout install passed", flush=True)
 
 
 def main():
     args = sys.argv[1:]
-    if "--static" in args:
+    shard = None
+    leftover = []
+    for arg in args:
+        if arg.startswith("--shard="):
+            shard = arg.split("=", 1)[1]
+        else:
+            leftover.append(arg)
+    if "--static" in leftover:
         compile_sources()
         return 0
-    if "--manifest" in args:
+    if "--manifest" in leftover:
         compile_sources()
         check_manifest()
         return 0
-    if args:
-        raise ProofError("run --static, --manifest, or no flag for the drive proof")
+    if leftover:
+        raise ProofError(
+            "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
+    if shard not in (None, "m1", "share", "move", "roles"):
+        raise ProofError("shard must be m1, share, move, or roles")
     compile_sources()
-    prove_replay_order_independence()
-    prove_version_order_independence()
-    prove_conflict_order_independence()
-    prove_trash_order_independence()
-    check_manifest(exercise=True)
+    if shard in (None, "m1"):
+        prove_replay_order_independence()
+        prove_version_order_independence()
+        prove_conflict_order_independence()
+        prove_trash_order_independence()
+    check_manifest(exercise=True, shard=shard)
     return 0
 
 
