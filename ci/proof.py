@@ -339,6 +339,8 @@ def compile_sources():
             "share grant/accept/members must list members and waiting proposals")
     require("_ensure_accept_folder_link" in share_src and "link_folder_name" in share_src,
             "share accept must place a member FolderLink with the NAME (shared) rule")
+    require("_schemas_ready" in share_src and "schema_names" in share_src,
+            "share accept must wait for LastDrive schemas, not DriveAction records")
     require("create_team_drive" in team_src and "open_team_drive" in team_src
             and "list_team_drives" in team_src,
             "team create/open/list must be implemented")

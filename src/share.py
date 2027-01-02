@@ -1244,20 +1244,45 @@ def grant_access(client, folder, *, person, role, out):
     }
 
 
+def _schemas_ready(client, database):
+    """True when LastDrive schemas are present on the joined database."""
+    try:
+        names = client.schema_names(database)
+    except AppError:
+        return False
+    wanted = {"lastdrive/DriveAction", "DriveAction"}
+    return any(name in wanted or str(name).endswith("/DriveAction") for name in names)
+
+
 def _await_accept_kind(client, database):
-    """Learn the drive kind after the shared log arrives. No sleeps: each probe waits on the node."""
+    """Learn the drive kind after the shared log arrives. No sleeps: each probe waits on the node.
+
+    Readiness is schema presence, not whether the drive already holds actions, so a
+    fully synced empty shared folder can still be accepted.
+    """
     deadline = time.monotonic() + _ACCEPT_WAIT_S
+    ready = False
     while time.monotonic() < deadline:
         kind = read_drive_kind(client, database)
         if kind == TEAM_KIND:
             return TEAM_KIND
-        try:
-            actions = list_actions(client, database, database)
-        except AppError:
-            actions = None
-        if isinstance(actions, list) and actions:
+        if _schemas_ready(client, database):
+            ready = True
+            try:
+                actions = list_actions(client, database, database)
+            except AppError:
+                actions = None
             kind = read_drive_kind(client, database)
-            return TEAM_KIND if kind == TEAM_KIND else None
+            if kind == TEAM_KIND:
+                return TEAM_KIND
+            # A published LastDrive share writes a root folder. Once those
+            # actions are visible and the team marker is absent, this is a
+            # shared folder. An empty drive keeps waiting for a team marker
+            # until the deadline, then accepts as a shared folder.
+            if isinstance(actions, list) and actions:
+                return None
+    if ready:
+        return TEAM_KIND if read_drive_kind(client, database) == TEAM_KIND else None
     raise AppError("the shared database did not arrive in time")
 
 
