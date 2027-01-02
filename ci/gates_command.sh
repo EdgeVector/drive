@@ -22,19 +22,9 @@ test -x "$LASTDB_BIN/lastdb"
 test -x "$LASTDB_BIN/lastdbd"
 test -n "${PEOPLE_SOURCE:-}"
 test -d "$PEOPLE_SOURCE"
+test -x "$PEOPLE_SOURCE/dist/people"
 
 export PATH="$LASTDB_BIN:$PATH"
-# People install prepare builds with cargo. Keep the toolchain on PATH.
-if ! cargo --version >/dev/null 2>&1; then
-  export PATH="${HOME}/.cargo/bin:${PATH}"
-fi
-if ! cargo --version >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
-  prefix="$(brew --prefix rustup 2>/dev/null || true)"
-  if [ -n "$prefix" ] && [ -d "${prefix}/bin" ]; then
-    export PATH="${prefix}/bin:${PATH}"
-  fi
-fi
-cargo --version >/dev/null
 
 # macOS: /tmp and often $TMPDIR are symlinks; lastdb refuses those path components.
 work="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
@@ -45,6 +35,29 @@ export TMPDIR="$work"
 export LASTDB_RELEASE_VERSION="${LASTDB_VERSION:?}"
 export LASTDB_SOURCE_COMMIT="${LASTDB_REVISION:?}"
 export LASTDB_CHANNEL="${LASTDB_CHANNEL:?}"
+
+# gates_prepare already built People. Hide cargo so each app install
+# reuses dist/people instead of running cargo build again.
+path_without_cargo=""
+old_ifs="$IFS"
+IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] || continue
+  if [ -x "$dir/cargo" ]; then
+    continue
+  fi
+  if [ -n "$path_without_cargo" ]; then
+    path_without_cargo="$path_without_cargo:$dir"
+  else
+    path_without_cargo="$dir"
+  fi
+done
+IFS="$old_ifs"
+export PATH="$path_without_cargo"
+if command -v cargo >/dev/null 2>&1; then
+  echo "gates_command: cargo still on PATH after filter" >&2
+  exit 1
+fi
 
 lastdb --version
 python3 -B ci/proof.py --static

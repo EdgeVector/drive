@@ -262,7 +262,13 @@ def compile_sources():
     prepare = (ROOT / "ci" / "gates_prepare.sh").read_text(encoding="utf-8")
     command = (ROOT / "ci" / "gates_command.sh").read_text(encoding="utf-8")
     require("fetch_people.sh" in prepare, "gates_prepare must fetch People")
+    require("scripts/registry-prepare.sh" in prepare,
+            "gates_prepare must prebuild People once for every device install")
     require("PEOPLE_SOURCE" in command, "gates_command must require PEOPLE_SOURCE")
+    require('test -x "$PEOPLE_SOURCE/dist/people"' in command,
+            "gates_command must require the prebuilt People binary")
+    require("cargo still on PATH after filter" in command,
+            "gates_command must hide cargo so People installs reuse dist/people")
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")
