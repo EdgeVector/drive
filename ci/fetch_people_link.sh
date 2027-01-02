@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Link shard only. People 5.7.1 is the first release with
+# Link and m2 shards. People 5.7.1 is the first release with
 # `grant set/remove DB any`. Next already lists 5.7.1, so the nightly link
-# shard keeps that registry release. Stable still lists an older People, so
-# only the stable link shard pins the 5.7.1 source commit until the registry
+# and m2 shards keep that registry release. Stable still lists an older People,
+# so only those stable shards pin the 5.7.1 source commit until the registry
 # lists it there. Other shards keep the registry People from fetch_people.sh.
 # When the fetched registry release is already 5.7.1 or newer, this script
 # leaves that release in place.
@@ -27,7 +27,7 @@ raise SystemExit(0 if cur is not None and need is not None and cur >= need else 
 PY
 then
   echo "fetch_people_link: registry People ${current} is new enough"
-  # Sourced by gates_command.sh. return lets the link proof continue.
+  # Sourced by gates_command.sh. return lets the link or m2 proof continue.
   return 0
 fi
 
@@ -37,14 +37,14 @@ dest="${RUNNER_TEMP}/people-link-source"
 rm -rf "$dest"
 mkdir -p "$dest"
 git -C "$dest" init -q
-# repo-layer-check-ok: registry People is still older than 5.7.1; the link shard pins that source commit until the registry lists it (#51)
+# repo-layer-check-ok: registry People is still older than 5.7.1; the link and m2 shards pin that source commit until the registry lists it (#51)
 git -C "$dest" remote add origin https://github.com/EdgeVector/people.git
 git -C "$dest" fetch --depth 1 origin "$PEOPLE_LINK_SHA"
 git -C "$dest" checkout --detach FETCH_HEAD
 test "$(git -C "$dest" rev-parse HEAD)" = "$PEOPLE_LINK_SHA"
 version="$(python3 -c 'import json; print(json.load(open("'"$dest"'/lastdb-app.json"))["version"])')"
 test "$version" = "$PEOPLE_LINK_VERSION"
-echo "fetch_people_link: building People ${version} ${PEOPLE_LINK_SHA} for the link shard"
+echo "fetch_people_link: building People ${version} ${PEOPLE_LINK_SHA} for the link and m2 shards"
 (cd "$dest" && bash scripts/registry-prepare.sh)
 test -x "$dest/dist/people"
 test -x "$CARGO_TARGET_DIR/release/people"
