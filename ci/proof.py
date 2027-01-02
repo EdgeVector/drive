@@ -1547,6 +1547,30 @@ def prove_pin_offline(lastdb_env, database, *, second, second_holder, owner_home
                "the second device did not list the file added after pin")
     print("file added after pin listed on the second device", flush=True)
 
+    listed_path = folder / "listed.txt"
+    listed_bytes = b"added-after-pin-file-list\n"
+    listed_path.write_bytes(listed_bytes)
+    listed_file = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", pin_id,
+        "--path", str(listed_path), "--name", "listed.txt",
+    ])["file"]
+    listed_id = listed_file["id"]
+
+    def second_file_lists_listed():
+        try:
+            body = second(["file", "list", "--db", database, "--parent", pin_id])
+        except ProofError:
+            return None
+        rows = body.get("items") if isinstance(body.get("items"), list) else []
+        if any(isinstance(row, dict) and row.get("id") == listed_id for row in rows):
+            return body
+        return None
+
+    # file list refreshes pins too, so listed.txt downloads while the relay is up.
+    poll_until(time.monotonic() + 60, second_file_lists_listed,
+               "the second device did not file-list the file added after pin")
+    print("file added after pin appeared in file list on the second device", flush=True)
+
     # A trashed pin must still be removable; unpin matches the saved folder id.
     doomed = app_json(lastdb_env, [
         "folder", "create", "--db", database, "--name", "TrashMe",
@@ -1618,6 +1642,7 @@ def prove_pin_offline(lastdb_env, database, *, second, second_holder, owner_home
         (small_id, small_bytes, "small.txt"),
         (nested_file_id, nested_bytes, "nested.txt"),
         (later_id, later_bytes, "later.txt"),
+        (listed_id, listed_bytes, "listed.txt"),
     ):
         out = folder / f"out-{label}"
         got = second([
