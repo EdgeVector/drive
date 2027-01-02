@@ -9,20 +9,24 @@ every other replace becomes a conflict copy with a deterministic name. A
 FileVersion is published on the original file only when its contents action is
 present and did not lose that conflict. Older replace_contents actions without
 expected_version keep last-writer-wins. A preview of at most 64 KiB is stored
-in inline_file. Until LastDB's native chunking lands, one file may be at most
-33,554,403 bytes. Only a write grant can attach files. Add and replace copy
-the source into a private snapshot under the app data directory, then hash and
-attach that snapshot so later edits of the source cannot change what was
-stored. The thumbnail is built from that same snapshot. LastDB links the
-attached path, so a successful write keeps the snapshot. A failed write
-removes the snapshot only after a read confirms that FileVersion was not
-written. Download checks the stored size and SHA-256 before writing the
-bytes, and fetches only the requested version's attached file. Open downloads
-that same checked version for text, images, and PDFs only; any other type is
-refused so the caller uses file get. Listings read FileVersion without the
-attached file, so a second device sees names before any download. Version list
-sorts by version id, so the same actions and FileVersion set yield the same
-list and the same conflict copies in any arrival order.
+in inline_file. Files up to 33,554,403 bytes attach as one blob. Larger files
+use LastDB's native 16 MiB chunking when the node has LASTDB_FILE_CHUNKS=1,
+up to 268,435,456 bytes. LastDrive does no splitting of its own. The app API
+exposes no chunking capability, so an over-limit refuse from LastDB is how
+this process learns the node does not accept chunked writes. Only a write
+grant can attach files. Add and replace copy the source into a private
+snapshot under the app data directory, then hash and attach that snapshot so
+later edits of the source cannot change what was stored. The thumbnail is
+built from that same snapshot. LastDB links the attached path, so a
+successful write keeps the snapshot. A failed write removes the snapshot
+only after a read confirms that FileVersion was not written. Download checks
+the stored size and SHA-256 before writing the bytes, and fetches only the
+requested version's attached file. Open downloads that same checked version
+for text, images, and PDFs only; any other type is refused so the caller
+uses file get. Listings read FileVersion without the attached file, so a
+second device sees names before any download. Version list sorts by version
+id, so the same actions and FileVersion set yield the same list and the same
+conflict copies in any arrival order.
 """
 
 from __future__ import annotations
@@ -41,9 +45,50 @@ from thumbnail import THUMB_LIMIT, make_thumbnail
 from tree import _visible, list_actions, load_tree, shown_parent
 
 
+# Single-blob ceiling (32 MiB − 29). Same value when LASTDB_FILE_CHUNKS is off.
 FILE_LIMIT = 33_554_403
+# LastDB chunked ceiling when LASTDB_FILE_CHUNKS=1 (256 MiB).
+CHUNKED_FILE_LIMIT = 268_435_456
+CHUNKING_OFF_MESSAGE = (
+    "large files need LastDB's large-file setting (LASTDB_FILE_CHUNKS=1) on this device"
+)
 FILE_SCHEMA_NAME = FILE_SCHEMA
 _NAME_LIMIT = 128
+
+
+def _size_message(size):
+    return f"the file is {size} bytes; a record file holds at most {CHUNKED_FILE_LIMIT} bytes"
+
+
+def _refuse_oversize(size):
+    """Refuse before snapshot when the file is over LastDB's chunked ceiling."""
+    if size > CHUNKED_FILE_LIMIT:
+        raise AppError(_size_message(size))
+
+
+def _attach_error(error):
+    """Map LastDB's single-blob refuse to the large-file setting message.
+
+    LastDB returns `invalid_request` with
+    `a record file holds at most 33554403 bytes` when chunked writes are off.
+    There is no app-API capability for LASTDB_FILE_CHUNKS.
+    """
+    detail = getattr(error, "detail", None)
+    text = detail if isinstance(detail, str) and detail else str(error)
+    if str(FILE_LIMIT) in text and "record file holds at most" in text:
+        return AppError(CHUNKING_OFF_MESSAGE)
+    return error
+
+
+def write_attached(client, database, mutations):
+    """Write mutations that attach a file; translate chunking-off refuses."""
+    try:
+        client.write(database, mutations)
+    except Exception as error:
+        mapped = _attach_error(error)
+        if mapped is error:
+            raise
+        raise mapped from error
 
 
 def file_id():
@@ -316,15 +361,13 @@ def _prepare_version(source, *, item, version, stored_name, namespace=None, medi
     `media_type` keeps a copied FileVersion's stored type. Omitting it derives the
     type from `stored_name`, which ordinary add and replace still do.
     """
-    if source.stat().st_size > FILE_LIMIT:
-        raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
+    _refuse_oversize(source.stat().st_size)
     folder, snapshot = _private_snapshot(
         source, item=item, version=version, namespace=namespace)
     thumb_folder = None
     try:
         size, digest = _digest(snapshot)
-        if size > FILE_LIMIT:
-            raise AppError("a file may be at most 33554403 bytes until LastDB chunking lands")
+        _refuse_oversize(size)
         if isinstance(media_type, str) and media_type:
             media = media_type
         else:
@@ -379,7 +422,7 @@ def _prepare_version(source, *, item, version, stored_name, namespace=None, medi
 def _commit_version(client, database, *, item, version, prepared, action_mutation):
     """Write the FileVersion and its contents action together."""
     try:
-        client.write(database, [prepared["mutation"], action_mutation])
+        write_attached(client, database, [prepared["mutation"], action_mutation])
     except Exception:
         # LastDB links the attach path. A write error does not prove the
         # FileVersion never landed, so keep the snapshot unless a read shows

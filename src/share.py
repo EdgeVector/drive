@@ -34,6 +34,7 @@ from files import (
     conflict_item_id,
     conflict_losers,
     published_versions,
+    write_attached,
 )
 from access import format_access_date, format_access_ends_at
 from links import (
@@ -599,7 +600,7 @@ def _write_copied_version(client, personal_database, shared_database, *, file_id
                 or prepared.get("media_type") != meta.get("media_type")):
             raise AppError("the shared file version failed the size or SHA-256 check")
         if rewrite_record:
-            client.write(shared_database, [prepared["mutation"]])
+            write_attached(client, shared_database, [prepared["mutation"]])
             stored = _shared_version_row(client, shared_database, storage_id, version_id)
             if (stored is None or stored["sha256"] != meta["sha256"]
                     or stored["size"] != meta["size"]

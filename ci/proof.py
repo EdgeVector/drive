@@ -56,7 +56,7 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run eight shards in parallel, each with its own local relay:
+Product gates run nine shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
@@ -71,7 +71,10 @@ visible to the reader, and `share link-end` reporting the end;
 `--shard=m2` is the short cross-feature story: an owner, a writer, a
 submitter, a reader, and a link reader on one local relay, a shared folder
 plus a team drive, roles allowed and refused, one move across databases, a
-read-only link, and share remove ending access.
+read-only link, and share remove ending access;
+`--shard=large` covers a 100 MiB file on two devices with
+`LASTDB_FILE_CHUNKS=1` on the writer only, listing and get on the second
+device, a hash match, and no retired blob/put|get|list|drop traffic.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -98,6 +101,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from drive import action_id as mint_action_id  # noqa: E402
 from files import (  # noqa: E402
+    CHUNKED_FILE_LIMIT,
+    CHUNKING_OFF_MESSAGE,
     conflict_file_name,
     conflict_item_id,
     conflict_losers,
@@ -249,8 +254,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 8,
-            "product-gates must pin eight EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 9,
+            "product-gates must pin nine EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -263,7 +268,8 @@ def compile_sources():
             and "lastdrive-team-required" in gates
             and "lastdrive-remove-required" in gates
             and "lastdrive-link-required" in gates
-            and "lastdrive-m2-required" in gates,
+            and "lastdrive-m2-required" in gates
+            and "lastdrive-large-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
@@ -272,8 +278,9 @@ def compile_sources():
             and "bash ci/gates_command.sh team" in gates
             and "bash ci/gates_command.sh remove" in gates
             and "bash ci/gates_command.sh link" in gates
-            and "bash ci/gates_command.sh m2" in gates,
-            "product-gates must run all eight proof shards")
+            and "bash ci/gates_command.sh m2" in gates
+            and "bash ci/gates_command.sh large" in gates,
+            "product-gates must run all nine proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -319,8 +326,8 @@ def compile_sources():
             "gates_command must fail unless the shard printed its pass line")
     require("nightly link shard must use registry People 5.7.1" in command,
             "gates_command must keep the nightly link shard on registry People 5.7.1")
-    require("m1|share|move|roles|team|remove|link|m2" in command,
-            "gates_command must accept the eight proof shard names")
+    require("m1|share|move|roles|team|remove|link|m2|large" in command,
+            "gates_command must accept the nine proof shard names")
     require('"$shard" = m2' in command or "link|m2" in command or "m2|link" in command,
             "gates_command must use People 5.7.1 on the m2 shard")
     require("LASTDRIVE_PROOF_GRANT_LENGTH" in command,
@@ -329,6 +336,9 @@ def compile_sources():
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
     require(not (ROOT / "tests").exists(), "this milestone has no unit tests")
+    require("LASTDB_FILE_CHUNKS" in proof
+            and "blob/put" in proof and "prove_large_file" in proof,
+            "the large shard must restart with LASTDB_FILE_CHUNKS and assert no blob/put traffic")
 
     client = (ROOT / "src" / "client.py").read_text(encoding="utf-8")
     require("lastdb_api 3.0.0" not in client, "the client still names lastdb_api 3.0.0")
@@ -718,7 +728,7 @@ def daemon_bin(binary):
     return str(daemon)
 
 
-def device_env(home, relay, *, pairing=False, mailbox=""):
+def device_env(home, relay, *, pairing=False, mailbox="", file_chunks=False):
     env = os.environ.copy()
     home = Path(home)
     env["LASTDB_HOME"] = str(home)
@@ -727,6 +737,10 @@ def device_env(home, relay, *, pairing=False, mailbox=""):
     env["LASTDB_DEV_ACTIVE"] = "1"
     env["LASTDB_RELAY_URL"] = relay
     env["LASTDB_DEV_LOCAL_RELAY"] = "1"
+    if file_chunks:
+        env["LASTDB_FILE_CHUNKS"] = "1"
+    else:
+        env.pop("LASTDB_FILE_CHUNKS", None)
     if pairing:
         env["LASTDB_PAIRING"] = "1"
         env["LASTDB_DEV_LOCAL_MAILBOX"] = mailbox
@@ -858,13 +872,14 @@ def wait_ready(binary, home, relay, timeout):
     poll_until(deadline, probe, "the second device did not become ready")
 
 
-def start_node(daemon, binary, home, relay, log_path):
+def start_node(daemon, binary, home, relay, log_path, *, file_chunks=False):
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(home, 0o700)
     log = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
         [daemon, "--data-dir", str(home)],
-        stdout=log, stderr=log, env=device_env(home, relay))
+        stdout=log, stderr=log,
+        env=device_env(home, relay, file_chunks=file_chunks))
     try:
         wait_ready(binary, home, relay, 30)
     except Exception:
@@ -872,6 +887,29 @@ def start_node(daemon, binary, home, relay, log_path):
         log.close()
         raise
     return proc, log
+
+
+def claim_session_process(home, proc):
+    """Write process.json so `lastdb dev exec` accepts a start_node owner.
+
+    `lastdb dev` only talks to a node whose home holds a matching process.json
+    (see lastdb scripts/dev/processes.py). start_node alone is enough for
+    --data-dir calls; claiming makes `dev exec owner` work after `dev stop`.
+    """
+    home = Path(home)
+    require(proc is not None and proc.poll() is None,
+            "claim_session_process needs a running process")
+    result = subprocess.run(
+        ["/bin/ps", "-ww", "-p", str(proc.pid), "-o", "lstart=", "-o", "command="],
+        capture_output=True, text=True, env={"LC_ALL": "C"})
+    identity = (result.stdout or "").strip()
+    require(result.returncode == 0 and identity,
+            "could not record the restarted owner process identity")
+    path = home / "process.json"
+    temporary = path.with_suffix(".new")
+    temporary.write_text(
+        json.dumps({"pid": proc.pid, "identity": identity}), encoding="utf-8")
+    temporary.replace(path)
 
 
 def stop_node(proc):
@@ -921,7 +959,7 @@ def _tree_fingerprint(items, activity):
     return tree, log
 
 
-FILE_LIMIT = 33_554_403
+FILE_LIMIT = 33_554_403  # matches files.FILE_LIMIT (LastDB non-chunked attach)
 
 
 def wait_second(second, args, check, message, *, timeout=60):
@@ -940,7 +978,11 @@ def wait_second(second, args, check, message, *, timeout=60):
 
 
 def prove_file_round_trip(lastdb_env, database, *, second=None):
-    """Add synthetic files, download them, and refuse one byte over 33554403."""
+    """Add synthetic files, download them, and refuse one byte over 33554403.
+
+    With LASTDB_FILE_CHUNKS off (the disposable M1 owner), the refuse line is
+    CHUNKING_OFF_MESSAGE. Exact 33554403 still round-trips.
+    """
     import hashlib
     folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-files"
     folder.mkdir(parents=True, exist_ok=True)
@@ -1004,8 +1046,8 @@ def prove_file_round_trip(lastdb_env, database, *, second=None):
     refused = lastdb_env(["dev", "exec", "owner", "--", "lastdb", "app", "run",
                           "lastdrive", "lastdrive", "file", "add", "--db", database,
                           "--path", str(over)], timeout=60, expect=1)
-    require(str(FILE_LIMIT) in (refused.stderr or ""),
-            "a file one byte over the limit was not refused")
+    require(CHUNKING_OFF_MESSAGE in (refused.stderr or ""),
+            "a file one byte over the limit was not refused with the large-file setting message")
     # Same-length rewrite of the source after add must not change the stored bytes.
     mutable = folder / "mutable.bin"
     first = b"A" * 4096
@@ -1068,6 +1110,118 @@ def prove_file_round_trip(lastdb_env, database, *, second=None):
         require(size == got.get("size") and digest == got.get("sha256"),
                 "the second device download did not match its reported hash")
     print("second device listed and downloaded the round-trip files", flush=True)
+
+
+LARGE_BYTES = 100 * 1024 * 1024
+_RETIRED_BLOB_ROUTES = ("blob/put", "blob/get", "blob/list", "blob/drop")
+_ROUTE_RE = re.compile(r"relay route=(\S+) status=(\d+)")
+
+
+def _relay_process_log(owner_home):
+    return Path(owner_home).resolve().parent / "relay" / "process.log"
+
+
+def _route_counts(path):
+    counts = {}
+    if not path.is_file():
+        return counts
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = _ROUTE_RE.search(line)
+        if not match:
+            continue
+        key = f"{match.group(1)}:{match.group(2)}"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _fill_synthetic(path, nbytes, seed=b"lastdrive-large"):
+    """Write nbytes of synthetic content and return the SHA-256 hex digest."""
+    import hashlib
+    digest = hashlib.sha256()
+    with path.open("wb") as out:
+        for index, offset in enumerate(range(0, nbytes, 65536)):
+            unit = hashlib.sha256(seed + index.to_bytes(8, "big")).digest()
+            chunk = (unit * 2048)[: min(65536, nbytes - offset)]
+            out.write(chunk)
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def prove_large_file(lastdb_env, database, *, second, owner_home):
+    """100 MiB add on a chunking writer, list/get/hash on the second device.
+
+    Asserts the local relay saw no retired blob/put|get|list|drop traffic.
+    """
+    folder = Path(os.environ.get("TMPDIR") or "/tmp") / "lastdrive-large"
+    folder.mkdir(parents=True, exist_ok=True)
+    relay_log = _relay_process_log(owner_home)
+    before = _route_counts(relay_log)
+    source = folder / "large-100m.bin"
+    digest = _fill_synthetic(source, LARGE_BYTES)
+    require(source.stat().st_size == LARGE_BYTES, "the synthetic 100 MiB file was not written")
+    added = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run",
+        "lastdrive", "lastdrive", "--json",
+        "file", "add", "--db", database, "--path", str(source), "--name", "large-100m.bin",
+    ], timeout=180)
+    try:
+        created = json.loads(added.stdout)
+    except ValueError as error:
+        raise ProofError("file add of the 100 MiB file did not print JSON") from error
+    item = created.get("file") if isinstance(created, dict) else None
+    require(isinstance(item, dict), "file add of the 100 MiB file returned no file")
+    require(item.get("size") == LARGE_BYTES and item.get("sha256") == digest,
+            "file add did not record size and SHA-256 for the 100 MiB file")
+    file_id = item.get("id")
+    require(isinstance(file_id, str) and file_id, "file add returned no file id")
+    print(f"writer attached 100 MiB file {file_id}", flush=True)
+
+    def second_lists_large():
+        try:
+            body = second(["file", "list", "--db", database], timeout=60)
+        except ProofError:
+            return None
+        if not isinstance(body, dict):
+            return None
+        for row in body.get("items") or []:
+            if isinstance(row, dict) and row.get("id") == file_id:
+                return body
+        return None
+
+    poll_until(time.monotonic() + 120, second_lists_large,
+               "the second device did not list the 100 MiB file")
+    print("second device listed the 100 MiB file", flush=True)
+    out = folder / "out-large-100m.bin"
+    got = second([
+        "file", "get", file_id, "--db", database, "--out", str(out),
+    ], timeout=180)
+    require(isinstance(got, dict), "file get of the 100 MiB file returned no object")
+    size, got_digest = _file_digest(out)
+    require(size == LARGE_BYTES and got_digest == digest == got.get("sha256"),
+            "the second device download of the 100 MiB file did not match its hash")
+    require(got.get("size") == LARGE_BYTES, "file get reported the wrong size")
+    print("second device downloaded the 100 MiB file with a matching hash", flush=True)
+
+    after = _route_counts(relay_log)
+    for route in _RETIRED_BLOB_ROUTES:
+        for key, count in after.items():
+            if not key.startswith(route + ":"):
+                continue
+            prior = before.get(key, 0)
+            require(count <= prior,
+                    f"the large shard saw retired relay traffic on {key}")
+    over = folder / "over-chunked.bin"
+    with over.open("wb") as handle:
+        handle.truncate(CHUNKED_FILE_LIMIT + 1)
+    refused = lastdb_env([
+        "dev", "exec", "owner", "--", "lastdb", "app", "run",
+        "lastdrive", "lastdrive", "file", "add", "--db", database,
+        "--path", str(over), "--name", "over-chunked.bin",
+    ], timeout=60, expect=1)
+    text = refused.stderr or ""
+    require(str(CHUNKED_FILE_LIMIT) in text and "holds at most" in text,
+            "a file over 256 MiB was not refused with LastDB's chunked limit")
+    print("large file round trip passed with no retired blob routes", flush=True)
 
 
 def _png_chunk(tag, data):
@@ -5887,7 +6041,8 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
     require(turned_b.get("database") == database and turned_b.get("drive") == drive,
             "the second device did not open the same personal drive")
     print("second device opened the same personal drive", flush=True)
-    second_app = lambda args: app_on(binary, second_home, relay, args)
+    second_app = lambda args, timeout=60: app_on(
+        binary, second_home, relay, args, timeout=timeout)
     return {
         "second": second,
         "second_home": second_home,
@@ -5901,9 +6056,9 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2"):
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2", "large"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -5937,6 +6092,7 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
 
     started = False
     second = {}
+    owner_chunks = {}
     role_prep = None
     team_prep = None
     try:
@@ -6103,6 +6259,32 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 binary=binary, daemon=daemon, relay=relay,
                 owner_home=owner_home, people_checkout=people, work=work,
                 prepared=link_prep)
+        elif exercise and shard == "large":
+            # Writer-only LASTDB_FILE_CHUNKS=1. lastdb dev strips that env, so
+            # stop the owner and restart lastdbd with the flag, then pair B
+            # without it. Do not dev up again or the flag is lost.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            lastdb_env(["dev", "stop", "owner"], timeout=60)
+            owner_chunks["proc"], owner_chunks["log"] = start_node(
+                daemon, binary, Path(owner_home), relay,
+                work / "owner-chunks.log", file_chunks=True)
+            claim_session_process(owner_home, owner_chunks["proc"])
+            print("owner restarted with LASTDB_FILE_CHUNKS=1", flush=True)
+            paired = _pair_second_device(
+                lastdb_env, binary=binary, daemon=daemon, work=work,
+                database=database, drive=drive)
+            second = paired["second"]
+            prove_large_file(
+                lastdb_env, database,
+                second=paired["second_app"],
+                owner_home=paired["owner_home"])
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -6421,6 +6603,10 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
         mailbox = second.get("mailbox")
         if mailbox is not None:
             mailbox.shutdown()
+        stop_node(owner_chunks.get("proc"))
+        owner_log = owner_chunks.get("log")
+        if owner_log is not None:
+            owner_log.close()
         if started and stop:
             lastdb_env(["dev", "down", "--delete"], timeout=60)
             status = lastdb_env(["dev", "status", "--json"], timeout=30, expect=None)
@@ -6454,9 +6640,9 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2"):
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2", "large"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()
