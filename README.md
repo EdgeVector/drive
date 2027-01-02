@@ -138,6 +138,11 @@ drive database, checks the hash, then removes the original from the source.
 FolderLinks under that folder; `unpin` clears that promise and leaves exports as
 a cache; `pinned` lists the folders. A later listing downloads files that
 arrived after the pin and leaves an unchanged placed file unread.
+`usage` shows the logical size of current files from LastDB, per folder and in
+total, including each shared folder and team drive. Old versions and trash are
+not counted. It also shows bytes LastDB reports on this device. A linked
+database is counted once. A share this node can no longer read is listed as
+unavailable and left out of the total.
 
 ## Layout
 
@@ -146,5 +151,5 @@ arrived after the pin and leaves an unchanged placed file unread.
 | `lastdb-app.json` | App manifest (`app_id` lastdrive, App API 6, DriveAction / FileVersion / FolderLink). |
 | `lastdb-python-sdk.json` | Pins the generated LastDB Python client. |
 | `src/` | Command line entrypoint and modules. |
-| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, prove the short M2 story across a shared folder, team drive, roles, move, link, and removal, prove a 100 MiB file round trip with LastDB chunking on the writer only, prove pin/unpin offline keep-on-device with a chunked file, and stop. |
+| `ci/proof.py` | Static checks, plus the disposable-node M1 story on two devices and the M2 shared-folder, roles, team-drive, and grant-removal proofs across parallel shards: off creates no drive database, on creates one, write one action, restart, rebuild the folder tree, create MoveBox, pair a second local device, replay crossed moves, round-trip files, list thumbnails, list three versions, resolve offline conflict copies in any arrival order, trash and restore, delete forever, open text, images and PDFs after listings appear without downloading, require the same tree on both devices, ask People to create one shared folder database with a FolderLink in My Drive on both devices, copy a live personal folder with subfolders and versions into a shared database with matching hashes, move a file both ways between personal and shared with matching hashes, prove RolesBox grants, prove an Org team drive with a writer FolderLink and file add, prove share remove still readable until the grant end and refused after it, prove a Deliver link for an accountless reader, prove the short M2 story across a shared folder, team drive, roles, move, link, and removal, prove a 100 MiB file round trip with LastDB chunking on the writer only, prove pin/unpin offline keep-on-device with a chunked file, prove usage matches synthetic files with snapshot staging off and on, and stop. |
 | `.github/workflows/` | `ci-required` and the shared app CI callers. |

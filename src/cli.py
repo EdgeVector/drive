@@ -273,4 +273,11 @@ def parser():
         "list", parents=[shared],
         help="List team-drive FolderLinks in My Drive")
 
+    usage = nouns.add_parser(
+        "usage", parents=[shared],
+        help="Show logical size of current files, and bytes LastDB reports on this device")
+    usage.add_argument(
+        "--db",
+        help="One drive database. Omit to include the personal drive and each shared folder or team drive")
+
     return command

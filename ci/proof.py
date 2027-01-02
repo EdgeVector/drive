@@ -56,7 +56,7 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run ten shards in parallel, each with its own local relay:
+Product gates run eleven shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
@@ -80,6 +80,10 @@ blob/put|get|list|drop traffic;
 `LASTDB_FILE_CHUNKS=1` on the writer: a pinned folder works offline, an
 unpinned never-opened small file fails offline, and a file added after pin
 downloads when the second device lists it.
+`--shard=usage` covers storage use with `LASTDB_FILE_CHUNKS=1` on the
+writer: a small file and a chunked file, usage matching those sizes, the
+same totals with snapshot staging off and on, a shared folder, a team
+drive, and usage dropping after the files are removed.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -260,8 +264,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 10,
-            "product-gates must pin ten EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 11,
+            "product-gates must pin eleven EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -276,7 +280,8 @@ def compile_sources():
             and "lastdrive-link-required" in gates
             and "lastdrive-m2-required" in gates
             and "lastdrive-large-required" in gates
-            and "lastdrive-pin-required" in gates,
+            and "lastdrive-pin-required" in gates
+            and "lastdrive-usage-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
@@ -287,8 +292,9 @@ def compile_sources():
             and "bash ci/gates_command.sh link" in gates
             and "bash ci/gates_command.sh m2" in gates
             and "bash ci/gates_command.sh large" in gates
-            and "bash ci/gates_command.sh pin" in gates,
-            "product-gates must run all ten proof shards")
+            and "bash ci/gates_command.sh pin" in gates
+            and "bash ci/gates_command.sh usage" in gates,
+            "product-gates must run all eleven proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -334,8 +340,8 @@ def compile_sources():
             "gates_command must fail unless the shard printed its pass line")
     require("nightly link shard must use registry People 5.7.1" in command,
             "gates_command must keep the nightly link shard on registry People 5.7.1")
-    require("m1|share|move|roles|team|remove|link|m2|large|pin" in command,
-            "gates_command must accept the ten proof shard names")
+    require("m1|share|move|roles|team|remove|link|m2|large|pin|usage" in command,
+            "gates_command must accept the eleven proof shard names")
     require('"$shard" = m2' in command or "link|m2" in command or "m2|link" in command,
             "gates_command must use People 5.7.1 on the m2 shard")
     require("LASTDRIVE_PROOF_GRANT_LENGTH" in command,
@@ -353,6 +359,11 @@ def compile_sources():
             and "pin offline proof passed" in proof
             and "_stop_session_relay" in proof,
             "the pin shard must stop the relay and prove offline pin behavior")
+    require("prove_storage_usage" in proof
+            and "usage proof passed" in proof
+            and ".snapshot-files-" in proof
+            and "usage" in (ROOT / "src" / "cli.py").read_text(encoding="utf-8"),
+            "the usage shard must check storage use with snapshot staging off and on")
     for name in ("files.py", "move.py", "share.py"):
         source = (ROOT / "src" / name).read_text(encoding="utf-8")
         require(".read_bytes()" not in source,
@@ -368,7 +379,7 @@ def compile_sources():
 
     grammar = run([sys.executable, "-B", str(ROOT / "src" / "lastdrive"), "--help"], timeout=15)
     for noun in ("check", "setting", "drive", "action", "folder", "activity", "file",
-                 "version", "trash", "pin", "unpin", "pinned", "share", "team"):
+                 "version", "trash", "pin", "unpin", "pinned", "share", "team", "usage"):
         require(noun in grammar.stdout, f"lastdrive --help does not list {noun}")
     for noun in ("setting", "drive", "action", "folder", "activity", "file",
                  "version", "trash", "share", "team"):
@@ -1697,6 +1708,147 @@ def prove_pin_offline(lastdb_env, database, *, second, second_holder, owner_home
     # Unpinned chunked offline refusal is deferred until LastDB fetches chunked
     # attachments on demand instead of during sync.
     print("pin offline proof passed", flush=True)
+
+
+USAGE_CHUNK_BYTES = 40 * 1024 * 1024
+
+
+def _staging_dirs(home, database):
+    data = Path(home) / "databases" / database / "data"
+    if not data.is_dir():
+        return []
+    return [path for path in data.iterdir()
+            if path.is_dir() and path.name.startswith(".snapshot-files-")]
+
+
+def _snapshot_while_watching(binary, home, database, lastdb_env, *, expect_staging):
+    """Publish one snapshot and watch for LastDB's private file staging directory."""
+    proc = subprocess.Popen(
+        [binary, "--data-dir", str(home), "cloud", "snapshot",
+         "--database", database, "--wait"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    saw = False
+    during = None
+    deadline = time.monotonic() + 60
+    while proc.poll() is None and time.monotonic() < deadline:
+        if _staging_dirs(home, database):
+            saw = True
+            if expect_staging and during is None:
+                during = app_json(lastdb_env, ["usage"])
+            break
+    try:
+        stdout, stderr = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired as error:
+        proc.kill()
+        proc.communicate(timeout=10)
+        raise ProofError("snapshot did not finish") from error
+    require(proc.returncode == 0,
+            "snapshot failed: " + ((stderr or stdout or "").strip() or "no output"))
+    if expect_staging:
+        require(saw, "snapshot staging did not appear while local files were linked")
+        require(isinstance(during, dict), "usage was not read while snapshot staging was on")
+        return during
+    require(not saw, "snapshot staging appeared before any local file was linked")
+    return None
+
+
+def _usage_database(body, database):
+    for row in body.get("databases") or []:
+        if isinstance(row, dict) and row.get("database") == database:
+            return row
+    raise ProofError("usage did not list database " + database)
+
+
+def prove_storage_usage(lastdb_env, database, *, binary, owner_home, work):
+    """Usage matches current files, including a chunked file, with staging off and on."""
+    folder = Path(work) / "usage-files"
+    folder.mkdir(parents=True, exist_ok=True)
+    _snapshot_while_watching(
+        binary, owner_home, database, lastdb_env, expect_staging=False)
+    print("snapshot staging stayed off before any file was added", flush=True)
+
+    notes = app_json(lastdb_env, [
+        "folder", "create", "--db", database, "--name", "Notes",
+    ])
+    notes_id = (notes.get("folder") or {}).get("id")
+    require(isinstance(notes_id, str) and notes_id, "Notes folder create returned no id")
+    small = folder / "small.txt"
+    small_bytes = b"usage-small\n"
+    small.write_bytes(small_bytes)
+    small_file = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--parent", notes_id,
+        "--path", str(small), "--name", "small.txt",
+    ])["file"]
+    chunked = folder / "chunked.bin"
+    _fill_synthetic(chunked, USAGE_CHUNK_BYTES, seed=b"lastdrive-usage")
+    chunked_file = app_json(lastdb_env, [
+        "file", "add", "--db", database, "--path", str(chunked), "--name", "chunked.bin",
+    ])["file"]
+    require(chunked_file.get("size") == USAGE_CHUNK_BYTES,
+            "chunked file add did not record the full logical size")
+
+    personal_bytes = len(small_bytes) + USAGE_CHUNK_BYTES
+    added = app_json(lastdb_env, ["usage", "--db", database])
+    require(added.get("bytes") == personal_bytes
+            and added.get("on_device_bytes") == personal_bytes,
+            "usage --db did not match the files just added")
+    added_db = _usage_database(added, database)
+    notes_usage = next(
+        (item for item in added_db.get("folders") or []
+         if isinstance(item, dict) and item.get("name") == "Notes"),
+        None)
+    require(isinstance(notes_usage, dict) and notes_usage.get("bytes") == len(small_bytes),
+            "folder usage did not match the small file")
+    print("usage matched the small file and the full chunked file", flush=True)
+
+    during = _snapshot_while_watching(
+        binary, owner_home, database, lastdb_env, expect_staging=True)
+    require(during.get("bytes") == personal_bytes
+            and during.get("on_device_bytes") == personal_bytes,
+            "usage changed while snapshot staging was on")
+    print("usage stayed the same while snapshot staging was on", flush=True)
+
+    shared = app_json(lastdb_env, ["share", "create", "--name", "SharedUsage"])
+    shared_id = shared.get("database")
+    require(isinstance(shared_id, str) and shared_id, "share create returned no database")
+    shared_path = folder / "shared.txt"
+    shared_bytes = b"usage-shared\n"
+    shared_path.write_bytes(shared_bytes)
+    app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--path", str(shared_path), "--name", "shared.txt",
+    ])
+    team = app_json(lastdb_env, ["team", "create", "--name", "UsageTeam"])
+    team_id = team.get("database")
+    require(isinstance(team_id, str) and team_id, "team create returned no database")
+    team_path = folder / "team.txt"
+    team_bytes = b"usage-team\n"
+    team_path.write_bytes(team_bytes)
+    app_json(lastdb_env, [
+        "file", "add", "--db", team_id, "--path", str(team_path), "--name", "team.txt",
+    ])
+
+    combined = app_json(lastdb_env, ["usage"])
+    shared_row = _usage_database(combined, shared_id)
+    team_row = _usage_database(combined, team_id)
+    personal_row = _usage_database(combined, database)
+    require(personal_row.get("bytes") == personal_bytes,
+            "combined usage changed the personal drive total")
+    require(shared_row.get("bytes") == len(shared_bytes),
+            "shared folder usage did not match the shared file")
+    require(team_row.get("bytes") == len(team_bytes),
+            "team drive usage did not match the team file")
+    expect_total = personal_bytes + len(shared_bytes) + len(team_bytes)
+    require(combined.get("bytes") == expect_total,
+            "combined usage did not add the shared folder and team drive")
+    print("usage listed the shared folder and the team drive", flush=True)
+
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", small_file["id"]])
+    app_json(lastdb_env, ["trash", "put", "--db", database, "--item", chunked_file["id"]])
+    removed = app_json(lastdb_env, ["usage", "--db", database])
+    require(removed.get("bytes") == 0 and removed.get("on_device_bytes") == 0,
+            "usage still counted files after they were removed")
+    print("usage dropped the removed files", flush=True)
+    print("usage proof passed", flush=True)
 
 
 def _png_chunk(tag, data):
@@ -6532,9 +6684,9 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
     if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2",
-                     "large", "pin"):
+                     "large", "pin", "usage"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, usage, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -6797,6 +6949,25 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 relay=paired["relay"],
                 work=work,
                 nested_share=nested)
+        elif exercise and shard == "usage":
+            # Writer LASTDB_FILE_CHUNKS=1 so the chunked file can be added.
+            # No second device: usage is read on the owner.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            lastdb_env(["dev", "stop", "owner"], timeout=60)
+            owner_chunks["proc"], owner_chunks["log"] = start_node(
+                daemon, binary, Path(owner_home), relay,
+                work / "owner-chunks.log", file_chunks=True)
+            claim_session_process(owner_home, owner_chunks["proc"])
+            print("owner restarted with LASTDB_FILE_CHUNKS=1", flush=True)
+            prove_storage_usage(
+                lastdb_env, database, binary=binary, owner_home=owner_home, work=work)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -7153,9 +7324,9 @@ def main():
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
     if shard not in (None, "m1", "share", "move", "roles", "team", "remove", "link", "m2",
-                     "large", "pin"):
+                     "large", "pin", "usage"):
         raise ProofError(
-            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, or omitted")
+            "shard must be m1, share, move, roles, team, remove, link, m2, large, pin, usage, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()

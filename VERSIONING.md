@@ -1,6 +1,6 @@
 # LastDrive compatibility
 
-LastDrive 0.0.26 requires App API 6 and People `^5.0.0` (People is used from M2
+LastDrive 0.0.27 requires App API 6 and People `^5.0.0` (People is used from M2
 for shared folders and Org team drives). LastDrive stays off until `lastdrive setting on`. With it
 off, no drive database is created. Turning it on creates one personal drive
 database. A second device that already holds that database adopts the same id.
@@ -14,6 +14,14 @@ pins on this device. Listing a pinned database downloads files that arrived
 after the pin and skips a file whose current version is already placed;
 LastDrive has no follower process of its own. An explicit pin still checks
 size and SHA-256.
+`lastdrive usage` shows the logical size of current files from LastDB
+`file.size`, per folder and in total, for the personal drive and each shared
+folder or team drive. Old versions and trash are not counted. A chunked file
+counts in full. `on_device_bytes` counts that size only when LastDB reports
+`file.local` on this device. Snapshot staging copies are not added again.
+A linked database is counted once when two visible folders point at it.
+A share this node can no longer read is listed as unavailable and left out
+of the total; the personal drive and other readable shares still report.
 `lastdrive folder create` and `lastdrive folder list` replay DriveAction
 records into the current tree. Name and parent are separate fields; each
 keeps the write with the highest action id. A move that would put a folder
