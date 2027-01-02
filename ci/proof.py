@@ -56,13 +56,15 @@ homes install People while the rest of that shard runs, so the roles
 section does not spend the gate budget on those installs. After each accept
 the proof polls until that person's granted role is live. The roles section
 does not re-list on a paired second device.
-Product gates run five shards in parallel, each with its own local relay:
+Product gates run six shards in parallel, each with its own local relay:
 `--shard=m1` covers the offline proofs and M0/M1 on two devices;
 `--shard=share` covers empty shared-folder create and sharing a live folder
 (including retry); `--shard=move` covers file move both ways;
 `--shard=roles` covers RolesBox grants; `--shard=team` covers an Org team
 drive, the owner's FolderLink, a write grant plus accept, the member's
-FolderLink, a writer file add, and an owner hash match.
+FolderLink, a writer file add, and an owner hash match; `--shard=remove`
+covers share remove with a short proof-only grant length, still-readable
+before the grant end, refused after it, and the FolderLink end-date error.
 No flag runs the full story in one process for a local proof. `--manifest`
 stops after the checkout install. Nothing in this file sleeps. A command
 runs once. `lastdb dev up` returns when the node is ready. Sync and the
@@ -199,6 +201,12 @@ def compile_sources():
             "FolderLink must allow optional kind for team drives")
     require("team" in by_name["FolderLink"]["fields"]["kind"]["description"],
             "FolderLink.kind must name team")
+    require(by_name["FolderLink"]["fields"].get("access_until", {}).get("type") == "string",
+            "FolderLink must allow optional access_until after grant removal")
+    require("YYYY-MM-DD" in by_name["FolderLink"]["fields"]["access_until"]["description"],
+            "FolderLink.access_until must be a UTC date")
+    require("downloaded" in by_name["FolderLink"]["fields"]["access_until"]["description"].lower(),
+            "FolderLink.access_until must say downloaded files stay")
     require(manifest["run"]["entrypoint"] == "src/lastdrive", "entrypoint is not src/lastdrive")
     require(manifest["install"]["links"] == [{"source": "src/lastdrive", "command": "lastdrive"}],
             "install link is not lastdrive")
@@ -234,8 +242,8 @@ def compile_sources():
     evidence = (ROOT / ".github" / "workflows" / "generated-evidence.yml").read_text(encoding="utf-8")
     publish = (ROOT / ".github" / "workflows" / "publish-app.yml").read_text(encoding="utf-8")
     pin_sha = "fc6a0f1858d73d9c90bfb2f38333714629510855"
-    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 5,
-            "product-gates must pin five EdgeVector/.github app-lastdb-gates shard jobs")
+    require(gates.count(f"app-lastdb-gates.yml@{pin_sha}") == 6,
+            "product-gates must pin six EdgeVector/.github app-lastdb-gates shard jobs")
     require("pull_request_target" not in gates and "pull_request_target" not in required,
             "CI must not use pull_request_target")
     require("secrets." not in gates, "product-gates must not read repository secrets")
@@ -245,14 +253,16 @@ def compile_sources():
             and "lastdrive-share-required" in gates
             and "lastdrive-move-required" in gates
             and "lastdrive-roles-required" in gates
-            and "lastdrive-team-required" in gates,
+            and "lastdrive-team-required" in gates
+            and "lastdrive-remove-required" in gates,
             "product-gates must name each shard's dual-channel required job")
     require("bash ci/gates_command.sh m1" in gates
             and "bash ci/gates_command.sh share" in gates
             and "bash ci/gates_command.sh move" in gates
             and "bash ci/gates_command.sh roles" in gates
-            and "bash ci/gates_command.sh team" in gates,
-            "product-gates must run all five proof shards")
+            and "bash ci/gates_command.sh team" in gates
+            and "bash ci/gates_command.sh remove" in gates,
+            "product-gates must run all six proof shards")
     require("product-gates.yml" in required and "product-gates:" in required,
             "ci-required must call product-gates")
     require(re.search(r"(?m)^  pull_request:\s*$", required) is not None,
@@ -283,8 +293,8 @@ def compile_sources():
     require("ci/proof.py --static" in command, "gates_command must run the static proof")
     require('python3 -B ci/proof.py --shard="$shard"' in command,
             "gates_command must run one drive proof shard")
-    require("m1|share|move|roles|team" in command,
-            "gates_command must accept the five proof shard names")
+    require("m1|share|move|roles|team|remove" in command,
+            "gates_command must accept the six proof shard names")
 
     proof = Path(__file__).read_text(encoding="utf-8")
     require(("time" + ".sleep") not in proof and ("asyncio" + ".sleep") not in proof, "the proof waits")
@@ -314,9 +324,18 @@ def compile_sources():
             require("create" in help_text, "lastdrive share --help does not list create")
             require("grant" in help_text, "lastdrive share --help does not list grant")
             require("accept" in help_text, "lastdrive share --help does not list accept")
+            require("remove" in help_text, "lastdrive share --help does not list remove")
             require("members" in help_text, "lastdrive share --help does not list members")
             require("Writers need write" in help_text or "writers need write" in help_text.lower(),
                     "share grant help must say writers need write to attach files")
+            remove_help = run(
+                [sys.executable, "-B", str(ROOT / "src" / "lastdrive"),
+                 "share", "remove", "--help"],
+                timeout=15).stdout
+            require("downloaded" in remove_help.lower() or "already" in remove_help.lower(),
+                    "share remove help must say downloaded files stay")
+            require("owner" in remove_help.lower(),
+                    "share remove help must say only the owner can remove")
         if noun == "team":
             require("create" in help_text, "lastdrive team --help does not list create")
             require("open" in help_text, "lastdrive team --help does not list open")
@@ -330,13 +349,35 @@ def compile_sources():
     team_src = (ROOT / "src" / "team.py").read_text(encoding="utf-8")
     links_src = (ROOT / "src" / "links.py").read_text(encoding="utf-8")
     require("grant_role" in people_src and "mint_consent" in people_src
-            and "accept_consent" in people_src and "list_grants" in people_src,
-            "People helpers must wrap grant, invite, accept, and grant list")
+            and "accept_consent" in people_src and "list_grants" in people_src
+            and "grant_remove" in people_src,
+            "People helpers must wrap grant, invite, accept, grant list, and grant remove")
+    require("LASTDRIVE_PROOF_GRANT_LENGTH" in people_src
+            and "lastdrive-proof-grant-length" in people_src,
+            "People grant_role must honor the proof-only short grant length")
     require("create_org_database" in people_src and "attach_app" in people_src,
             "People helpers must wrap org create and attach-app for team drives")
     require("grant_access" in share_src and "accept_share" in share_src
+            and "remove_access" in share_src
             and "list_members" in share_src and "proposals_waiting" in share_src,
-            "share grant/accept/members must list members and waiting proposals")
+            "share grant/accept/remove/members must list members and waiting proposals")
+    require("access_until" in share_src and "pending_end" in share_src
+            and "renewal_stopped" in share_src,
+            "share members must show access_until and pending end after remove")
+    require("access ends at" in share_src and "renewal has stopped" in share_src,
+            "share remove must print access ends at and renewal stopped")
+    access_src = (ROOT / "src" / "access.py").read_text(encoding="utf-8")
+    require("access to " in access_src and "ended on" in access_src,
+            "access.py must raise access to FOLDER ended on DATE")
+    require("raise_if_missing_shared_ended" in access_src,
+            "direct --db access after the shared database leaves the list must use the ended-access error")
+    require("Never today's date" in access_src,
+            "the grant end date must come from the notice or FolderLink, not the observation date")
+    require("clear_access_until_notice" in share_src
+            and "clear_personal_access_until" in access_src,
+            "regranting access must clear a previous removal date")
+    require("downloaded" in access_src.lower() or "downloaded" in share_src.lower(),
+            "removal docs must say downloaded files stay")
     require("_ensure_accept_folder_link" in share_src and "link_folder_name" in share_src,
             "share accept must place a member FolderLink with the NAME (shared) rule")
     require("_schemas_ready" in share_src and "schema_names" in share_src,
@@ -462,6 +503,8 @@ def compile_sources():
             "share-existing retry must not wait for a second-device re-list")
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
+    require("raise_if_missing_shared_ended" in tree_src,
+            "open_drive must check ended access before a missing database error")
     require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
             and "refuse_linked_parent" in files_src
             and "refuse_linked_parent" in drive_src,
@@ -4459,6 +4502,341 @@ def prove_shared_roles(lastdb_env, personal_database, *, binary, daemon, relay,
         _stop_role_people(prepared)
 
 
+# Proof-only short People grant length. People accepts 1s minimum; 15s keeps the
+# remove shard under ~5 minutes while leaving margin for CI clock skew after
+# remove stops renewal. Production grants keep People's 24h default.
+_REMOVE_PROOF_GRANT_LENGTH = "15s"
+_REMOVE_PEOPLE = (("read", "RemoveReader"),)
+
+
+def _start_remove_people_prep(binary, daemon, relay, people_checkout, work):
+    """Install one reader home while the owner creates RemoveBox."""
+    remove_root = Path(work) / "remove"
+    remove_root.mkdir(parents=True, exist_ok=True)
+    holder = {"people": {}, "error": None, "lock": threading.Lock(), "thread": None, "stop": False}
+
+    def worker():
+        try:
+            for role, label in _REMOVE_PEOPLE:
+                if holder.get("stop"):
+                    return
+                _prepare_role_person(
+                    binary, daemon, relay, people_checkout, remove_root, role, label, holder)
+            print("remove reader is ready on the local relay", flush=True)
+        except Exception as error:  # noqa: BLE001 - proof thread boundary
+            holder["error"] = error
+
+    thread = threading.Thread(target=worker, daemon=True)
+    holder["thread"] = thread
+    thread.start()
+    print("preparing remove reader on the local relay", flush=True)
+    return holder
+
+
+def _await_remove_people_prep(holder):
+    thread = holder.get("thread")
+    if thread is not None:
+        thread.join()
+    if holder.get("error") is not None:
+        raise holder["error"]
+    people = holder.get("people") or {}
+    require(set(people) == {role for role, _label in _REMOVE_PEOPLE},
+            "remove person setup did not finish for the reader")
+    for role, label in _REMOVE_PEOPLE:
+        row = people[role]
+        require(isinstance(row.get("key"), str) and len(row["key"]) == 64,
+                f"{label} was not ready before share grant")
+    return people
+
+
+def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
+                        owner_home, people_checkout, work, prepared=None):
+    """M2-8: share remove stays readable until the grant end, then refuses."""
+    import hashlib
+    import os
+
+    remove_root = Path(work) / "remove"
+    remove_root.mkdir(parents=True, exist_ok=True)
+    sample = remove_root / "remove-note.txt"
+    sample.write_bytes(b"remove-shared-v1\n")
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+    later = remove_root / "after-end.txt"
+    later.write_bytes(b"after-grant-end\n")
+
+    if prepared is None:
+        prepared = _start_remove_people_prep(
+            binary, daemon, relay, people_checkout, work)
+
+    created = app_json(lastdb_env, ["share", "create", "--name", "RemoveBox"])
+    shared_id = created.get("database")
+    link_folder = ((created.get("link") or {}).get("folder") or {})
+    link_id = link_folder.get("id")
+    require(isinstance(shared_id, str) and len(shared_id) == 64,
+            "share create for RemoveBox did not return a shared database id")
+    require(isinstance(link_id, str) and link_id,
+            "share create for RemoveBox did not return a FolderLink id")
+
+    added = app_json(lastdb_env, [
+        "file", "add", "--db", shared_id, "--path", str(sample), "--name", "remove-note.txt",
+    ])
+    file_item = added.get("file") if isinstance(added.get("file"), dict) else {}
+    file_id = file_item.get("id")
+    require(isinstance(file_id, str) and file_id,
+            "owner did not add remove-note.txt to RemoveBox")
+    require(file_item.get("sha256") == digest,
+            "owner add of remove-note.txt lost its hash")
+
+    owner_key = app_json(lastdb_env, ["check"]).get("signer")
+    require(isinstance(owner_key, str) and len(owner_key) == 64,
+            "lastdrive check did not return the owner node key")
+
+    previous_length = os.environ.get("LASTDRIVE_PROOF_GRANT_LENGTH")
+    try:
+        people = _await_remove_people_prep(prepared)
+        reader = people["read"]
+        label = "RemoveReader"
+        home = reader["home"]
+        apps = reader["apps"]
+        key = reader["key"]
+        contact = reader["contact"]
+        saved = lastdb_env([
+            "dev", "exec", "owner", "--", "lastdb", "app", "run", "people", "people",
+            "--json", "person", "add", label, "--node-key", key,
+            "--contact", str(contact),
+        ], timeout=60)
+        try:
+            body = json.loads(saved.stdout)
+        except ValueError as error:
+            raise ProofError(f"person add for {label} did not print JSON") from error
+        require(body.get("name") == label and body.get("nodeKey") == key,
+                f"owner did not save contact {label}")
+
+        os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = _REMOVE_PROOF_GRANT_LENGTH
+        proof_length_file = Path(owner_home) / "lastdrive-proof-grant-length"
+        proof_length_file.write_text(_REMOVE_PROOF_GRANT_LENGTH + "\n", encoding="utf-8")
+        try:
+            consent = remove_root / "removereader.consent"
+            granted = app_json(lastdb_env, [
+                "share", "grant", "RemoveBox", "--person", label, "--role", "read",
+                "--out", str(consent),
+            ])
+        finally:
+            try:
+                proof_length_file.unlink()
+            except OSError:
+                pass
+            if previous_length is None:
+                os.environ.pop("LASTDRIVE_PROOF_GRANT_LENGTH", None)
+            else:
+                os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = previous_length
+        require(granted.get("database") == shared_id and granted.get("role") == "read",
+                "share grant did not give RemoveReader the read role")
+        roster_after_grant = app_json(lastdb_env, ["share", "members", "RemoveBox"])
+        grant_until = None
+        for row in roster_after_grant.get("members") or []:
+            if isinstance(row, dict) and (
+                    row.get("person") == label or row.get("node_key") == key):
+                grant_until = row.get("access_until_ms")
+                break
+        require(type(grant_until) is int,
+                "share members did not report access_until_ms after the proof grant")
+        remaining_ms = grant_until - int(time.time() * 1000)
+        require(0 < remaining_ms <= 60_000,
+                "proof grant length did not stay at or under 60s; check --grant-length 15s")
+
+        accepted = _person_app(
+            binary, home, relay, apps,
+            ["share", "accept", str(consent), "--from", owner_key, "--name", "RemoveBox"])
+        require(accepted.get("database") == shared_id,
+                "RemoveReader share accept did not join RemoveBox")
+        member_link = (accepted.get("link") or {})
+        member_link_folder = member_link.get("folder") if isinstance(member_link.get("folder"), dict) else {}
+        member_link_id = member_link_folder.get("id")
+        require(isinstance(member_link_id, str) and member_link_id,
+                "RemoveReader share accept did not place a FolderLink")
+        member_shown = _person_app(
+            binary, home, relay, apps, ["setting", "show"])
+        member_personal = member_shown.get("drive") or member_shown.get("database")
+        require(isinstance(member_personal, str) and member_personal,
+                "RemoveReader setting show did not name the personal drive")
+
+        def role_ready():
+            body = _person_json(
+                binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+            rows = body.get("databases") if isinstance(body, dict) else None
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                if not isinstance(row, dict) or row.get("id") != shared_id:
+                    continue
+                may = row.get("may") if isinstance(row.get("may"), dict) else {}
+                if row.get("role") == "read" and may.get("read") is True:
+                    return row
+            return None
+
+        poll_until(time.monotonic() + 60, role_ready,
+                   "RemoveReader did not receive the read role on RemoveBox")
+
+        def reader_lists_file():
+            try:
+                body = _person_app(
+                    binary, home, relay, apps,
+                    ["folder", "list", "--db", shared_id], timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == file_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        listed = poll_until(time.monotonic() + 60, reader_lists_file,
+                            "RemoveReader did not list remove-note.txt")
+        require(any(isinstance(row, dict) and row.get("id") == file_id
+                    for row in (listed.get("items") or [])),
+                "RemoveReader did not list remove-note.txt")
+        out = remove_root / "reader-out.txt"
+        got = _person_app(
+            binary, home, relay, apps,
+            ["file", "get", file_id, "--db", shared_id, "--out", str(out)])
+        require(out.read_bytes() == sample.read_bytes() and got.get("sha256") == digest,
+                "RemoveReader download did not match the owner file")
+        print("RemoveReader listed and downloaded before share remove", flush=True)
+
+        removed = app_json(lastdb_env, [
+            "share", "remove", "RemoveBox", "--person", label,
+        ])
+        require(removed.get("database") == shared_id,
+                "share remove did not name RemoveBox")
+        require(removed.get("renewal_stopped") is True,
+                "share remove did not say renewal has stopped")
+        until_ms = removed.get("access_until_ms")
+        until_date = removed.get("access_until")
+        ends_at = removed.get("access_ends_at")
+        require(type(until_ms) is int and until_ms > int(time.time() * 1000),
+                "share remove did not report a future access_until_ms")
+        require(isinstance(until_date, str) and len(until_date) == 10,
+                "share remove did not report access_until as YYYY-MM-DD")
+        require(isinstance(ends_at, str) and "T" in ends_at,
+                "share remove did not print access_ends_at")
+        require(isinstance(removed.get("message"), str)
+                and "access ends at" in removed["message"]
+                and "renewal has stopped" in removed["message"]
+                and "downloaded" in removed["message"].lower(),
+                "share remove message must name the end, stopped renewal, and downloaded files")
+        print(f"share remove: access ends at {ends_at}; proof grant length {_REMOVE_PROOF_GRANT_LENGTH}",
+              flush=True)
+
+        roster = app_json(lastdb_env, ["share", "members", "RemoveBox"])
+        reader_rows = [
+            row for row in (roster.get("members") or [])
+            if isinstance(row, dict) and (
+                row.get("person") == label or row.get("node_key") == key)
+        ]
+        require(len(reader_rows) >= 1, "share members did not list RemoveReader after remove")
+        require(any(row.get("pending_end") is True for row in reader_rows),
+                "share members did not mark pending_end after remove")
+        require(any(row.get("access_until") == until_date for row in reader_rows),
+                "share members did not show access_until after remove")
+
+        # Still before the grant end: member keeps read and syncs the end date.
+        def still_lists_via_link():
+            try:
+                body = _person_app(
+                    binary, home, relay, apps,
+                    ["folder", "list", "--db", member_personal, "--parent", member_link_id],
+                    timeout=30)
+            except ProofError:
+                return None
+            if any(isinstance(row, dict) and row.get("id") == file_id
+                   for row in (body.get("items") or [])):
+                return body
+            return None
+
+        before_end = still_lists_via_link()
+        require(before_end is not None,
+                "RemoveReader lost read before the grant end")
+        # Listing My Drive copies the pending end date onto the FolderLink.
+        _person_app(
+            binary, home, relay, apps,
+            ["folder", "list", "--db", member_personal], timeout=30)
+        print("RemoveReader still listed RemoveBox after remove and before the grant end",
+              flush=True)
+
+        expected = f"access to RemoveBox ended on {until_date}"
+
+        def _person_probe(args, *, timeout=30):
+            return _person_run(
+                binary, home, relay, apps,
+                ["app", "run", "lastdrive", "lastdrive", "--json", *args],
+                timeout=timeout, expect=None)
+
+        def refused_after_end():
+            # Each probe waits on the node. No sleeping helpers: wall clock
+            # advances while the short proof grant period ends.
+            if int(time.time() * 1000) < until_ms:
+                _person_json(
+                    binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
+                return None
+            link_refused = _person_probe(
+                ["folder", "list", "--db", member_personal, "--parent", member_link_id])
+            db_refused = _person_probe(["folder", "list", "--db", shared_id])
+            open_refused = _person_probe(
+                ["file", "get", file_id, "--db", shared_id,
+                 "--out", str(remove_root / "after-end-out.txt")])
+            if (link_refused.returncode == 0 or db_refused.returncode == 0
+                    or open_refused.returncode == 0):
+                return None
+            link_err = (link_refused.stderr or "").strip()
+            db_err = (db_refused.stderr or "").strip()
+            open_err = (open_refused.stderr or "").strip()
+            if expected in link_err and expected in db_err and expected in open_err:
+                return {"link": link_err, "db": db_err, "open": open_err}
+            return None
+
+        wait_s = max(5.0, (until_ms / 1000.0) - time.time() + 45.0)
+        refused = poll_until(
+            time.monotonic() + wait_s, refused_after_end,
+            "RemoveReader was not refused after the grant end")
+        require(expected in refused["link"] and expected in refused["db"]
+                and expected in refused["open"],
+                "ended-access error did not name RemoveBox and the end date")
+        print("RemoveReader was refused after the grant end with the FolderLink error",
+              flush=True)
+
+        after = app_json(lastdb_env, [
+            "file", "add", "--db", shared_id, "--path", str(later), "--name", "after-end.txt",
+        ])
+        after_id = ((after.get("file") or {}).get("id"))
+        require(isinstance(after_id, str) and after_id,
+                "owner did not add after-end.txt after the grant end")
+
+        # Member must not see the newer file: list stays refused.
+        still_refused = _person_run(
+            binary, home, relay, apps,
+            ["app", "run", "lastdrive", "lastdrive", "--json",
+             "folder", "list", "--db", shared_id],
+            timeout=30, expect=1)
+        require(expected in (still_refused.stderr or ""),
+                "RemoveReader listed RemoveBox after the grant end")
+        require(after_id.encode() not in (still_refused.stdout or "").encode(),
+                "owner's newer file reached RemoveReader after the grant end")
+
+        root = _person_app(
+            binary, home, relay, apps,
+            ["folder", "list", "--db", member_personal], timeout=30)
+        require(any(isinstance(row, dict) and row.get("id") == member_link_id
+                    for row in (root.get("items") or [])),
+                "RemoveReader FolderLink left My Drive after access ended")
+        print("RemoveBox grant ending: readable before end, refused after, FolderLink stayed",
+              flush=True)
+    finally:
+        if previous_length is None:
+            os.environ.pop("LASTDRIVE_PROOF_GRANT_LENGTH", None)
+        else:
+            os.environ["LASTDRIVE_PROOF_GRANT_LENGTH"] = previous_length
+        _stop_role_people(prepared)
+
+
 _TEAM_PEOPLE = (("write", "TeamWriter"), ("submit", "TeamSubmitter"))
 
 
@@ -4777,8 +5155,8 @@ def _pair_second_device(lastdb_env, *, binary, daemon, work, database, drive):
 
 def check_manifest(*, stop=True, exercise=False, shard=None):
     """Acceptance for M1-1: create once, find the same personal drive after restart."""
-    if shard not in (None, "m1", "share", "move", "roles", "team"):
-        raise ProofError("shard must be m1, share, move, roles, team, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove"):
+        raise ProofError("shard must be m1, share, move, roles, team, remove, or omitted")
     binary = lastdb_bin()
     people = people_source()
     work = Path(os.environ.get("TMPDIR") or os.environ.get("RUNNER_TEMP") or "/tmp").resolve()
@@ -4793,10 +5171,14 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
     def lastdb_env(args, timeout, *, expect=0):
         shown = " ".join(shlex.quote(part) for part in [binary, *args])
         print("+ " + shown, flush=True)
+        current = os.environ.copy()
+        current["XDG_STATE_HOME"] = str(state)
+        current["TMPDIR"] = str(work)
+        current["PATH"] = str(launcher.parent) + os.pathsep + current.get("PATH", os.defpath)
         try:
             result = subprocess.run(
                 [binary, *args], capture_output=True, text=True,
-                timeout=timeout, cwd=ROOT, env=env)
+                timeout=timeout, cwd=ROOT, env=current)
         except subprocess.TimeoutExpired as error:
             raise ProofError(f"command exceeded {timeout}s: {args[0]}") from error
         if expect is not None and result.returncode != expect:
@@ -4922,6 +5304,23 @@ def check_manifest(*, stop=True, exercise=False, shard=None):
                 binary=binary, daemon=daemon, relay=relay,
                 owner_home=owner_home, people_checkout=people, work=work,
                 prepared=team_prep)
+        elif exercise and shard == "remove":
+            # Own relay for RemoveBox grant ending. One reader person home.
+            turned = app_json(lastdb_env, ["setting", "on"])
+            database = turned.get("database")
+            drive = turned.get("drive")
+            require(turned.get("enabled") is True, "setting on did not turn LastDrive on")
+            require(isinstance(database, str) and database and drive == database,
+                    "setting on did not return the new database id")
+            owner_home, relay = _owner_session(lastdb_env)
+            daemon = daemon_bin(binary)
+            remove_prep = _start_remove_people_prep(
+                binary, daemon, relay, people, work)
+            prove_grant_removal(
+                lastdb_env, database,
+                binary=binary, daemon=daemon, relay=relay,
+                owner_home=owner_home, people_checkout=people, work=work,
+                prepared=remove_prep)
         elif exercise:
             before = before_install
             shown = app_json(lastdb_env, ["setting", "show"])
@@ -5273,8 +5672,8 @@ def main():
     if leftover:
         raise ProofError(
             "run --static, --manifest, --shard=NAME, or no flag for the drive proof")
-    if shard not in (None, "m1", "share", "move", "roles", "team"):
-        raise ProofError("shard must be m1, share, move, roles, team, or omitted")
+    if shard not in (None, "m1", "share", "move", "roles", "team", "remove"):
+        raise ProofError("shard must be m1, share, move, roles, team, remove, or omitted")
     compile_sources()
     if shard in (None, "m1"):
         prove_replay_order_independence()

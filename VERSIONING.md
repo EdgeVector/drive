@@ -90,6 +90,15 @@ database only when this node is its publisher. Members join with
 `lastdrive team list` lists team FolderLinks. Writers need the write role to
 attach files on a shared folder or team drive; org admins do not get write
 automatically. Older LastDrive versions ignore FolderLink.kind.
+`lastdrive share remove FOLDER --person NAME` is owner-only. It asks People to
+stop renewing that person's grant. Access ends at the current grant end; there
+is no revoke. The command prints `access ends at ...` and that renewal has
+stopped. `share members` shows `access_until` and `pending_end` while that
+period remains. Files the member already downloaded stay on their device. The
+member's FolderLink stays in My Drive. Listing or opening the shared folder
+after the end fails with one line: `access to FOLDER ended on DATE`. Optional
+FolderLink.access_until stores that UTC date; older LastDrive versions ignore
+it.
 `lastdrive file move FILE_ID --db SOURCE --to-db DEST [--parent DEST_PARENT]`
 copies one live file's published versions into another drive database, checks
 every hash, then trashes the original. Move works in both directions between

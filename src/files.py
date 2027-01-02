@@ -523,10 +523,11 @@ def list_files(client, database, *, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from access import follow_shared_files
         from links import folder_link
         link = folder_link(client, database, parent_id)
         if link is not None:
-            linked = list_files(client, link["database_id"], parent_id="")
+            linked = follow_shared_files(client, database, parent_id, link)
             return {
                 "database": database,
                 "drive": drive,

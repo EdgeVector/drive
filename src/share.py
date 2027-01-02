@@ -35,16 +35,25 @@ from files import (
     conflict_losers,
     published_versions,
 )
-from links import TEAM_KIND, folder_link, read_drive_kind, write_folder_link
+from access import format_access_date, format_access_ends_at
+from links import (
+    TEAM_KIND,
+    folder_link,
+    read_drive_kind,
+    clear_access_until_notice,
+    write_access_until_notice,
+    write_folder_link,
+)
 from people import (
     accept_consent,
     create_app_database,
+    grant_remove,
     grant_role,
     list_grants,
     mint_consent,
     show_database,
 )
-from roles import require_grant
+from roles import require_grant, require_owner_remove
 from setting import data_dir, require_on, show_drive
 from trash import (
     _drop_gone_snapshots,
@@ -1277,6 +1286,19 @@ def grant_access(client, folder, *, person, role, out):
     require_grant(client, database)
     applied = grant_role(database, person, role)
     receipt = mint_consent(database, person, out)
+    try:
+        shown = show_database(database)
+    except AppError:
+        shown = {}
+    try:
+        grants = list_grants(database)
+    except AppError:
+        grants = []
+    try:
+        node_key = _person_node_key(shown, person, grants)
+        clear_access_until_notice(client, database, node_key)
+    except AppError:
+        pass
     return {
         "database": database,
         "person": person,
@@ -1285,6 +1307,110 @@ def grant_access(client, folder, *, person, role, out):
         "consent": receipt.get("consent"),
         "grant": applied,
         "owner_key": client.node_public_key(),
+    }
+
+
+def _sharing_maps(shown):
+    sharing = shown.get("sharing") if isinstance(shown, dict) else None
+    if not isinstance(sharing, dict):
+        sharing = {}
+    ends = sharing.get("grantEnds") if isinstance(sharing.get("grantEnds"), dict) else {}
+    renew = sharing.get("renewUntil") if isinstance(sharing.get("renewUntil"), dict) else {}
+    return sharing, ends, renew
+
+
+def _person_node_key(shown, person, grants):
+    """Resolve a contact name or node key to the roster node key."""
+    if isinstance(person, str) and len(person) == 64 and all(ch in "0123456789abcdef" for ch in person):
+        return person
+    sharing = shown.get("sharing") if isinstance(shown, dict) else None
+    roster = sharing.get("members") if isinstance(sharing, dict) else None
+    if isinstance(roster, list):
+        matches = []
+        for row in roster:
+            if not isinstance(row, dict):
+                continue
+            key = row.get("nodeKey") or row.get("node_key")
+            label = row.get("name") or row.get("user") or row.get("person")
+            if isinstance(label, str) and label.casefold() == person.casefold():
+                if isinstance(key, str) and len(key) == 64:
+                    matches.append(key)
+        if len(matches) == 1:
+            return matches[0]
+    if isinstance(grants, list):
+        matches = []
+        for row in grants:
+            if not isinstance(row, dict):
+                continue
+            key = row.get("nodeKey") or row.get("node_key")
+            label = row.get("user") or row.get("name") or row.get("person")
+            if isinstance(label, str) and label.casefold() == person.casefold():
+                if isinstance(key, str) and len(key) == 64:
+                    matches.append(key)
+        if len(matches) == 1:
+            return matches[0]
+    raise AppError(f"no shared-folder member named {person}")
+
+
+def remove_access(client, folder, *, person):
+    """Stop renewing one person's grant. Access ends at the current grant end.
+
+    Files the member already downloaded stay on their device. Their FolderLink
+    stays in My Drive; listing or opening the shared folder fails after the end.
+    """
+    require_on(client)
+    if not isinstance(person, str) or not person.strip():
+        raise AppError("name the person with --person")
+    person = person.strip()
+    database = resolve_shared_folder(client, folder)
+    require_owner_remove(client, database)
+    applied = grant_remove(database, person)
+    try:
+        shown = show_database(database)
+    except AppError:
+        shown = {}
+    try:
+        grants = list_grants(database)
+    except AppError:
+        grants = []
+    node_key = _person_node_key(shown, person, grants)
+    _sharing, ends, renew = _sharing_maps(shown)
+    until_ms = ends.get(node_key)
+    if type(until_ms) is not int:
+        # Removal just landed; poll People briefly via show (each call waits on the node).
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and type(until_ms) is not int:
+            try:
+                shown = show_database(database)
+            except AppError:
+                break
+            _sharing, ends, renew = _sharing_maps(shown)
+            until_ms = ends.get(node_key)
+            if type(until_ms) is int:
+                break
+    if type(until_ms) is not int:
+        raise AppError("People did not report when access ends for that person")
+    until_date = format_access_date(until_ms)
+    ends_at = format_access_ends_at(until_ms)
+    notice = write_access_until_notice(
+        client, database, node_key=node_key, access_until=until_date)
+    renew_ms = renew.get(node_key)
+    now_ms = int(time.time() * 1000)
+    renewal_stopped = type(renew_ms) is not int or renew_ms <= now_ms
+    return {
+        "database": database,
+        "person": person,
+        "node_key": node_key,
+        "access_ends_at": ends_at,
+        "access_until": until_date,
+        "access_until_ms": until_ms,
+        "renewal_stopped": renewal_stopped,
+        "notice": notice,
+        "remove": applied,
+        "message": (
+            f"access ends at {ends_at}; renewal has stopped. "
+            "Files already downloaded stay on the member's device"
+        ),
     }
 
 
@@ -1336,6 +1462,16 @@ def _ensure_accept_folder_link(client, database, *, preferred_name, kind=None):
     personal_database = personal["database"]
     existing = _visible_personal_folder_link(client, personal_database, database)
     if existing is not None:
+        from access import sync_access_until_from_notice
+        from roles import can_read
+        if can_read(client, database):
+            try:
+                synced = sync_access_until_from_notice(
+                    client, personal_database, existing)
+            except AppError:
+                synced = None
+            if isinstance(synced, dict):
+                existing = synced
         name = preferred_name
         listed = list_folder(client, personal_database)
         for item in listed.get("items") or []:
@@ -1404,31 +1540,52 @@ def accept_share(client, consent, *, owner_key, name=None):
 
 
 def list_members(client, folder):
-    """List who has access and whether this node's proposals wait on the owner."""
+    """List who has access, pending grant ends, and waiting proposals."""
     require_on(client)
     database = resolve_shared_folder(client, folder)
     waiting = client.pending_proposal_count(database)
     self_key = client.node_public_key()
     members = []
     seen = set()
+    try:
+        shown = show_database(database)
+    except AppError:
+        shown = {}
+    _sharing, ends, renew = _sharing_maps(shown)
+    now_ms = int(time.time() * 1000)
 
     def add_member(key, role, name=None):
         if not isinstance(key, str) or key in seen or role not in _ROLES:
             return
         seen.add(key)
         label = name if isinstance(name, str) and name else key
-        members.append({
+        row = {
             "person": label,
             "node_key": key,
             "role": role,
             "proposals_waiting": waiting if key == self_key else 0,
-        })
+        }
+        until_ms = ends.get(key)
+        if type(until_ms) is int:
+            row["access_until_ms"] = until_ms
+            until_date = format_access_date(until_ms)
+            if until_date:
+                row["access_until"] = until_date
+            renew_ms = renew.get(key)
+            # Renewal stopped and the current period has not ended yet.
+            if (type(renew_ms) is not int or renew_ms <= now_ms) and until_ms > now_ms:
+                row["pending_end"] = True
+                row["renewal_stopped"] = True
+            elif type(renew_ms) is int and renew_ms <= now_ms:
+                row["renewal_stopped"] = True
+        members.append(row)
 
-    try:
-        shown = show_database(database)
-    except AppError:
-        shown = {}
-    roster = shown.get("members") if isinstance(shown.get("members"), list) else []
+    roster = []
+    sharing = shown.get("sharing") if isinstance(shown.get("sharing"), dict) else None
+    if isinstance(sharing, dict) and isinstance(sharing.get("members"), list):
+        roster = sharing["members"]
+    elif isinstance(shown.get("members"), list):
+        roster = shown["members"]
     for row in roster:
         if not isinstance(row, dict):
             continue

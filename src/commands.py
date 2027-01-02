@@ -10,6 +10,7 @@ from share import (
     create_shared_folder,
     grant_access,
     list_members,
+    remove_access,
     share_existing_folder,
 )
 from team import create_team_drive, list_team_drives, open_team_drive
@@ -93,6 +94,8 @@ def dispatch(client, args):
             return accept_share(
                 client, args.consent, owner_key=args.owner_key,
                 name=getattr(args, "name", None))
+        if args.verb == "remove":
+            return remove_access(client, args.folder, person=args.person)
         if args.verb == "members":
             return list_members(client, args.folder)
         return not_built("share " + args.verb)

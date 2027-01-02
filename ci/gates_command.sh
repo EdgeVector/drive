@@ -4,14 +4,14 @@
 # disposable-node M0/M1 story on two devices. share covers empty shared-folder
 # create and share create --folder from live content (including retry).
 # move covers file move both ways. roles covers RolesBox grants. team covers
-# Org team drives. Each shard brings up its own local relay; share, m1, and
-# move also pair a second local device. Roles and team do not pair a second
-# device.
+# Org team drives. remove covers share remove / grant ending. Each shard brings
+# up its own local relay; share, m1, and move also pair a second local device.
+# Roles, team, and remove do not pair a second device.
 set -euo pipefail
 
-shard="${1:?usage: gates_command.sh <m1|share|move|roles|team>}"
+shard="${1:?usage: gates_command.sh <m1|share|move|roles|team|remove>}"
 case "$shard" in
-  m1|share|move|roles|team) ;;
+  m1|share|move|roles|team|remove) ;;
   *)
     echo "gates_command: unknown shard: $shard" >&2
     exit 2
@@ -51,6 +51,11 @@ export TMPDIR="$work"
 export LASTDB_RELEASE_VERSION="${LASTDB_VERSION:?}"
 export LASTDB_SOURCE_COMMIT="${LASTDB_REVISION:?}"
 export LASTDB_CHANNEL="${LASTDB_CHANNEL:?}"
+# Proof-only short People grant length for the remove shard. Production
+# grants keep People's 24h default; this env is unread outside that shard.
+if [ "$shard" = remove ]; then
+  export LASTDRIVE_PROOF_GRANT_LENGTH="${LASTDRIVE_PROOF_GRANT_LENGTH:-15s}"
+fi
 
 # Published People registry-prepare.sh always runs cargo build. lastdb
 # also points CARGO_TARGET_DIR at the staged install copy, so later

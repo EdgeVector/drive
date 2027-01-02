@@ -348,12 +348,22 @@ def _visible(items, node):
 
 
 def open_drive(client, database):
-    database = client.database_id(require_name(database, "database with --db"))
+    selector = require_name(database, "database with --db")
+    try:
+        database = client.database_id(selector)
+    except AppError:
+        # An expired shared database can leave this node's list. Direct --db
+        # listing and file opening must still name the FolderLink and end date.
+        from access import raise_if_missing_shared_ended
+        raise_if_missing_shared_ended(client, selector)
+        raise
     return database, database
 
 
 def load_tree(client, database):
     database, drive = open_drive(client, database)
+    from access import ensure_readable_shared
+    ensure_readable_shared(client, database)
     actions = list_actions(client, database, drive)
     items, activity = replay(actions)
     return database, drive, items, activity, actions
@@ -394,6 +404,16 @@ def _annotate_links(client, database, children):
         link = folder_link(client, database, item["id"])
         if link is None:
             continue
+        from access import sync_access_until_from_notice
+        from roles import can_read
+        linked = link.get("database_id")
+        if isinstance(linked, str) and can_read(client, linked):
+            try:
+                synced = sync_access_until_from_notice(client, database, link)
+            except AppError:
+                synced = None
+            if isinstance(synced, dict):
+                link = synced
         item["database_id"] = link["database_id"]
         item["shared"] = True
         if link.get("kind") == TEAM_KIND:
@@ -408,10 +428,11 @@ def list_folder(client, database, *, parent_id=""):
         parent = items.get(parent_id)
         if parent is None or parent["kind"] != "folder" or not _visible(items, parent):
             raise AppError("no folder at that parent")
+        from access import follow_shared_folder
         from links import folder_link
         link = folder_link(client, database, parent_id)
         if link is not None:
-            linked = list_folder(client, link["database_id"], parent_id="")
+            linked = follow_shared_folder(client, database, parent_id, link)
             return {
                 "database": database,
                 "drive": drive,
