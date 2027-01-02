@@ -134,8 +134,9 @@ when access ends. `team create` makes an Org team drive and links it in My
 Drive. `team open` links an Org database this node already publishes.
 `team list` shows those team links. `file move` copies one file into another
 drive database, checks the hash, then removes the original from the source.
-`pin` keeps a folder's files on this device for offline use; `unpin` clears that
-promise and leaves exports as a cache; `pinned` lists the folders.
+`pin` keeps a folder's files on this device for offline use, including files in
+FolderLinks under that folder; `unpin` clears that promise and leaves exports as
+a cache; `pinned` lists the folders.
 
 ## Layout
 

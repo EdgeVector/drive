@@ -3,9 +3,10 @@
 Pins are per device and live under the app data directory. They are not
 synced. Pinning a folder downloads its current published files, including
 subfolders. A FolderLink pin follows the shared or team-drive database and
-keeps that whole tree. Listing a pinned database downloads files that
-arrived after the pin, so a long-running watcher is not required. Unpin
-removes the pin only; placed exports stay as a cache.
+keeps that whole tree. A pin on a parent folder also downloads files in
+FolderLinks nested under that folder. Listing a pinned database downloads
+files that arrived after the pin, so a long-running watcher is not required.
+Unpin removes the pin only; placed exports stay as a cache.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from drive import require_name
 from errors import AppError
 from files import _load_version
 from links import folder_link
+from roles import can_read
 from setting import data_dir
 from tree import _visible, descendants_under, load_tree
 
@@ -120,7 +122,7 @@ def _resolve_pin_target(client, database, folder_id):
     }
 
 
-def _files_under(client, database, folder_id):
+def _local_files(client, database, folder_id):
     database, _drive, items, _activity, _actions = load_tree(client, database)
     folder_id = folder_id if isinstance(folder_id, str) else ""
     if folder_id:
@@ -139,7 +141,48 @@ def _files_under(client, database, folder_id):
             continue
         files.append(node)
     files.sort(key=lambda node: (node.get("name") or "", node.get("id") or ""))
-    return database, files
+    return database, files, items
+
+
+def _subtree_folders(items, folder_id):
+    folder_id = folder_id if isinstance(folder_id, str) else ""
+    found = []
+    if folder_id:
+        found.append(folder_id)
+        ids = descendants_under(items, folder_id)
+    else:
+        ids = list(items)
+    for item_id in ids:
+        node = items.get(item_id)
+        if isinstance(node, dict) and node.get("kind") == "folder" and _visible(items, node):
+            found.append(item_id)
+    return found
+
+
+def _nested_link_targets(client, database, folder_id):
+    """Files in FolderLinks under this pin that this device can still read."""
+    database, _files, items = _local_files(client, database, folder_id)
+    targets = []
+    seen = set()
+    for folder in _subtree_folders(items, folder_id):
+        link = folder_link(client, database, folder)
+        if link is None:
+            continue
+        linked = link.get("database_id")
+        if not isinstance(linked, str) or linked in seen or not can_read(client, linked):
+            continue
+        seen.add(linked)
+        _linked, files, _items = _local_files(client, linked, "")
+        for node in files:
+            targets.append((linked, node))
+    return targets
+
+
+def _files_under(client, database, folder_id):
+    database, files, _items = _local_files(client, database, folder_id)
+    targets = [(database, node) for node in files]
+    targets.extend(_nested_link_targets(client, database, folder_id))
+    return database, targets
 
 
 def ensure_placed(client, database, file_id):
@@ -149,11 +192,11 @@ def ensure_placed(client, database, file_id):
 
 def download_pin(client, database, folder_id, *, strict=True):
     """Download every visible file under a pin target."""
-    database, files = _files_under(client, database, folder_id)
+    database, targets = _files_under(client, database, folder_id)
     placed = []
-    for node in files:
+    for file_database, node in targets:
         try:
-            info = ensure_placed(client, database, node["id"])
+            info = ensure_placed(client, file_database, node["id"])
         except AppError:
             if strict:
                 raise
@@ -161,6 +204,7 @@ def download_pin(client, database, folder_id, *, strict=True):
         placed.append({
             "id": node["id"],
             "name": node.get("name") or "",
+            "database": file_database,
             "sha256": info.get("sha256"),
             "size": info.get("size"),
             "version_id": info.get("version_id"),
@@ -293,6 +337,29 @@ def list_pins(client, database=None):
     return {"folders": refreshed}
 
 
+def _pin_covers_database(client, row, database_id):
+    if row["database"] == database_id:
+        return True
+    source_database = row.get("source_database") or row["database"]
+    source_folder_id = row.get("source_folder_id")
+    if source_folder_id is None:
+        source_folder_id = row["folder_id"]
+    if row["database"] != source_database:
+        return False
+    try:
+        _database, _files, items = _local_files(client, source_database, source_folder_id)
+    except AppError:
+        return False
+    for folder in _subtree_folders(items, source_folder_id):
+        try:
+            link = folder_link(client, source_database, folder)
+        except AppError:
+            continue
+        if link is not None and link.get("database_id") == database_id:
+            return True
+    return False
+
+
 def refresh_pins_for_database(client, database):
     """Download new files under pins of this database. Failures are skipped."""
     try:
@@ -302,7 +369,7 @@ def refresh_pins_for_database(client, database):
     if not isinstance(database_id, str) or not database_id:
         return
     for row in read_pins(client):
-        if row["database"] != database_id:
+        if not _pin_covers_database(client, row, database_id):
             continue
         try:
             download_pin(client, row["database"], row["folder_id"], strict=False)

@@ -7,7 +7,8 @@ database. A second device that already holds that database adopts the same id.
 `lastdrive drive show` opens that same database again after a node restart.
 `lastdrive pin FOLDER --db DB` records a per-device pin under the app data
 directory and downloads that folder's published files, including subfolders.
-A FolderLink pin follows the shared or team-drive database. `lastdrive unpin`
+A FolderLink pin follows the shared or team-drive database. Pinning a parent
+folder also downloads files in FolderLinks under that folder. `lastdrive unpin`
 clears the pin and leaves placed exports as a cache. `lastdrive pinned` lists
 pins on this device. Listing a pinned database downloads files that arrived
 after the pin; LastDrive has no follower process of its own.
