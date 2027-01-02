@@ -187,7 +187,7 @@ def _load_stored_version(client, database, *, file_id, version_id):
         "size": item["size"],
         "sha256": item["sha256"],
         "media_type": item.get("media_type") or "",
-        "payload": placed.read_bytes(),
+        "path": placed,
     }
 
 
@@ -396,7 +396,7 @@ def _write_copied_version(client, source_database, dest_database, *, file_id, na
     staging.mkdir(parents=True, exist_ok=True)
     source = staging / (version_id + ".bytes")
     try:
-        source.write_bytes(loaded["payload"])
+        shutil.copyfile(loaded["path"], source)
         prepared = _prepare_version(
             source, item=file_id, version=version_id, stored_name=name,
             namespace=namespace, media_type=meta.get("media_type") or "")
