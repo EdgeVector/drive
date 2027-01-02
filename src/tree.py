@@ -387,7 +387,7 @@ def create_folder(client, database, *, name, parent_id=""):
 
 
 def _annotate_links(client, database, children):
-    from links import folder_link
+    from links import TEAM_KIND, folder_link
     for item in children:
         if item.get("kind") != "folder":
             continue
@@ -396,6 +396,9 @@ def _annotate_links(client, database, children):
             continue
         item["database_id"] = link["database_id"]
         item["shared"] = True
+        if link.get("kind") == TEAM_KIND:
+            item["kind_link"] = TEAM_KIND
+            item["team"] = True
 
 
 def list_folder(client, database, *, parent_id=""):

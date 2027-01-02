@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 
 from drive import DRIVE_SCHEMA, DRIVE_SCHEMAS, prepare_action, require_name, write_action
 from errors import AppError
@@ -34,7 +35,7 @@ from files import (
     conflict_losers,
     published_versions,
 )
-from links import folder_link, write_folder_link
+from links import TEAM_KIND, folder_link, read_drive_kind, write_folder_link
 from people import (
     accept_consent,
     create_app_database,
@@ -60,6 +61,8 @@ from tree import (
     load_tree,
     shown_parent,
 )
+
+_ACCEPT_WAIT_S = 60
 
 
 _NAME_LIMIT = 128
@@ -1241,8 +1244,73 @@ def grant_access(client, folder, *, person, role, out):
     }
 
 
+def _await_accept_kind(client, database):
+    """Learn the drive kind after the shared log arrives. No sleeps: each probe waits on the node."""
+    deadline = time.monotonic() + _ACCEPT_WAIT_S
+    while time.monotonic() < deadline:
+        kind = read_drive_kind(client, database)
+        if kind == TEAM_KIND:
+            return TEAM_KIND
+        try:
+            actions = list_actions(client, database, database)
+        except AppError:
+            actions = None
+        if isinstance(actions, list) and actions:
+            kind = read_drive_kind(client, database)
+            return TEAM_KIND if kind == TEAM_KIND else None
+    raise AppError("the shared database did not arrive in time")
+
+
+def _ensure_accept_folder_link(client, database, *, preferred_name, kind=None):
+    """Place a personal-root FolderLink for a joined shared folder or team drive."""
+    personal = show_drive(client)
+    personal_database = personal["database"]
+    existing = _personal_folder_link(client, personal_database, database)
+    if existing is not None:
+        name = preferred_name
+        listed = list_folder(client, personal_database)
+        for item in listed.get("items") or []:
+            if isinstance(item, dict) and item.get("id") == existing["folder_id"]:
+                if isinstance(item.get("name"), str) and item["name"]:
+                    name = item["name"]
+                break
+        return {
+            "folder": {
+                "id": existing["folder_id"],
+                "kind": "folder",
+                "name": name,
+                "parent_id": "",
+            },
+            "database_id": database,
+            "kind": existing.get("kind"),
+            "revision": existing.get("revision"),
+            "existing": True,
+        }
+    preferred = preferred_name if isinstance(preferred_name, str) and preferred_name.strip() else "Shared"
+    preferred = preferred.strip()
+    taken = _personal_root_names(client, personal_database)
+    link_name = link_folder_name(preferred, taken)
+    personal_folder = create_folder(
+        client, personal_database, name=link_name, parent_id="")
+    link = write_folder_link(
+        client, personal_database,
+        folder_id=personal_folder["folder"]["id"],
+        linked_database=database,
+        kind=kind)
+    out = {
+        "folder": personal_folder["folder"],
+        "action_id": personal_folder["action_id"],
+        "database_id": link["database_id"],
+        "revision": link["revision"],
+        "existing": False,
+    }
+    if link.get("kind"):
+        out["kind"] = link["kind"]
+    return out
+
+
 def accept_share(client, consent, *, owner_key, name=None):
-    """Accept a consent file from the verified owner key."""
+    """Accept a consent file and place a personal FolderLink for display."""
     require_on(client)
     if not isinstance(consent, str) or not consent:
         raise AppError("pass the consent file to share accept")
@@ -1250,11 +1318,19 @@ def accept_share(client, consent, *, owner_key, name=None):
     database = body.get("database")
     if not _is_database_id(database):
         raise AppError("People did not return the shared database id")
+    preferred = body.get("name") if isinstance(body.get("name"), str) else name
+    if not isinstance(preferred, str) or not preferred.strip():
+        preferred = "Shared"
+    kind = _await_accept_kind(client, database)
+    link = _ensure_accept_folder_link(
+        client, database, preferred_name=preferred.strip(), kind=kind)
     return {
         "database": database,
-        "name": body.get("name") if isinstance(body.get("name"), str) else name,
+        "name": preferred.strip(),
         "owner_key": owner_key,
         "accepted": body,
+        "kind": kind,
+        "link": link,
     }
 
 

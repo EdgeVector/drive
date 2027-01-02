@@ -1,7 +1,7 @@
 {
   "app_id": "lastdrive",
   "app_api_version": 6,
-  "version": "0.0.21",
+  "version": "0.0.22",
   "source": "https://github.com/EdgeVector/drive.git",
   "audience": "public",
   "metadata": {
@@ -105,7 +105,7 @@
     {
       "name": "FolderLink",
       "descriptive_name": "Folder link",
-      "purpose_statement": "In the personal drive only: this folder is really the shared database with this id. The hash coordinate is the folder id.",
+      "purpose_statement": "In the personal drive only: this folder is really the shared database with this id. The hash coordinate is the folder id. Optional kind marks a team drive. A well-known marker record in the shared database itself may carry the same kind so members learn it after accept.",
       "record_keys": {
         "primary": {
           "kind": "hash"
@@ -115,6 +115,10 @@
         "database_id": {
           "type": "string",
           "description": "Id of the shared database this folder opens."
+        },
+        "kind": {
+          "type": "string",
+          "description": "Optional link kind. team means an Org team drive. Absent on ordinary shared folders and on older LastDrive writes."
         }
       }
     }
