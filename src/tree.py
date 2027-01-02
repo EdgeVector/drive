@@ -348,7 +348,15 @@ def _visible(items, node):
 
 
 def open_drive(client, database):
-    database = client.database_id(require_name(database, "database with --db"))
+    selector = require_name(database, "database with --db")
+    try:
+        database = client.database_id(selector)
+    except AppError:
+        # An expired shared database can leave this node's list. Direct --db
+        # listing and file opening must still name the FolderLink and end date.
+        from access import raise_if_missing_shared_ended
+        raise_if_missing_shared_ended(client, selector)
+        raise
     return database, database
 
 
@@ -396,6 +404,16 @@ def _annotate_links(client, database, children):
         link = folder_link(client, database, item["id"])
         if link is None:
             continue
+        from access import sync_access_until_from_notice
+        from roles import can_read
+        linked = link.get("database_id")
+        if isinstance(linked, str) and can_read(client, linked):
+            try:
+                synced = sync_access_until_from_notice(client, database, link)
+            except AppError:
+                synced = None
+            if isinstance(synced, dict):
+                link = synced
         item["database_id"] = link["database_id"]
         item["shared"] = True
         if link.get("kind") == TEAM_KIND:

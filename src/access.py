@@ -36,13 +36,14 @@ def format_access_ends_at(until_ms):
 
 def access_ended_message(folder_name, ended_on):
     name = folder_name if isinstance(folder_name, str) and folder_name.strip() else "shared folder"
-    date = ended_on if isinstance(ended_on, str) and ended_on.strip() else format_access_date(
-        int(time.time() * 1000))
-    return f"access to {name.strip()} ended on {date}"
+    date = ended_on.strip() if isinstance(ended_on, str) and ended_on.strip() else None
+    if date:
+        return f"access to {name.strip()} ended on {date}"
+    return f"access to {name.strip()} ended"
 
 
-def _personal_link_for_database(client, linked_database):
-    """Personal FolderLink and folder name that open this shared database."""
+def _personal_link_for_selector(client, selector):
+    """Personal FolderLink and folder name for a shared database id or folder name."""
     personal = show_drive(client)
     personal_database = personal.get("database")
     if not isinstance(personal_database, str) or not personal_database:
@@ -56,15 +57,56 @@ def _personal_link_for_database(client, linked_database):
         items, _activity = replay(actions)
     except AppError:
         return personal_database, None, None
+    named = None
     for item_id, node in items.items():
         if not isinstance(node, dict) or node.get("kind") != "folder":
             continue
         link = folder_link(client, personal_database, item_id)
-        if link is None or link.get("database_id") != linked_database:
+        if link is None:
             continue
         name = node.get("name") if isinstance(node.get("name"), str) else item_id
-        return personal_database, link, name
+        if link.get("database_id") == selector:
+            return personal_database, link, name
+        if isinstance(selector, str) and name == selector:
+            named = (personal_database, link, name)
+    if named is not None:
+        return named
     return personal_database, None, None
+
+
+def _listed_name(client, database):
+    try:
+        return database_access(client, database).get("name")
+    except AppError:
+        return None
+
+
+def _recover_access_until(client, link):
+    """Grant end date from the FolderLink or the shared-DB notice. Never today's date."""
+    if isinstance(link, dict):
+        stored = link.get("access_until")
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip()
+        linked = link.get("database_id")
+        if isinstance(linked, str) and linked:
+            try:
+                notice = read_access_until(client, linked, client.node_public_key())
+            except AppError:
+                notice = None
+            if isinstance(notice, str) and notice.strip():
+                return notice.strip()
+    return None
+
+
+def raise_if_missing_shared_ended(client, selector):
+    """Raise the ended-access line when --db names a FolderLink whose grant ended."""
+    _personal_database, link, name = _personal_link_for_selector(client, selector)
+    if link is None:
+        return
+    linked = link.get("database_id")
+    if isinstance(linked, str) and can_read(client, linked):
+        return
+    raise_if_access_ended(client, linked or selector, folder_name=name, link=link)
 
 
 def sync_access_until_from_notice(client, personal_database, link, *, self_key=None):
@@ -94,19 +136,19 @@ def raise_if_access_ended(client, database, *, folder_name=None, link=None):
         database = selector
     if isinstance(database, str) and can_read(client, database):
         return
-    personal_database, personal_link, linked_name = _personal_link_for_database(
+    personal_database, personal_link, linked_name = _personal_link_for_selector(
         client, database if isinstance(database, str) else selector)
+    if personal_link is None and isinstance(selector, str) and selector != database:
+        personal_database, personal_link, linked_name = _personal_link_for_selector(
+            client, selector)
     if link is None:
         link = personal_link
-    name = folder_name or linked_name or database_access(client, database).get("name") or "shared folder"
-    ended_on = None
-    if isinstance(link, dict):
-        ended_on = link.get("access_until")
-    if not ended_on and isinstance(personal_link, dict):
-        ended_on = personal_link.get("access_until")
+    name = folder_name or linked_name or _listed_name(client, database) or "shared folder"
+    ended_on = _recover_access_until(client, link)
     if not ended_on:
-        ended_on = format_access_date(int(time.time() * 1000))
-        if personal_database and isinstance(personal_link, dict) and personal_link.get("folder_id"):
+        ended_on = _recover_access_until(client, personal_link)
+    if ended_on and personal_database and isinstance(personal_link, dict) and personal_link.get("folder_id"):
+        if personal_link.get("access_until") != ended_on:
             try:
                 set_personal_access_until(
                     client, personal_database,

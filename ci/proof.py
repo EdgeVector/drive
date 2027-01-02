@@ -369,6 +369,10 @@ def compile_sources():
     access_src = (ROOT / "src" / "access.py").read_text(encoding="utf-8")
     require("access to " in access_src and "ended on" in access_src,
             "access.py must raise access to FOLDER ended on DATE")
+    require("raise_if_missing_shared_ended" in access_src,
+            "direct --db access after the shared database leaves the list must use the ended-access error")
+    require("Never today's date" in access_src,
+            "the grant end date must come from the notice or FolderLink, not the observation date")
     require("downloaded" in access_src.lower() or "downloaded" in share_src.lower(),
             "removal docs must say downloaded files stay")
     require("_ensure_accept_folder_link" in share_src and "link_folder_name" in share_src,
@@ -496,6 +500,8 @@ def compile_sources():
             "share-existing retry must not wait for a second-device re-list")
     require("folder_link" in tree_src and "linked_database" in tree_src,
             "folder list must follow a FolderLink into the shared database")
+    require("raise_if_missing_shared_ended" in tree_src,
+            "open_drive must check ended access before a missing database error")
     require("refuse_linked_parent" in links_src and "refuse_linked_parent" in tree_src
             and "refuse_linked_parent" in files_src
             and "refuse_linked_parent" in drive_src,
@@ -4746,10 +4752,20 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
         before_end = still_lists_via_link()
         require(before_end is not None,
                 "RemoveReader lost read before the grant end")
+        # Listing My Drive copies the pending end date onto the FolderLink.
+        _person_app(
+            binary, home, relay, apps,
+            ["folder", "list", "--db", member_personal], timeout=30)
         print("RemoveReader still listed RemoveBox after remove and before the grant end",
               flush=True)
 
         expected = f"access to RemoveBox ended on {until_date}"
+
+        def _person_probe(args, *, timeout=30):
+            return _person_run(
+                binary, home, relay, apps,
+                ["app", "run", "lastdrive", "lastdrive", "--json", *args],
+                timeout=timeout, expect=None)
 
         def refused_after_end():
             # Each probe waits on the node. No sleeping helpers: wall clock
@@ -4758,25 +4774,28 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
                 _person_json(
                     binary, home, relay, apps, ["db", "list", "--json"], timeout=30)
                 return None
-            link_refused = _person_app(
-                binary, home, relay, apps,
-                ["folder", "list", "--db", member_personal, "--parent", member_link_id],
-                timeout=30, expect=1)
-            db_refused = _person_app(
-                binary, home, relay, apps,
-                ["folder", "list", "--db", shared_id],
-                timeout=30, expect=1)
+            link_refused = _person_probe(
+                ["folder", "list", "--db", member_personal, "--parent", member_link_id])
+            db_refused = _person_probe(["folder", "list", "--db", shared_id])
+            open_refused = _person_probe(
+                ["file", "get", file_id, "--db", shared_id,
+                 "--out", str(remove_root / "after-end-out.txt")])
+            if (link_refused.returncode == 0 or db_refused.returncode == 0
+                    or open_refused.returncode == 0):
+                return None
             link_err = (link_refused.stderr or "").strip()
             db_err = (db_refused.stderr or "").strip()
-            if expected in link_err and expected in db_err:
-                return {"link": link_err, "db": db_err}
+            open_err = (open_refused.stderr or "").strip()
+            if expected in link_err and expected in db_err and expected in open_err:
+                return {"link": link_err, "db": db_err, "open": open_err}
             return None
 
         wait_s = max(5.0, (until_ms / 1000.0) - time.time() + 45.0)
         refused = poll_until(
             time.monotonic() + wait_s, refused_after_end,
             "RemoveReader was not refused after the grant end")
-        require(expected in refused["link"] and expected in refused["db"],
+        require(expected in refused["link"] and expected in refused["db"]
+                and expected in refused["open"],
                 "ended-access error did not name RemoveBox and the end date")
         print("RemoveReader was refused after the grant end with the FolderLink error",
               flush=True)
@@ -4789,9 +4808,10 @@ def prove_grant_removal(lastdb_env, personal_database, *, binary, daemon, relay,
                 "owner did not add after-end.txt after the grant end")
 
         # Member must not see the newer file: list stays refused.
-        still_refused = _person_app(
+        still_refused = _person_run(
             binary, home, relay, apps,
-            ["folder", "list", "--db", shared_id],
+            ["app", "run", "lastdrive", "lastdrive", "--json",
+             "folder", "list", "--db", shared_id],
             timeout=30, expect=1)
         require(expected in (still_refused.stderr or ""),
                 "RemoveReader listed RemoveBox after the grant end")
